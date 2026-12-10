@@ -1,0 +1,470 @@
+-- Signal Inbox 001_init.sql
+-- Core schema. Each table carries typed domain columns (for indexing /
+-- reporting) plus a `payload jsonb` holding the full serialized record the
+-- Rust Store trait reads/writes (sqlx runtime queries). Typed columns are
+-- nullable mirrors; a future migration can backfill + promote them and drop
+-- payload table-by-table without changing the API.
+--
+-- Row-Level Security:
+--   * Every tenant-scoped table has RLS ENABLED + a policy
+--     tenant_id = current_setting('app.current_tenant_id')::uuid.
+--   * The application MUST connect as a NON-superuser, NON-BYPASSRLS role
+--     (superusers bypass RLS silently).
+--   * Per request/transaction the app must run:
+--       SELECT set_config('app.current_tenant_id', '<tenant uuid>', true);
+--     (SET LOCAL semantics: third arg true = transaction-scoped) before any
+--     tenant query, inside the same transaction as the queries. Connection
+--     pools must never leak the setting across requests -- use transaction
+--     scope only, never session-level SET.
+--   * The Rust PostgresStore also filters by tenant_id explicitly in every
+--     query (defence in depth); RLS is the backstop if a filter is missed.
+--   * Cross-tenant internal lookups (login by email, onebot token, ERP link)
+--     need a separate restricted role/policy or SECURITY DEFINER functions;
+--     do not widen the tenant policy for them.
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+CREATE TABLE IF NOT EXISTS tenants (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    name text,
+    plan text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_tenants_tenant ON tenants(tenant_id);
+ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON tenants;
+CREATE POLICY tenant_isolation ON tenants
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS users (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    email text,
+    role text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON users;
+CREATE POLICY tenant_isolation ON users
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS memberships (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    user_id uuid,
+    role text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_memberships_tenant ON memberships(tenant_id);
+ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON memberships;
+CREATE POLICY tenant_isolation ON memberships
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS tenant_links (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    erp_tenant_id text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_links_tenant ON tenant_links(tenant_id);
+ALTER TABLE tenant_links ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON tenant_links;
+CREATE POLICY tenant_isolation ON tenant_links
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS entitlements (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    plan text,
+    status text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_entitlements_tenant ON entitlements(tenant_id);
+ALTER TABLE entitlements ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON entitlements;
+CREATE POLICY tenant_isolation ON entitlements
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS sources (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    kind text,
+    tier int,
+    name text,
+    status text,
+    last_heartbeat_at timestamptz,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sources_tenant ON sources(tenant_id);
+ALTER TABLE sources ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON sources;
+CREATE POLICY tenant_isolation ON sources
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS communities (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    source_id uuid,
+    platform text,
+    external_id text,
+    name text,
+    enabled boolean,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_communities_tenant ON communities(tenant_id);
+ALTER TABLE communities ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON communities;
+CREATE POLICY tenant_isolation ON communities
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS keyword_packs (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    name text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_keyword_packs_tenant ON keyword_packs(tenant_id);
+ALTER TABLE keyword_packs ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON keyword_packs;
+CREATE POLICY tenant_isolation ON keyword_packs
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS keywords (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    pack_id uuid,
+    term text,
+    kind text,
+    enabled boolean,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_keywords_tenant ON keywords(tenant_id);
+ALTER TABLE keywords ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON keywords;
+CREATE POLICY tenant_isolation ON keywords
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS offer_profiles (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_offer_profiles_tenant ON offer_profiles(tenant_id);
+ALTER TABLE offer_profiles ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON offer_profiles;
+CREATE POLICY tenant_isolation ON offer_profiles
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS messages_seen (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    message_hash text,
+    platform text,
+    community_external_id text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_messages_seen_tenant ON messages_seen(tenant_id);
+ALTER TABLE messages_seen ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON messages_seen;
+CREATE POLICY tenant_isolation ON messages_seen
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS leads (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    platform text,
+    community_external_id text,
+    author_external_id text,
+    score int,
+    status text,
+    category text,
+    message_hash text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_leads_tenant ON leads(tenant_id);
+ALTER TABLE leads ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON leads;
+CREATE POLICY tenant_isolation ON leads
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS lead_events (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    lead_id uuid,
+    event_type text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_lead_events_tenant ON lead_events(tenant_id);
+ALTER TABLE lead_events ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON lead_events;
+CREATE POLICY tenant_isolation ON lead_events
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS lead_feedback (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    lead_id uuid,
+    feedback text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_lead_feedback_tenant ON lead_feedback(tenant_id);
+ALTER TABLE lead_feedback ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON lead_feedback;
+CREATE POLICY tenant_isolation ON lead_feedback
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    kind text,
+    status text,
+    attempts int,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_tenant ON jobs(tenant_id);
+ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON jobs;
+CREATE POLICY tenant_isolation ON jobs
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    lead_id uuid,
+    kind text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_tenant ON alerts(tenant_id);
+ALTER TABLE alerts ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON alerts;
+CREATE POLICY tenant_isolation ON alerts
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS alert_settings (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_alert_settings_tenant ON alert_settings(tenant_id);
+ALTER TABLE alert_settings ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON alert_settings;
+CREATE POLICY tenant_isolation ON alert_settings
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS suppressions (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    platform text,
+    external_id text,
+    kind text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_suppressions_tenant ON suppressions(tenant_id);
+ALTER TABLE suppressions ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON suppressions;
+CREATE POLICY tenant_isolation ON suppressions
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    actor_id uuid,
+    action text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant ON audit_logs(tenant_id);
+ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON audit_logs;
+CREATE POLICY tenant_isolation ON audit_logs
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS qq_instances (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    source_id uuid,
+    state text,
+    qq_uin text,
+    driver text,
+    last_heartbeat_at timestamptz,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_qq_instances_tenant ON qq_instances(tenant_id);
+ALTER TABLE qq_instances ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON qq_instances;
+CREATE POLICY tenant_isolation ON qq_instances
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS instance_events (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    instance_id uuid,
+    event text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_instance_events_tenant ON instance_events(tenant_id);
+ALTER TABLE instance_events ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON instance_events;
+CREATE POLICY tenant_isolation ON instance_events
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS tg_sessions (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    source_id uuid,
+    state text,
+    driver text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_tg_sessions_tenant ON tg_sessions(tenant_id);
+ALTER TABLE tg_sessions ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON tg_sessions;
+CREATE POLICY tenant_isolation ON tg_sessions
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    url text,
+    enabled boolean,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_webhooks_tenant ON webhooks(tenant_id);
+ALTER TABLE webhooks ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON webhooks;
+CREATE POLICY tenant_isolation ON webhooks
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    webhook_id uuid,
+    event text,
+    status text,
+    idempotency_key text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_tenant ON webhook_deliveries(tenant_id);
+ALTER TABLE webhook_deliveries ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON webhook_deliveries;
+CREATE POLICY tenant_isolation ON webhook_deliveries
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS billing_orders (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    plan text,
+    amount_cny int,
+    status text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_billing_orders_tenant ON billing_orders(tenant_id);
+ALTER TABLE billing_orders ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON billing_orders;
+CREATE POLICY tenant_isolation ON billing_orders
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+CREATE TABLE IF NOT EXISTS erp_tickets (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    user_id uuid,
+    used boolean,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_erp_tickets_tenant ON erp_tickets(tenant_id);
+ALTER TABLE erp_tickets ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON erp_tickets;
+CREATE POLICY tenant_isolation ON erp_tickets
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+-- extra indexes
+CREATE INDEX IF NOT EXISTS idx_leads_tenant_status_score ON leads(tenant_id, status, score DESC);
+CREATE INDEX IF NOT EXISTS idx_leads_tenant_created ON leads(tenant_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_seen_hash ON messages_seen(tenant_id, message_hash);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_communities_source ON communities(source_id, external_id);
+CREATE INDEX IF NOT EXISTS idx_keywords_tenant_kind ON keywords(tenant_id, kind) WHERE enabled;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tenant_links_erp ON tenant_links(erp_tenant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON users(email);
+CREATE INDEX IF NOT EXISTS idx_audit_tenant_created ON audit_logs(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_deliveries_tenant_created ON webhook_deliveries(tenant_id, created_at DESC);

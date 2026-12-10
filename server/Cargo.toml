@@ -1,0 +1,47 @@
+[package]
+name = "signal-inbox-server"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "signal_inbox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "signal-inbox-server"
+path = "src/main.rs"
+
+[features]
+default = []
+# Postgres-backed Store (sqlx, runtime queries only — no query! macros,
+# so it compiles without a live DATABASE_URL).
+postgres = ["dep:sqlx"]
+# Telegram MTProto adapter (grammers). Off by default; the mock driver is
+# used unless this is enabled AND a real session is configured.
+telegram-mtproto = ["dep:grammers-client"]
+
+[dependencies]
+axum = { version = "0.7", features = ["ws", "macros"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+aho-corasick = "1"
+sha2 = "0.10"
+hmac = "0.12"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+async-trait = "0.1"
+futures-util = "0.3"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.5", features = ["cors"] }
+url = "2"
+sqlx = { version = "0.8", optional = true, default-features = false, features = ["runtime-tokio-rustls", "postgres", "uuid", "json"] }
+grammers-client = { version = "0.7", optional = true }
+
+[dev-dependencies]
+tokio-tungstenite = "0.21"
+futures-util = "0.3"
+
+[profile.release]
+opt-level = 2

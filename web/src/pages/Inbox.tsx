@@ -1,0 +1,262 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { api, copyText, fmtTime, qs, showError, toast } from '../api';
+import { Badge, Empty, ErrorBox, Loading, PageHead, PlatformBadge, ScoreBadge, STATUS_LABEL, StatusBadge } from '../components/ui';
+
+const NEXT: Record<string, string[]> = {
+  new: ['viewed', 'replied', 'connected', 'negotiating', 'won', 'lost', 'invalid'],
+  viewed: ['replied', 'connected', 'negotiating', 'won', 'lost', 'invalid'],
+  replied: ['connected', 'negotiating', 'won', 'lost', 'invalid'],
+  connected: ['negotiating', 'won', 'lost', 'invalid'],
+  negotiating: ['won', 'lost', 'invalid'],
+  won: [], lost: [], invalid: ['new'],
+};
+
+export default function Inbox() {
+  const [status, setStatus] = useState(''); const [platform, setPlatform] = useState('');
+  const [minScore, setMinScore] = useState(''); const [q, setQ] = useState('');
+  const [applied, setApplied] = useState({ status: '', platform: '', minScore: '', q: '' });
+  const [items, setItems] = useState<any[]>([]); const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true); const [error, setError] = useState('');
+  const [offset, setOffset] = useState(0); const LIMIT = 30;
+  const [detailId, setDetailId] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true); setError('');
+    try {
+      const d = await api.get(`/api/leads${qs({ status: applied.status, platform: applied.platform, min_score: applied.minScore, q: applied.q, limit: LIMIT, offset })}`);
+      setItems(d.items || []); setTotal(d.total ?? (d.items || []).length);
+    } catch (e: any) { setError(e.message); } finally { setLoading(false); }
+  }, [applied, offset]);
+  useEffect(() => { load(); }, [load]);
+
+  const apply = () => { setOffset(0); setApplied({ status, platform, minScore, q }); };
+
+  return (
+    <div>
+      <PageHead title="线索收件箱" desc="来自已授权群/社区的购买意向线索，按分数优先处理" >
+        <button className="btn" onClick={load}>↻ 刷新</button>
+      </PageHead>
+      <div className="toolbar card" style={{ padding: 14 }}>
+        <div className="field"><label>状态</label>
+          <select value={status} onChange={e => setStatus(e.target.value)}>
+            <option value="">全部状态</option>
+            {Object.entries(STATUS_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </select></div>
+        <div className="field"><label>平台</label>
+          <select value={platform} onChange={e => setPlatform(e.target.value)}>
+            <option value="">全部平台</option><option value="qq">QQ</option><option value="telegram">Telegram</option>
+            <option value="discord">Discord</option><option value="reddit">Reddit</option><option value="manual">手动</option>
+          </select></div>
+        <div className="field"><label>最低分</label>
+          <input type="number" min={0} max={100} placeholder="如 60" value={minScore} onChange={e => setMinScore(e.target.value)} /></div>
+        <div className="field wide"><label>搜索原文 / 作者 / 群</label>
+          <input placeholder="输入关键词回车搜索" value={q} onChange={e => setQ(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && apply()} /></div>
+        <button className="btn primary" onClick={apply}>筛选</button>
+        <button className="btn" onClick={() => { setStatus(''); setPlatform(''); setMinScore(''); setQ(''); setOffset(0); setApplied({ status: '', platform: '', minScore: '', q: '' }); }}>重置</button>
+      </div>
+
+      {loading ? <div className="card"><Loading /></div>
+        : error ? <div className="card"><ErrorBox msg={error} onRetry={load} /></div>
+        : items.length === 0 ? <div className="card"><Empty text="暂无线索" hint="接入数据源并启用群白名单后，命中的购买意向会出现在这里；也可先到「手动提交」试一条" /></div>
+        : (
+          <>
+            <div className="table-wrap"><table>
+              <thead><tr><th>分数</th><th>线索</th><th>品类/意图</th><th>来源</th><th>时间</th><th>状态</th></tr></thead>
+              <tbody>
+                {items.map(l => (
+                  <tr key={l.id} className="clickable" onClick={() => setDetailId(l.id)}>
+                    <td><ScoreBadge score={l.score} /></td>
+                    <td><div className="lead-text">{l.text}</div>
+                      <div className="row small muted" style={{ marginTop: 4 }}>
+                        <span>{l.author_name || l.author_external_id || '未知作者'}</span>
+                        {l.scoring_degraded && <Badge tone="orange">规则降级评分</Badge>}
+                        {l.erp_pushed && <Badge tone="cyan">已推 ERP</Badge>}
+                        {l.feedback && <Badge tone="purple">{{ is_customer: '是客户', not_customer: '不是客户', vendor_pitch: '同行广告' }[l.feedback as string] || l.feedback}</Badge>}
+                      </div></td>
+                    <td>{l.category || '—'}<div className="small muted">{l.intent_type || ''}{l.urgency ? ` · 紧急度 ${l.urgency}` : ''}</div></td>
+                    <td><PlatformBadge p={l.platform} /><div className="small muted" style={{ marginTop: 4 }}>{l.community_name || l.community_external_id || '—'}</div></td>
+                    <td className="small" style={{ whiteSpace: 'nowrap' }}>{fmtTime(l.created_at)}</td>
+                    <td><StatusBadge status={l.status} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table></div>
+            <div className="row mt" style={{ justifyContent: 'space-between' }}>
+              <span className="muted small">共 {total} 条</span>
+              <span className="row">
+                <button className="btn sm" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - LIMIT))}>上一页</button>
+                <button className="btn sm" disabled={offset + LIMIT >= total} onClick={() => setOffset(offset + LIMIT)}>下一页</button>
+              </span>
+            </div>
+          </>
+        )}
+      {detailId && <LeadDrawer id={detailId} onClose={() => setDetailId(null)} onChanged={load} />}
+    </div>
+  );
+}
+
+function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => void; onChanged: () => void }) {
+  const [data, setData] = useState<any>(null); const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(''); const [busy, setBusy] = useState('');
+  const [assignee, setAssignee] = useState(''); const [deal, setDeal] = useState('');
+  const [draft, setDraft] = useState<any>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try { const d = await api.get(`/api/leads/${id}`); setData(d); setAssignee(d.lead?.assignee_id || ''); }
+    catch (e: any) { setError(e.message); } finally { setLoading(false); }
+  }, [id]);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const fn = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', fn); return () => window.removeEventListener('keydown', fn);
+  }, [onClose]);
+
+  const act = async (key: string, fn: () => Promise<any>, okMsg?: string) => {
+    setBusy(key);
+    try { await fn(); if (okMsg) toast(okMsg, 'ok'); await load(); onChanged(); }
+    catch (e) { showError(e); } finally { setBusy(''); }
+  };
+
+  const lead = data?.lead;
+  const lc = lead?.locate_card;
+  return (
+    <>
+      <div className="drawer-mask" onClick={onClose} />
+      <aside className="drawer">
+        <div className="drawer-head">
+          <div><h2>线索详情</h2><div className="muted small mono">{id}</div></div>
+          <button className="btn sm" onClick={onClose}>✕ 关闭</button>
+        </div>
+        {loading ? <Loading /> : error ? <ErrorBox msg={error} onRetry={load} /> : lead && (
+          <>
+            <div className="row mb">
+              <ScoreBadge score={lead.score} /><StatusBadge status={lead.status} /><PlatformBadge p={lead.platform} />
+              {lead.category && <Badge tone="blue">{lead.category}</Badge>}
+              {lead.scoring_degraded && <Badge tone="orange">LLM 不可用 · 规则降级评分</Badge>}
+              {lead.erp_pushed && <Badge tone="cyan">已推 ERP</Badge>}
+            </div>
+
+            {lc && (
+              <div className="locate">
+                <h4>⚡ QQ 3 秒定位卡 — 在 QQ 里快速找到这条发言</h4>
+                <dl className="kv">
+                  <dt>群名</dt><dd>{lc.group_name || '—'}</dd>
+                  <dt>群号</dt><dd className="row"><span className="mono">{lc.group_id || '—'}</span>
+                    {lc.group_id && <button className="btn sm" onClick={() => copyText(String(lc.group_id), '群号已复制')}>复制群号</button>}</dd>
+                  <dt>发言人</dt><dd>{lc.author_name || '—'}</dd>
+                  <dt>精确时间</dt><dd>{fmtTime(lc.occurred_at)}</dd>
+                  <dt>原文</dt><dd>{lc.text}</dd>
+                </dl>
+                <div className="btn-row mt">
+                  <button className="btn sm" onClick={() => copyText(lc.text || '', '原文已复制，去群里搜索定位')}>复制原文去群内搜索</button>
+                </div>
+                <div className="small muted mt">提示：打开 QQ 群 → 聊天记录搜索 → 粘贴原文或按发言人+时间定位。</div>
+              </div>
+            )}
+
+            <div className="section"><h4>原文与上下文</h4>
+              {(lead.context_before || lc?.context_before) && <><div className="small muted">上文</div><div className="context mb">{lead.context_before || lc?.context_before}</div></>}
+              <div className="quote">{lead.text}</div>
+              <dl className="kv mt">
+                <dt>作者</dt><dd>{lead.author_name || '—'} <span className="muted mono small">{lead.author_external_id || ''}</span></dd>
+                <dt>来源群</dt><dd>{lead.community_name || '—'} <span className="muted mono small">{lead.community_external_id || ''}</span></dd>
+                <dt>创建时间</dt><dd>{fmtTime(lead.created_at)}</dd>
+                {lead.first_replied_at && <><dt>首次回复</dt><dd>{fmtTime(lead.first_replied_at)}</dd></>}
+                {lead.budget_signal && <><dt>预算信号</dt><dd>{lead.budget_signal}</dd></>}
+                {lead.deal_amount_cny != null && <><dt>成交金额</dt><dd>¥{lead.deal_amount_cny}</dd></>}
+              </dl>
+            </div>
+
+            <div className="section"><h4>判定理由</h4>
+              <div>{lead.reason || '—'}</div>
+              {lead.reply_angle && <div className="mt"><span className="muted small">回复切入点：</span>{lead.reply_angle}</div>}
+              <div className="row mt small muted"><span>意图 {lead.intent_type || '—'}</span><span>紧急度 {lead.urgency ?? '—'}</span></div>
+            </div>
+
+            <div className="section"><h4>状态流转</h4>
+              {(NEXT[lead.status] || []).length === 0
+                ? <div className="muted small">已是终态（{STATUS_LABEL[lead.status]}），不可再流转。</div>
+                : <div className="btn-row">
+                    {(NEXT[lead.status] || []).map(s => (
+                      <button key={s} className={`btn sm ${s === 'won' ? 'primary' : ''}`} disabled={!!busy}
+                        onClick={() => act('st' + s, () => api.post(`/api/leads/${id}/status`,
+                          { status: s, ...(s === 'won' && deal ? { deal_amount_cny: Number(deal) } : {}) }), `已流转到「${STATUS_LABEL[s]}」`)}>
+                        → {STATUS_LABEL[s]}</button>
+                    ))}
+                  </div>}
+              <div className="row mt"><div style={{ width: 200 }}><label>成交金额（¥，流转到已成交时带上）</label>
+                <input type="number" min={0} placeholder="如 5000" value={deal} onChange={e => setDeal(e.target.value)} /></div></div>
+            </div>
+
+            <div className="section"><h4>快速标注（校准评分）</h4>
+              <div className="btn-row">
+                {([['is_customer', '✓ 是客户'], ['not_customer', '✗ 不是客户'], ['vendor_pitch', '同行广告']] as const).map(([v, label]) => (
+                  <button key={v} className={`btn sm ${lead.feedback === v ? 'primary' : ''}`} disabled={!!busy}
+                    onClick={() => act('fb' + v, () => api.post(`/api/leads/${id}/feedback`, { feedback: v }), '已标注')}>{label}</button>
+                ))}
+              </div>
+            </div>
+
+            <div className="section"><h4>负责人</h4>
+              <div className="row"><div className="grow"><input placeholder="负责人用户 ID（assignee_id）" value={assignee} onChange={e => setAssignee(e.target.value)} /></div>
+                <button className="btn" disabled={!!busy || !assignee.trim()}
+                  onClick={() => act('assign', () => api.post(`/api/leads/${id}/assign`, { assignee_id: assignee.trim() }), '已分配')}>分配</button></div>
+              <div className="small muted mt">当前负责人：{lead.assignee_id || '未分配'}</div>
+            </div>
+
+            <div className="section"><h4>回复草稿（群内版 + 私聊版）</h4>
+              <button className="btn primary" disabled={busy === 'draft'} onClick={async () => {
+                setBusy('draft');
+                try { setDraft(await api.post(`/api/leads/${id}/draft`)); }
+                catch (e) { showError(e); } finally { setBusy(''); }
+              }}>{busy === 'draft' ? '生成中…' : '生成双版草稿'}</button>
+              {draft && <div className="mt">
+                {draft.degraded && <div className="alert warn">模板生成（LLM 未配置/降级），发送前请人工润色。</div>}
+                <label>群内回复</label><div className="quote">{draft.group_reply}</div>
+                <div className="btn-row mt mb"><button className="btn sm" onClick={() => copyText(draft.group_reply || '', '群内版已复制')}>复制群内版</button></div>
+                <label>私聊开场</label><div className="quote">{draft.private_reply}</div>
+                <div className="btn-row mt"><button className="btn sm" onClick={() => copyText(draft.private_reply || '', '私聊版已复制')}>复制私聊版</button></div>
+                <div className="small muted mt">系统不会自动发送，请复制后由你本人发送。</div>
+              </div>}
+            </div>
+
+            <div className="section"><h4>更多操作</h4>
+              <div className="btn-row">
+                <button className="btn" disabled={!!busy} onClick={() => act('erp', async () => {
+                  const r = await api.post(`/api/leads/${id}/push-erp`);
+                  toast(r.stub ? `已推送（stub 模式，ref: ${r.erp_ref || '—'}）` : `已推送 ERP（ref: ${r.erp_ref || '—'}）`, 'ok');
+                })}>推送到 ERP</button>
+                <button className="btn" disabled={!!busy} onClick={() => {
+                  if (confirm(`抑制作者「${lead.author_name || lead.author_external_id}」？之后其发言不再产生线索。`))
+                    act('suppress', () => api.post(`/api/leads/${id}/suppress-author`), '已抑制该作者');
+                }}>抑制作者</button>
+              </div>
+            </div>
+
+            <div className="section"><h4>作者历史（{data.author_history?.length || 0}）</h4>
+              {!data.author_history?.length ? <div className="muted small">该作者暂无其他线索记录。</div>
+                : data.author_history.map((h: any) => (
+                  <div key={h.id} className="row" style={{ borderBottom: '1px solid #eef2f7', padding: '7px 0', alignItems: 'flex-start' }}>
+                    <ScoreBadge score={h.score} /><div className="grow"><div className="lead-text">{h.text}</div>
+                      <div className="small muted">{fmtTime(h.created_at)} · {h.community_name || ''}</div></div>
+                    <StatusBadge status={h.status} />
+                  </div>))}
+            </div>
+
+            <div className="section"><h4>事件时间线</h4>
+              {!data.events?.length ? <div className="muted small">暂无事件。</div>
+                : <ul className="timeline">{data.events.map((ev: any) => (
+                  <li key={ev.id}><div>{ev.event_type}
+                    {ev.from_status && <>：{STATUS_LABEL[ev.from_status] || ev.from_status} → {STATUS_LABEL[ev.to_status] || ev.to_status}</>}
+                    {ev.note && <span className="muted">（{ev.note}）</span>}</div>
+                    <div className="small muted">{fmtTime(ev.created_at)}{ev.actor_id ? ` · ${ev.actor_id}` : ''}</div></li>
+                ))}</ul>}
+            </div>
+          </>
+        )}
+      </aside>
+    </>
+  );
+}

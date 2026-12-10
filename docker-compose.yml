@@ -1,0 +1,67 @@
+# Signal Inbox 部署编排（生产形态参考；本机无 docker 时用 demo 模式直接运行）
+# 用法: cp .env.example .env && 修改密钥 && docker compose up -d --build
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-signal_inbox}
+      POSTGRES_USER: ${POSTGRES_USER:-signal}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-signal}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      PORT: "8080"
+      STORE: ${STORE:-postgres}
+      DATABASE_URL: postgres://${POSTGRES_USER:-signal}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-signal_inbox}
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-production}
+      DEMO_MODE: ${DEMO_MODE:-false}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      ERP_BASE_URL: ${ERP_BASE_URL:-}
+      ERP_SHARED_SECRET: ${ERP_SHARED_SECRET:-}
+      ALERT_WEBHOOK_ALLOWLIST: ${ALERT_WEBHOOK_ALLOWLIST:-}
+      NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
+    ports:
+      - "${SERVER_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    # QQ 实例由实例管理器经 Docker API/CLI 动态创建（一账号一容器），不在 compose 中静态声明。
+    # 模式 B 生产部署需把 docker.sock 以受限方式挂给 server 或使用独立实例管理节点，并评估安全边界。
+
+  # NapCat 实例模板（仅示意单实例形态；实际由实例管理器按租户动态创建，勿直接启用）
+  napcat-template:
+    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
+    profiles: ["template"]
+    environment:
+      ACCOUNT: ""
+      # OneBot 反向 WS 指向 server 网关，令牌由实例管理器注入
+      ONEBOT_WS_URL: ws://server:8080/onebot/v11/ws
+    volumes:
+      - napcat-config:/app/napcat/config
+      - napcat-qq:/app/.config/QQ
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    cpus: 0.5
+    # WebUI(6099)/OneBot(3000/3001) 端口绝不映射到宿主机公网
+
+volumes:
+  pgdata:
+  napcat-config:
+  napcat-qq:

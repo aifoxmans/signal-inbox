@@ -1,0 +1,419 @@
+//! Integration tests via axum Router + tower oneshot (no ports), plus one
+//! real-port WebSocket test for the OneBot reverse-WS gateway.
+
+use axum::{body::Body, http::{Request, StatusCode}, Router};
+use serde_json::{json, Value};
+use signal_inbox::{build_app, config::Config, AppState};
+use tower::ServiceExt;
+
+fn test_app() -> (Router, AppState) {
+    let mut config = Config::default();
+    config.demo_mode = true;
+    config.spawn_background = false;
+    config.alert_webhook_allowlist = vec!["127.0.0.1".into()];
+    let state = AppState::memory(config);
+    (build_app(state.clone()), state)
+}
+
+async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Option<Value>)
+    -> (StatusCode, Value)
+{
+    let mut builder = Request::builder().method(method).uri(uri)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        builder = builder.header("authorization", format!("Bearer {}", t));
+    }
+    let req = builder.body(Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+async fn register(app: &Router, email: &str) -> String {
+    let (status, v) = call(app, "POST", "/api/auth/register", None,
+        Some(json!({"tenant_name": "测试租户", "email": email, "password": "secret123"}))).await;
+    assert_eq!(status, StatusCode::OK, "register: {}", v);
+    v["token"].as_str().unwrap().to_string()
+}
+
+/// Full QQ mock flow: create -> mock-login -> enable group -> group message
+/// becomes a lead; private + unlisted messages dropped; send action 403.
+async fn qq_setup(app: &Router, token: &str) -> String {
+    let (s, v) = call(app, "POST", "/api/qq/instances", Some(token), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "create qq: {}", v);
+    assert!(v["onebot_token"].as_str().is_some());
+    assert_eq!(v["state"], "awaiting_qr");
+    assert!(v["qr_payload"].as_str().unwrap().contains("mock"));
+    let id = v["id"].as_str().unwrap().to_string();
+    let (s, v) = call(app, "POST", &format!("/api/qq/instances/{}/mock-login", id),
+        Some(token), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "mock-login: {}", v);
+    assert_eq!(v["state"], "online");
+    let (s, groups) = call(app, "GET", &format!("/api/qq/instances/{}/groups", id),
+        Some(token), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(groups.as_array().unwrap().len(), 3);
+    assert!(groups.as_array().unwrap().iter().all(|g| g["enabled"] == false));
+    let groups: Vec<Value> = groups.as_array().unwrap().iter().map(|g| json!({
+        "external_id": g["external_id"], "name": g["name"],
+        "enabled": g["external_id"] == "10001"})).collect();
+    let (s, _) = call(app, "PUT", &format!("/api/qq/instances/{}/groups", id),
+        Some(token), Some(json!({"groups": groups}))).await;
+    assert_eq!(s, StatusCode::OK);
+    id
+}
+
+fn group_event(group: i64, user: i64, msg_id: i64, text: &str) -> Value {
+    json!({"post_type": "message", "message_type": "group", "group_id": group,
+        "user_id": user, "message_id": msg_id, "raw_message": text,
+        "sender": {"nickname": "卖家小王", "card": ""}, "time": 1799999999})
+}
+
+#[tokio::test]
+async fn qq_flow_lead_private_drop_and_action_forbidden() {
+    let (app, state) = test_app();
+    let token = register(&app, "a@test.com").await;
+    let id = qq_setup(&app, &token).await;
+
+    // send-class action hard-rejected + audited
+    let (s, v) = call(&app, "POST", &format!("/api/qq/instances/{}/action", id),
+        Some(&token), Some(json!({"action": "send_group_msg", "params": {}}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(v["error"]["code"], "ACTION_FORBIDDEN");
+    let (s, v) = call(&app, "POST", &format!("/api/qq/instances/{}/action", id),
+        Some(&token), Some(json!({"action": "get_group_list", "params": {}}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    let (_, audit) = call(&app, "GET", "/api/audit-logs", Some(&token), None).await;
+    assert!(audit.as_array().unwrap().iter()
+        .any(|l| l["action"] == "qq.action_forbidden"));
+
+    // private message dropped
+    let (s, v) = call(&app, "POST", &format!("/api/qq/instances/{}/mock-event", id),
+        Some(&token), Some(json!({"event": {"post_type": "message",
+            "message_type": "private", "user_id": 42, "message_id": 1,
+            "raw_message": "求推荐海外仓多少钱", "sender": {"nickname": "x"},
+            "time": 1799999999}}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["reason"], "private_dropped");
+
+    // unlisted group (10002 not enabled) dropped
+    let (_, v) = call(&app, "POST", &format!("/api/qq/instances/{}/mock-event", id),
+        Some(&token), Some(json!({"event": group_event(10002, 42, 2, "求推荐海外仓多少钱？")}))).await;
+    assert_eq!(v["reason"], "community_not_enabled");
+
+    // non-matching message in enabled group: no lead, nothing persisted
+    let (_, v) = call(&app, "POST", &format!("/api/qq/instances/{}/mock-event", id),
+        Some(&token), Some(json!({"event": group_event(10001, 42, 3, "今天天气不错")}))).await;
+    assert_eq!(v["reason"], "no_match");
+    signal_inbox::pipeline::process_pending(&state).await;
+    let (_, leads) = call(&app, "GET", "/api/leads", Some(&token), None).await;
+    assert_eq!(leads["total"], 0);
+    let seen = state.store.list("messages_seen", None).await;
+    assert_eq!(seen.len(), 0, "non-match must not persist messages_seen");
+
+    // matching group message -> lead (>=70 -> alert)
+    let (_, v) = call(&app, "POST", &format!("/api/qq/instances/{}/mock-event", id),
+        Some(&token), Some(json!({"event": group_event(10001, 42, 4,
+            "求推荐靠谱的海外仓，多少钱？急着发货")}))).await;
+    assert_eq!(v["reason"], "queued", "{}", v);
+    signal_inbox::pipeline::process_pending(&state).await;
+    let (_, leads) = call(&app, "GET", "/api/leads", Some(&token), None).await;
+    assert_eq!(leads["total"], 1, "{}", leads);
+    let lead = &leads["items"][0];
+    assert!(lead["score"].as_i64().unwrap() >= 70);
+    assert_eq!(lead["platform"], "qq");
+    assert_eq!(lead["locate_card"]["group_id"], "10001");
+    assert_eq!(lead["scoring_degraded"], true); // no LLM key -> rule scoring
+    let (_, alerts) = call(&app, "GET", "/api/alerts", Some(&token), None).await;
+    assert!(alerts.as_array().unwrap().iter().any(|a| a["kind"] == "high_score"));
+
+    // duplicate message (same message_id) deduped
+    let (_, v) = call(&app, "POST", &format!("/api/qq/instances/{}/mock-event", id),
+        Some(&token), Some(json!({"event": group_event(10001, 42, 4,
+            "求推荐靠谱的海外仓，多少钱？急着发货")}))).await;
+    assert_eq!(v["reason"], "duplicate");
+    signal_inbox::pipeline::process_pending(&state).await;
+    let (_, leads) = call(&app, "GET", "/api/leads", Some(&token), None).await;
+    assert_eq!(leads["total"], 1);
+}
+
+#[tokio::test]
+async fn cross_tenant_isolation() {
+    let (app, state) = test_app();
+    let token_a = register(&app, "a2@test.com").await;
+    let token_b = register(&app, "b2@test.com").await;
+    let (_, v) = call(&app, "POST", "/api/manual/submit", Some(&token_a),
+        Some(json!({"text": "求推荐靠谱的海外仓，多少钱？急"}))).await;
+    assert_eq!(v["is_lead"], true, "{}", v);
+    let lead_id = v["lead_id"].as_str().unwrap().to_string();
+    let _ = state;
+    // B sees no leads and cannot fetch A's lead
+    let (_, leads_b) = call(&app, "GET", "/api/leads", Some(&token_b), None).await;
+    assert_eq!(leads_b["total"], 0);
+    let (s, _) = call(&app, "GET", &format!("/api/leads/{}", lead_id), Some(&token_b), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(&app, "POST", &format!("/api/leads/{}/status", lead_id),
+        Some(&token_b), Some(json!({"status": "replied"}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // unauthenticated rejected
+    let (s, _) = call(&app, "GET", "/api/leads", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn lead_lifecycle_and_feedback_and_draft() {
+    let (app, _state) = test_app();
+    let token = register(&app, "c@test.com").await;
+    let (_, v) = call(&app, "POST", "/api/manual/submit", Some(&token),
+        Some(json!({"text": "有没有好用的ERP推荐一下，想找靠谱的"}))).await;
+    assert_eq!(v["is_lead"], true, "{}", v);
+    let id = v["lead_id"].as_str().unwrap().to_string();
+    // illegal: won -> new (first jump to won is legal forward)
+    let (s, _) = call(&app, "POST", &format!("/api/leads/{}/status", id),
+        Some(&token), Some(json!({"status": "won", "deal_amount_cny": 5000}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&app, "POST", &format!("/api/leads/{}/status", id),
+        Some(&token), Some(json!({"status": "new"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(v["error"]["code"], "ILLEGAL_TRANSITION");
+    let (s, v) = call(&app, "POST", &format!("/api/leads/{}/feedback", id),
+        Some(&token), Some(json!({"feedback": "is_customer"}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["feedback"], "is_customer");
+    let (s, v) = call(&app, "POST", &format!("/api/leads/{}/draft", id),
+        Some(&token), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["degraded"], true);
+    assert!(!v["group_reply"].as_str().unwrap().is_empty());
+    let (s, v) = call(&app, "POST", &format!("/api/leads/{}/push-erp", id),
+        Some(&token), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["stub"], true);
+    let (_, roi) = call(&app, "GET", "/api/stats/roi?days=30", Some(&token), None).await;
+    assert_eq!(roi["funnel"]["won"], 1);
+    assert_eq!(roi["deal_amount_cny"], 5000.0);
+}
+
+#[tokio::test]
+async fn tier2_risk_ack_and_telegram_flow() {
+    let (app, _state) = test_app();
+    let token = register(&app, "d@test.com").await;
+    let (s, v) = call(&app, "POST", "/api/sources", Some(&token),
+        Some(json!({"kind": "telegram", "name": "tg", "risk_ack": false}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], "RISK_ACK_REQUIRED");
+
+    let (s, v) = call(&app, "POST", "/api/telegram/sessions", Some(&token),
+        Some(json!({"phone": "+8613800000000", "risk_ack": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    let id = v["id"].as_str().unwrap().to_string();
+    // duplicate session for same phone -> lease conflict
+    let (s, v) = call(&app, "POST", "/api/telegram/sessions", Some(&token),
+        Some(json!({"phone": "+8613800000000", "risk_ack": true}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{}", v);
+    // wrong code, then flood trigger, then correct after flood? flood blocks.
+    let (s, _) = call(&app, "POST", &format!("/api/telegram/sessions/{}/verify", id),
+        Some(&token), Some(json!({"code": "00000"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v) = call(&app, "POST", &format!("/api/telegram/sessions/{}/verify", id),
+        Some(&token), Some(json!({"code": "12345"}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["state"], "online");
+    let (_, chats) = call(&app, "GET", &format!("/api/telegram/sessions/{}/chats", id),
+        Some(&token), None).await;
+    assert_eq!(chats.as_array().unwrap().len(), 2);
+    let (s, _) = call(&app, "DELETE", &format!("/api/telegram/sessions/{}", id),
+        Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn erp_ticket_single_use_and_entitlements() {
+    let (app, _state) = test_app();
+    // demo mode: unsigned ERP calls allowed
+    let (s, v) = call(&app, "POST", "/api/integration/erp/tenants", None,
+        Some(json!({"erp_tenant_id": "erp-1", "name": "ERP租户",
+            "admin_email": "boss@erp.com", "plan": "erp_addon"}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["linked"], true);
+    let (s, v) = call(&app, "POST", "/api/integration/erp/ticket", None,
+        Some(json!({"erp_tenant_id": "erp-1", "email": "boss@erp.com"}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    let ticket = v["ticket"].as_str().unwrap().to_string();
+    assert_eq!(v["expires_in"], 60);
+    let (s, v) = call(&app, "POST", "/api/integration/erp/ticket/exchange", None,
+        Some(json!({"ticket": ticket.clone()}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert!(v["token"].as_str().is_some());
+    // second exchange -> 401
+    let (s, _) = call(&app, "POST", "/api/integration/erp/ticket/exchange", None,
+        Some(json!({"ticket": ticket}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // entitlements webhook
+    let (s, v) = call(&app, "POST", "/api/integration/erp/entitlements", None,
+        Some(json!({"erp_tenant_id": "erp-1", "plan": "pro", "status": "active"}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["max_qq_accounts"], 3);
+}
+
+#[tokio::test]
+async fn billing_stub_upgrade_and_ssrf() {
+    let (app, _state) = test_app();
+    let token = register(&app, "e@test.com").await;
+    let (_, plans) = call(&app, "GET", "/api/billing/plans", Some(&token), None).await;
+    assert_eq!(plans.as_array().unwrap().len(), 4);
+    let (s, v) = call(&app, "POST", "/api/billing/checkout", Some(&token),
+        Some(json!({"plan": "pro"}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["amount_cny"], 599);
+    let order_id = v["order_id"].as_str().unwrap().to_string();
+    let (s, v) = call(&app, "POST",
+        &format!("/api/billing/orders/{}/confirm-stub", order_id), Some(&token), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    let (_, ent) = call(&app, "GET", "/api/entitlements", Some(&token), None).await;
+    assert_eq!(ent["plan"], "pro");
+    assert_eq!(ent["llm_daily_limit"], 5000);
+
+    // SSRF: wecom url to private ip / wrong host rejected
+    let (s, v) = call(&app, "PUT", "/api/alert-settings", Some(&token),
+        Some(json!({"wecom_webhook_url": "https://169.254.169.254/hook",
+            "web_push_enabled": true}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], "SSRF_BLOCKED");
+    let (s, _) = call(&app, "PUT", "/api/alert-settings", Some(&token),
+        Some(json!({"wecom_webhook_url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x",
+            "web_push_enabled": true}))).await;
+    assert_eq!(s, StatusCode::OK);
+    // open webhook to private ip rejected
+    let (s, _) = call(&app, "POST", "/api/webhooks", Some(&token),
+        Some(json!({"url": "https://10.0.0.1/hook", "events": ["lead.created"]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn reddit_poll_and_digest_and_system() {
+    let (app, _state) = test_app();
+    let token = register(&app, "f@test.com").await;
+    let (s, _) = call(&app, "POST", "/api/reddit/connect", Some(&token),
+        Some(json!({"subreddit": "crossborder"}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&app, "POST", "/api/reddit/poll-now", Some(&token), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["fetched"], 3);
+    assert!(v["leads_created"].as_i64().unwrap() >= 1, "{}", v);
+    let (s, v) = call(&app, "POST", "/api/alerts/daily-digest", Some(&token), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["kind"], "daily_digest");
+    let (s, v) = call(&app, "GET", "/api/system/status", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["store"], "memory");
+    assert_eq!(v["demo_mode"], true);
+    let (s, v) = call(&app, "GET", "/healthz", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["ok"], true);
+}
+
+#[tokio::test]
+async fn ring_buffer_context_and_burst_merge() {
+    let (app, state) = test_app();
+    let token = register(&app, "g@test.com").await;
+    let id = qq_setup(&app, &token).await;
+    // context message (no match) then burst: short intent + category follow-up
+    let base = 1799999000i64;
+    let mut ev = group_event(10001, 7, 10, "大家最近发货还顺利吗");
+    ev["time"] = json!(base);
+    call(&app, "POST", &format!("/api/qq/instances/{}/mock-event", id),
+        Some(&token), Some(json!({"event": ev}))).await;
+    let mut ev = group_event(10001, 8, 11, "求推荐");
+    ev["time"] = json!(base + 5);
+    call(&app, "POST", &format!("/api/qq/instances/{}/mock-event", id),
+        Some(&token), Some(json!({"event": ev}))).await;
+    // same author within 20s: merged text hits prescreen (求推荐 + 海外仓/多少钱)
+    let mut ev = group_event(10001, 8, 12, "靠谱的海外仓，多少钱？");
+    ev["time"] = json!(base + 10);
+    let (_, v) = call(&app, "POST", &format!("/api/qq/instances/{}/mock-event", id),
+        Some(&token), Some(json!({"event": ev}))).await;
+    assert_eq!(v["reason"], "queued", "burst merge should queue: {}", v);
+    signal_inbox::pipeline::process_pending(&state).await;
+    let (_, leads) = call(&app, "GET", "/api/leads", Some(&token), None).await;
+    assert_eq!(leads["total"], 1, "{}", leads);
+    let lead = &leads["items"][0];
+    assert!(lead["text"].as_str().unwrap().contains("求推荐"));
+    assert!(!lead["context_before"].as_array().unwrap().is_empty());
+}
+
+/// Real reverse-WS path: spawn server on ephemeral port, connect with
+/// tokio-tungstenite as a fake NapCat, send login + group + private events.
+#[tokio::test]
+async fn onebot_reverse_ws_real_socket() {
+    use futures_util::{SinkExt, StreamExt};
+    let mut config = Config::default();
+    config.demo_mode = true;
+    config.spawn_background = false;
+    let state = AppState::memory(config);
+    let app = build_app(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = format!("http://{}", addr);
+    let http = reqwest::Client::new();
+    let v: Value = http.post(format!("{}/api/auth/register", base))
+        .json(&json!({"tenant_name": "t", "email": "ws@test.com", "password": "secret123"}))
+        .send().await.unwrap().json().await.unwrap();
+    let token = v["token"].as_str().unwrap().to_string();
+    let v: Value = http.post(format!("{}/api/qq/instances", base))
+        .bearer_auth(&token).json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let inst_id = v["id"].as_str().unwrap().to_string();
+    let onebot_token = v["onebot_token"].as_str().unwrap().to_string();
+
+    // bad token rejected
+    let bad = tokio_tungstenite::connect_async(
+        format!("ws://{}/onebot/v11/ws?token=wrong", addr)).await;
+    assert!(bad.is_err());
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(
+        format!("ws://{}/onebot/v11/ws?token={}", addr, onebot_token)).await.unwrap();
+    // login event -> online + mock groups seeded
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        json!({"post_type": "meta_event", "meta_event_type": "login"}).to_string()))
+        .await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let v: Value = http.get(format!("{}/api/qq/instances/{}", base, inst_id))
+        .bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["state"], "online", "{}", v);
+    // enable group 10001
+    let groups: Value = http.get(format!("{}/api/qq/instances/{}/groups", base, inst_id))
+        .bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    let groups: Vec<Value> = groups.as_array().unwrap().iter().map(|g| json!({
+        "external_id": g["external_id"], "name": g["name"],
+        "enabled": g["external_id"] == "10001"})).collect();
+    http.put(format!("{}/api/qq/instances/{}/groups", base, inst_id))
+        .bearer_auth(&token).json(&json!({"groups": groups}))
+        .send().await.unwrap();
+    // server may dispatch get_group_list over WS; drain with timeout
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), ws.next()).await;
+    // group message -> lead (worker spawn inside gateway processes it)
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        group_event(10001, 99, 500, "求推荐靠谱的海外仓，多少钱？急").to_string()))
+        .await.unwrap();
+    // private message dropped
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({
+        "post_type": "message", "message_type": "private", "user_id": 99,
+        "message_id": 501, "raw_message": "求推荐海外仓多少钱",
+        "sender": {"nickname": "x"}, "time": 1799999999}).to_string())).await.unwrap();
+    let mut total = 0;
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let v: Value = http.get(format!("{}/api/leads", base))
+            .bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+        total = v["total"].as_i64().unwrap_or(0);
+        if total >= 1 { break; }
+    }
+    assert_eq!(total, 1);
+    let v: Value = http.get(format!("{}/api/qq/instances/{}", base, inst_id))
+        .bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["private_dropped"], 1);
+    ws.close(None).await.ok();
+}

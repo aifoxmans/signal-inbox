@@ -1,0 +1,158 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { api, copyText, fmtTime, showError, toast } from '../api';
+import { Badge, ConnBadge, Empty, ErrorBox, Loading, PageHead, Switch, useLoad } from '../components/ui';
+
+export default function Qq() {
+  const { data, loading, error, reload } = useLoad<any[]>(() => api.get('/api/qq/instances'));
+  const [name, setName] = useState(''); const [busy, setBusy] = useState(false);
+  const [created, setCreated] = useState<any>(null);
+  const [selId, setSelId] = useState<string | null>(null);
+
+  const create = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post('/api/qq/instances', name.trim() ? { name: name.trim() } : {});
+      setCreated(r); setSelId(r.id); setName(''); toast('QQ 实例已创建，请扫码登录', 'ok'); reload();
+    } catch (e) { showError(e); } finally { setBusy(false); }
+  };
+
+  return (
+    <div>
+      <PageHead title="QQ 实例" desc="模式 B 平台托管 · 只读监听白名单群 · 不自动发消息">
+        <button className="btn" onClick={reload}>↻ 刷新</button>
+      </PageHead>
+      <div className="alert warn">账号风险提示：QQ 个人账号接入存在被限制/封禁风险。系统仅只读监听你勾选的白名单群，发送类操作被服务端硬拦截。建议使用小号并控制监听群数量。</div>
+      <div className="card mb"><h3>创建实例</h3>
+        <div className="toolbar" style={{ marginBottom: 0 }}>
+          <div className="field wide"><label>实例名称（可选）</label>
+            <input placeholder="如：QQ 小号 1" value={name} onChange={e => setName(e.target.value)} /></div>
+          <button className="btn primary" disabled={busy} onClick={create}>{busy ? '创建中…' : '创建并扫码登录'}</button>
+        </div>
+        {created?.onebot_token && <div className="alert info mt" style={{ marginBottom: 0 }}>
+          OneBot Token（仅显示一次，请妥善保存）：<span className="mono">{created.onebot_token}</span>
+          <button className="btn sm" style={{ marginLeft: 10 }} onClick={() => copyText(created.onebot_token, 'Token 已复制')}>复制</button>
+        </div>}
+      </div>
+
+      {loading ? <div className="card"><Loading /></div>
+        : error ? <div className="card"><ErrorBox msg={error} onRetry={reload} /></div>
+        : !data?.length ? <div className="card"><Empty text="暂无 QQ 实例" hint="创建后扫码登录，再勾选要监听的群白名单" /></div>
+        : data.map(inst => (
+          <div key={inst.id} className="card mb">
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <div className="row"><b>{inst.name || 'QQ 实例'}</b><ConnBadge s={inst.state} />
+                {inst.qq_uin && <Badge tone="outline">QQ {inst.qq_uin}</Badge>}
+                <span className="muted small">心跳 {fmtTime(inst.last_heartbeat_at)}</span></div>
+              <div className="btn-row">
+                <button className="btn sm" onClick={() => setSelId(selId === inst.id ? null : inst.id)}>{selId === inst.id ? '收起' : '登录 / 群白名单'}</button>
+                <button className="btn sm" onClick={async () => {
+                  try { await api.post(`/api/qq/instances/${inst.id}/restart`); toast('已请求重启', 'ok'); reload(); } catch (e) { showError(e); }
+                }}>重启</button>
+                <button className="btn sm" onClick={async () => {
+                  if (!confirm('删除该实例？将归档并销毁会话。')) return;
+                  try { await api.del(`/api/qq/instances/${inst.id}`); toast('已删除', 'ok'); if (selId === inst.id) setSelId(null); reload(); } catch (e) { showError(e); }
+                }}>删除</button>
+              </div>
+            </div>
+            <div className="small muted mono mt">{inst.id}</div>
+            {selId === inst.id && <InstanceDetail id={inst.id} onStateChange={reload} />}
+          </div>
+        ))}
+    </div>
+  );
+}
+
+function InstanceDetail({ id, onStateChange }: { id: string; onStateChange: () => void }) {
+  const [inst, setInst] = useState<any>(null); const [qr, setQr] = useState<any>(null);
+  const [groups, setGroups] = useState<any[]>([]); const [gLoading, setGLoading] = useState(false);
+  const [busy, setBusy] = useState(''); const timer = useRef<any>(null);
+
+  const poll = async () => {
+    try {
+      const d = await api.get(`/api/qq/instances/${id}`); setInst(d);
+      if (['awaiting_qr', 'provisioning', 'qr_scanned', 'needs_verify'].includes(d.state)) {
+        try { setQr(await api.get(`/api/qq/instances/${id}/login-qrcode`)); } catch { /* 二维码未就绪 */ }
+      }
+      if (d.state === 'online') onStateChange();
+    } catch { /* 轮询失败静默，下轮重试 */ }
+  };
+  useEffect(() => {
+    poll(); timer.current = setInterval(poll, 3000);
+    return () => clearInterval(timer.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+
+  const loadGroups = async () => {
+    setGLoading(true);
+    try { setGroups(await api.get(`/api/qq/instances/${id}/groups`)); }
+    catch (e) { showError(e); } finally { setGLoading(false); }
+  };
+  useEffect(() => { if (inst?.state === 'online' && groups.length === 0) loadGroups(); /* eslint-disable-next-line */ }, [inst?.state]);
+
+  const saveGroups = async () => {
+    setBusy('save');
+    try {
+      await api.put(`/api/qq/instances/${id}/groups`, { groups: groups.map(g => ({ external_id: g.external_id, name: g.name, enabled: !!g.enabled })) });
+      toast(`白名单已保存（监听 ${groups.filter(g => g.enabled).length} 个群）`, 'ok');
+    } catch (e) { showError(e); } finally { setBusy(''); }
+  };
+
+  const mockLogin = async () => {
+    setBusy('mock');
+    try { await api.post(`/api/qq/instances/${id}/mock-login`); toast('模拟扫码登录成功（mock）', 'ok'); await poll(); onStateChange(); }
+    catch (e) { showError(e); } finally { setBusy(''); }
+  };
+
+  const state = inst?.state;
+  return (
+    <div className="mt" style={{ borderTop: '1px solid #e2e8f0', paddingTop: 16 }}>
+      <div className="grid2">
+        <div>
+          <h3 style={{ marginTop: 0 }}>扫码登录</h3>
+          <div className="row mb"><span className="muted small">当前状态</span><ConnBadge s={state} />
+            {inst?.qr_expires_at && <span className="muted small">二维码过期 {fmtTime(inst.qr_expires_at)}</span>}</div>
+          {state === 'online' ? <div className="alert info">已在线{inst.qq_uin ? `（QQ ${inst.qq_uin}）` : ''}，可勾选右侧群白名单开始监听。</div>
+            : (
+              <>
+                <div className="qr-box">
+                  <div className="qr-grid">{Array.from({ length: 81 }).map((_, i) => (
+                    <i key={i} className={((i * 37 + (qr?.qr_payload?.length || 7) * 13) % 5) < 2 ? 'on' : ''} />))}</div>
+                  <div className="small">{state === 'qr_scanned' ? '已扫码，请在手机上确认' : state === 'needs_verify' ? '需要安全验证，请在手机上完成' : '请用手机 QQ 扫码登录'}</div>
+                </div>
+                <div className="small muted mt">二维码 payload（占位展示，正式二维码由实例网关渲染）：</div>
+                <div className="mono small" style={{ background: '#f8fafc', padding: 10, borderRadius: 8, maxHeight: 90, overflow: 'auto' }}>
+                  {qr?.qr_payload || inst?.qr_payload || '等待二维码生成…（状态每 3 秒自动刷新）'}
+                </div>
+                {(qr?.qr_payload || inst?.qr_payload) &&
+                  <button className="btn sm mt" onClick={() => copyText(qr?.qr_payload || inst.qr_payload, 'qr_payload 已复制')}>复制 qr_payload</button>}
+                <div className="alert warn mt">Mock / 演示环境提示：后端 mock 驱动时无需真实扫码，点击下方按钮模拟登录。</div>
+                <button className="btn primary" disabled={busy === 'mock'} onClick={mockLogin}>
+                  {busy === 'mock' ? '模拟中…' : '模拟扫码登录（mock）'}</button>
+              </>
+            )}
+        </div>
+        <div>
+          <div className="row" style={{ justifyContent: 'space-between' }}>
+            <h3 style={{ marginTop: 0 }}>群白名单</h3>
+            <button className="btn sm" disabled={gLoading} onClick={loadGroups}>{gLoading ? '同步中…' : '同步群列表'}</button>
+          </div>
+          <div className="small muted mb">仅勾选的群会被监听；未勾选群的消息直接丢弃。</div>
+          {gLoading ? <Loading text="向实例请求群列表…" />
+            : groups.length === 0 ? <Empty text="暂无群列表" hint={state === 'online' ? '点击「同步群列表」' : '登录在线后可同步群列表'} />
+            : <>
+                <div style={{ maxHeight: 380, overflowY: 'auto' }}>
+                  {groups.map((g, i) => (
+                    <div key={g.external_id} className="row" style={{ padding: '8px 0', borderBottom: '1px solid #eef2f7' }}>
+                      <Switch checked={!!g.enabled} onChange={v => setGroups(gs => gs.map((x, j) => j === i ? { ...x, enabled: v } : x))} />
+                      <div className="grow"><b>{g.name}</b><div className="small muted mono">{g.external_id}</div></div>
+                    </div>
+                  ))}
+                </div>
+                <button className="btn primary mt" disabled={busy === 'save'} onClick={saveGroups}>
+                  {busy === 'save' ? '保存中…' : `保存白名单（已选 ${groups.filter(g => g.enabled).length}/${groups.length}）`}</button>
+              </>}
+        </div>
+      </div>
+    </div>
+  );
+}
