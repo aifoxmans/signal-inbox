@@ -22,7 +22,7 @@ cd server && cargo run -j2     # DEMO_MODE=true, STORE=memory, http://localhost:
 
 QQ：OneBot11 反向 WS 网关（令牌鉴权、私聊丢弃、白名单外丢弃、heartbeat、echo）、发送类动作硬拒绝 403+审计、仅放行 get_login_info/get_group_list、实例 8 态状态机+5 分钟扫码回收、Docker 驱动接口（硬化参数）+Mock 驱动（无 docker 自动降级并标 driver=mock）、OneBot 模拟器脚本。
 
-TG：登录流程 API（验证码/2FA 不落库）、租约锁、FLOOD_WAIT 退避、白名单、无写操作路径、mock 驱动；grammers 适配层在 feature `telegram-mtproto` 后且编译通过（真实 update 入流水线需部署时接线）。
+TG：登录流程 API（验证码/2FA 不落库）、租约锁、FLOOD_WAIT 退避、白名单、无写操作路径、mock 驱动；grammers 适配层在 feature `telegram-mtproto` 后且编译通过；update 入流水线已接线（2026-12-11 补：`run_update_loop` 只读消费 NewMessage→白名单/私聊/自发消息门控→pipeline::ingest，`sync_dialogs` 把已加入群登记为默认禁用待勾选白名单，租约心跳+销毁即停；门控逻辑 3 个单测覆盖，真实账号联调仍待 api_id/api_hash+验证码）。
 
 Discord/Reddit：连接器接口+配置登记+回调/轮询骨架+mock 验证；手动提交完整可用。
 
@@ -41,7 +41,7 @@ Discord/Reddit：连接器接口+配置登记+回调/轮询骨架+mock 验证；
 ## mock 与真实的边界（不夸大）
 
 已真实实现并验证：全部业务逻辑、流水线、网关协议处理、状态机、隔离、安全校验、前端全页面。
-仅 mock/stub（需外部条件才能真实验证）：QQ 扫码登录与 NapCat 容器（无 docker/账号）、TG 真实 MTProto 登录（无账号/api_id）、LLM 精排（无 key，走规则降级）、Discord/Reddit 真实数据（无凭据）、企微真实投递（本地接收器验证）、ERP 真实对接（签名协议+stub）、支付（stub 状态机）、Web Push/邮件（占位记录）。
+仅 mock/stub（需外部条件才能真实验证）：QQ 扫码登录与 NapCat 容器（无 docker/账号）、TG 真实 MTProto 登录与真实 update 流（无账号/api_id；接线代码已就绪并单测，差真实登录验证）、LLM 精排（无 key，走规则降级）、Discord/Reddit 真实数据（无凭据）、企微真实投递（本地接收器验证）、ERP 真实对接（签名协议+stub）、支付（stub 状态机）、Web Push/邮件（占位记录）。
 
 已知限制：密码哈希为 salt+迭代 SHA-256（生产换 argon2）；SSRF 不防 DNS rebinding；CORS demo 全放行；连发合并会把同作者 20 秒内前文拼入线索文本（上下文与原文未完全分离）；预筛每消息重建 AC、jobs 串行（demo 规模）；二维码为占位图+payload 文本；负责人分配手填 ID（无成员列表接口）。
 
