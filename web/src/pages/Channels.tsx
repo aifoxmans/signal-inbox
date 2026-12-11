@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { api, ApiError, showError, toast } from '../api';
 import { useFallbackPoll, useRealtime } from '../realtime';
 import { Badge, ConnBadge, Empty, ErrorBox, Loading, Modal, PageHead, RelTime, Switch, useLoad } from '../components/ui';
@@ -129,7 +129,7 @@ function ChannelDrawer({ c, onClose, reload }: { c: any; onClose: () => void; re
         <div className="section"><ProxyEditor sourceId={c.source_id} kind={c.kind} proxy={c.proxy} onChanged={reload} /></div>}
       {c.kind === 'qq' && <div className="section"><InstanceDetail id={c.channel_id} onStateChange={reload} /></div>}
       {c.kind === 'telegram' && <>
-        <TgVerify c={c} reload={reload} />
+        <TgVerify key={c.channel_id} c={c} reload={reload} />
         <div className="section"><TgChats id={c.channel_id} /></div>
       </>}
       {!['qq', 'telegram'].includes(c.kind) && c.source_id && <SourceCommunities sourceId={c.source_id} />}
@@ -145,8 +145,8 @@ const fmtCountdown = (secs: number) => {
 };
 
 function TgVerify({ c, reload }: { c: any; reload: () => void }) {
-  const [code, setCode] = useState(''); const [password, setPassword] = useState(''); const [busy, setBusy] = useState(false); const [showPw, setShowPw] = useState(false);
-  const codeRef = useRef<HTMLInputElement>(null); const pwRef = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [showPw, setShowPw] = useState(false);
   // Flood countdown: seeded from the channel view (persisted server
   // side) and from FLOOD_WAIT error responses; ticks locally.
   const [floodUntil, setFloodUntil] = useState(0);
@@ -163,38 +163,44 @@ function TgVerify({ c, reload }: { c: any; reload: () => void }) {
   }, [floodLeft > 0]);
   if (!['awaiting_code', 'awaiting_password'].includes(c.raw_state)) return null;
   const flooding = floodLeft > 0;
+  const passwordOnly = c.raw_state === 'awaiting_password';
+  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (busy || flooding) return;
+    // Autofill can replace or clear a field without firing a React change event.
+    const fields = new FormData(event.currentTarget);
+    const code = String(fields.get('si-channels-1') ?? '').trim();
+    const password = String(fields.get('si-tg-2fa') ?? '');
+    if (!passwordOnly && !code) return toast('请填写验证码', 'err');
+    setBusy(true);
+    try {
+      const r = await api.post(`/api/telegram/sessions/${c.channel_id}/verify`,
+        { code, ...(password ? { password } : {}) });
+      toast(r.state === 'awaiting_password' ? '验证码已通过，请填写 2FA 密码' : 'TG 会话已上线', 'ok');
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'FLOOD_WAIT' && e.retryAfterSecs)
+        setFloodUntil(Date.now() + e.retryAfterSecs * 1000);
+      showError(e);
+    } finally {
+      setBusy(false);
+      reload();
+    }
+  };
   return (
     <div className="section"><h4>验证码登录</h4>
       {flooding
         ? <div className="alert warn">TG 限流中（FLOOD_WAIT），请等待 <b>{fmtCountdown(floodLeft)}</b> 后再验证。期间反复点击只会延长限流，按钮已禁用。</div>
-        : <div className="alert info">{c.raw_state === 'awaiting_password'
+        : <div className="alert info">{passwordOnly
           ? <>验证码已通过，请输入两步验证（2FA）密码{c.password_hint ? <>（密码提示：<b>{c.password_hint}</b>）</> : null}。只需填密码，不要再填验证码。</>
           : '请输入 TG 收到的验证码；开启两步验证的账号建议验证码与 2FA 密码一次填齐提交，一次完成登录。验证码与密码不落库。'}</div>}
-      <div className="toolbar" style={{ marginBottom: 0 }}>
-        {c.raw_state !== 'awaiting_password' &&
-          <div className="field"><label>验证码</label><input ref={codeRef} name="si-channels-1" autoComplete="one-time-code" disabled={flooding} value={code} onChange={e => setCode(e.target.value)} /></div>}
-        <div className="field wide"><label>{c.raw_state === 'awaiting_password' ? '2FA 密码' : '2FA 密码（可选）'}</label>
-          <input ref={pwRef} type={showPw ? "text" : "password"} autoComplete="new-password" name="si-tg-2fa" data-lpignore="true" data-1p-ignore="true" disabled={flooding} value={password} onChange={e => setPassword(e.target.value)} />
-          <button type="button" className="btn small" onClick={() => setShowPw(!showPw)}>{showPw ? '隐藏' : '显示'}密码（{password.length} 字符）</button></div>
-        <button className="btn primary" disabled={busy || flooding || (c.raw_state === 'awaiting_password' ? !password : !code.trim())} onClick={async () => {
-          // Read the DOM values as a fallback: browser/password-manager
-          // autofill can fill the input visually without firing React
-          // onChange, leaving state empty and the password unsent
-          // (one-submit login then parks in awaiting_password).
-          const codeVal = (code || codeRef.current?.value || '').trim();
-          const pwVal = password || pwRef.current?.value || '';
-          setBusy(true);
-          try {
-            const r = await api.post(`/api/telegram/sessions/${c.channel_id}/verify`,
-              { code: c.raw_state === 'awaiting_password' ? '' : codeVal, ...(pwVal ? { password: pwVal } : {}) });
-            toast(r.state === 'awaiting_password' ? '验证码已通过，请填写 2FA 密码' : 'TG 会话已上线', 'ok'); reload();
-          } catch (e) {
-            if (e instanceof ApiError && e.code === 'FLOOD_WAIT' && e.retryAfterSecs)
-              setFloodUntil(Date.now() + e.retryAfterSecs * 1000);
-            showError(e); reload();
-          } finally { setBusy(false); }
-        }}>{busy ? '验证中…' : flooding ? `限流等待 ${fmtCountdown(floodLeft)}` : '验证并上线'}</button>
-      </div>
+      <form className="toolbar" style={{ marginBottom: 0 }} method="post" onSubmit={submit}>
+        {!passwordOnly &&
+          <div className="field"><label>验证码</label><input name="si-channels-1" autoComplete="one-time-code" required disabled={busy || flooding} /></div>}
+        <div className="field wide"><label>{passwordOnly ? '2FA 密码' : '2FA 密码（可选）'}</label>
+          <input type={showPw ? 'text' : 'password'} autoComplete="new-password" name="si-tg-2fa" data-lpignore="true" data-1p-ignore="true" required={passwordOnly} disabled={busy || flooding} />
+          <button type="button" className="btn small" onClick={() => setShowPw(!showPw)}>{showPw ? '隐藏' : '显示'}密码</button></div>
+        <button type="submit" className="btn primary" disabled={busy || flooding}>{busy ? '验证中…' : flooding ? `限流等待 ${fmtCountdown(floodLeft)}` : '验证并上线'}</button>
+      </form>
     </div>
   );
 }
