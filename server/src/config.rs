@@ -20,6 +20,12 @@ pub struct Config {
     pub napcat_image: String,
     /// auto | true | false
     pub docker_enabled: String,
+    /// Docker network NapCat instances join to reach this server
+    /// (QQ_DOCKER_NETWORK, default "signal-net" as named in prod compose).
+    pub qq_docker_network: String,
+    /// Hostname NapCat uses to reach this server on that network
+    /// (QQ_SERVER_HOST, default compose service name "server").
+    pub qq_server_host: String,
     pub health_check_secs: u64,
     /// Spawn background worker/reaper/health tasks (tests may disable and
     /// drive processing manually; default true).
@@ -55,6 +61,8 @@ impl std::fmt::Debug for Config {
             .field("web_dist", &self.web_dist)
             .field("napcat_image", &self.napcat_image)
             .field("docker_enabled", &self.docker_enabled)
+            .field("qq_docker_network", &self.qq_docker_network)
+            .field("qq_server_host", &self.qq_server_host)
             .field("health_check_secs", &self.health_check_secs)
             .field("spawn_background", &self.spawn_background)
             .field("platform_admin_email", &self.platform_admin_email)
@@ -86,8 +94,10 @@ impl Default for Config {
             erp_shared_secret: None,
             alert_webhook_allowlist: vec![],
             web_dist: None,
-            napcat_image: "mlikiowa/napcat-docker:latest".into(),
+            napcat_image: "mlikiowa/napcat-docker:v4.18.28".into(),
             docker_enabled: "auto".into(),
+            qq_docker_network: "signal-net".into(),
+            qq_server_host: "server".into(),
             health_check_secs: 60,
             spawn_background: true,
             platform_admin_email: None,
@@ -118,6 +128,8 @@ impl Config {
         }
         if let Some(v) = env("NAPCAT_IMAGE") { c.napcat_image = v; }
         if let Some(v) = env("DOCKER_ENABLED") { c.docker_enabled = v.to_lowercase(); }
+        if let Some(v) = env("QQ_DOCKER_NETWORK") { c.qq_docker_network = v; }
+        if let Some(v) = env("QQ_SERVER_HOST") { c.qq_server_host = v; }
         c.platform_admin_email = env("PLATFORM_ADMIN_EMAIL").map(|v| v.trim().to_lowercase());
         c.platform_admin_password = env("PLATFORM_ADMIN_PASSWORD");
         c.tg_api_id = env("TG_API_ID").and_then(|v| v.trim().parse::<i32>().ok())

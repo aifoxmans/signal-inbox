@@ -115,19 +115,23 @@ function InstanceDetail({ id, onStateChange }: { id: string; onStateChange: () =
             : (
               <>
                 <div className="qr-box">
-                  <div className="qr-grid">{Array.from({ length: 81 }).map((_, i) => (
-                    <i key={i} className={((i * 37 + (qr?.qr_payload?.length || 7) * 13) % 5) < 2 ? 'on' : ''} />))}</div>
+                  {(qr?.qr_payload || inst?.qr_payload)?.startsWith('data:image')
+                    ? <img src={qr?.qr_payload || inst.qr_payload} alt="QQ 登录二维码"
+                        style={{ width: 220, height: 220, background: '#fff', padding: 8, borderRadius: 8 }} />
+                    : (qr?.qr_payload || inst?.qr_payload)?.startsWith('http')
+                      ? <div className="small">二维码链接：<a href={qr?.qr_payload || inst.qr_payload} target="_blank" rel="noreferrer">打开后用手机 QQ 扫码</a></div>
+                      : <div className="qr-grid">{Array.from({ length: 81 }).map((_, i) => (
+                          <i key={i} className={((i * 37 + (qr?.qr_payload?.length || 7) * 13) % 5) < 2 ? 'on' : ''} />))}</div>}
                   <div className="small">{state === 'qr_scanned' ? '已扫码，请在手机上确认' : state === 'needs_verify' ? '需要安全验证，请在手机上完成' : '请用手机 QQ 扫码登录'}</div>
                 </div>
-                <div className="small muted mt">二维码 payload（占位展示，正式二维码由实例网关渲染）：</div>
-                <div className="mono small" style={{ background: '#f8fafc', padding: 10, borderRadius: 8, maxHeight: 90, overflow: 'auto' }}>
-                  {qr?.qr_payload || inst?.qr_payload || '等待二维码生成…（状态每 3 秒自动刷新）'}
-                </div>
-                {(qr?.qr_payload || inst?.qr_payload) &&
-                  <button className="btn sm mt" onClick={() => copyText(qr?.qr_payload || inst.qr_payload, 'qr_payload 已复制')}>复制 qr_payload</button>}
-                <div className="alert warn mt">Mock / 演示环境提示：后端 mock 驱动时无需真实扫码，点击下方按钮模拟登录。</div>
-                <button className="btn primary" disabled={busy === 'mock'} onClick={mockLogin}>
-                  {busy === 'mock' ? '模拟中…' : '模拟扫码登录（mock）'}</button>
+                {inst?.last_error && <div className="alert warn mt">实例错误：{inst.last_error}</div>}
+                {!(qr?.qr_payload || inst?.qr_payload) &&
+                  <div className="small muted mt">等待二维码生成…（NapCat 容器启动后自动出现，状态每 3 秒刷新；超过 5 分钟未扫码实例将过期归档，需重新创建）</div>}
+                {inst?.driver === 'mock' && <>
+                  <div className="alert warn mt">Mock / 演示环境提示：后端 mock 驱动时无需真实扫码，点击下方按钮模拟登录。</div>
+                  <button className="btn primary" disabled={busy === 'mock'} onClick={mockLogin}>
+                    {busy === 'mock' ? '模拟中…' : '模拟扫码登录（mock）'}</button>
+                </>}
               </>
             )}
         </div>

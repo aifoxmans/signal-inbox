@@ -313,6 +313,14 @@ pub struct QqInstance {
     pub last_heartbeat_ts: i64,
     pub driver: String, // mock|docker
     pub container_name: Option<String>,
+    /// Per-instance NapCat WebUI token (server-side only; stripped from
+    /// API views). Used to poll QR/login status on the internal network.
+    #[serde(default)]
+    pub webui_token: String,
+    /// Last provisioning/runtime error, surfaced instead of silently
+    /// falling back to mock outside DEMO_MODE.
+    #[serde(default)]
+    pub last_error: Option<String>,
     #[serde(default)]
     pub private_dropped: i64,
     #[serde(default)]

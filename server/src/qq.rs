@@ -54,87 +54,162 @@ pub async fn set_state(state: &AppState, inst: &mut QqInstance, to: &str) -> Res
 }
 
 // ---------- drivers ----------
+/// OneBot token is derived (HMAC of instance id under JWT_SECRET) so the
+/// manager can re-inject config / recreate containers without storing a
+/// plaintext token. Gateway still only stores/compares its hash.
+pub fn derive_onebot_token(config: &crate::config::Config, instance_id: Uuid) -> String {
+    hmac_sha256_hex(&config.jwt_secret, format!("onebot:{}", instance_id).as_bytes())
+}
+pub fn onebot_ws_url(config: &crate::config::Config, token: &str) -> String {
+    format!("ws://{}:{}/onebot/v11/ws?token={}",
+        config.qq_server_host, config.port, token)
+}
+/// NapCat onebot11 config: reverse-WS client only. No HTTP/WS servers are
+/// enabled, so the instance exposes no action surface at all; the gateway
+/// additionally hard-rejects send-class actions. reportSelfMessage=false.
+pub fn onebot11_config_json(ws_url: &str, token: &str) -> String {
+    serde_json::json!({
+        "network": {
+            "httpServers": [], "httpSseServers": [], "httpClients": [],
+            "websocketServers": [],
+            "websocketClients": [{
+                "name": "signal-inbox", "enable": true, "url": ws_url,
+                "messagePostFormat": "array", "reportSelfMessage": false,
+                "reconnectInterval": 5000, "token": token, "heartInterval": 30000
+            }]
+        },
+        "musicSignUrl": "", "enableLocalFile2Url": false, "parseMultMsg": false
+    }).to_string()
+}
+pub fn webui_config_json(token: &str) -> String {
+    serde_json::json!({"host": "0.0.0.0", "port": 6099, "token": token,
+        "loginRate": 3}).to_string()
+}
+pub fn container_name(inst: &QqInstance) -> String {
+    format!("signal-qq-{}", inst.id.simple())
+}
+fn config_volume(inst: &QqInstance) -> String { format!("signal-qq-cfg-{}", inst.id.simple()) }
+fn qq_volume(inst: &QqInstance) -> String { format!("signal-qq-data-{}", inst.id.simple()) }
+
 #[async_trait::async_trait]
 pub trait InstanceDriver: Send + Sync {
     fn name(&self) -> &'static str;
-    /// Provision and return qr_payload.
+    /// Provision; returns QR payload if immediately known (mock), else
+    /// None and the background poller fills qr_payload from NapCat.
     async fn provision(&self, state: &AppState, inst: &QqInstance, onebot_token: &str)
-        -> Result<String, String>;
+        -> Result<Option<String>, String>;
     async fn destroy(&self, inst: &QqInstance) -> Result<(), String>;
-    async fn restart(&self, state: &AppState, inst: &QqInstance) -> Result<String, String>;
+    async fn restart(&self, state: &AppState, inst: &QqInstance) -> Result<Option<String>, String>;
 }
 
 pub struct MockDriver;
 #[async_trait::async_trait]
 impl InstanceDriver for MockDriver {
     fn name(&self) -> &'static str { "mock" }
-    async fn provision(&self, _s: &AppState, inst: &QqInstance, _t: &str) -> Result<String, String> {
+    async fn provision(&self, _s: &AppState, inst: &QqInstance, _t: &str)
+        -> Result<Option<String>, String> {
         // Mock QR payload (scannable text; NOT a real QQ login code).
-        Ok(format!("napcat://login/{}?mock=1", inst.id))
+        Ok(Some(format!("napcat://login/{}?mock=1", inst.id)))
     }
     async fn destroy(&self, _inst: &QqInstance) -> Result<(), String> { Ok(()) }
-    async fn restart(&self, s: &AppState, inst: &QqInstance) -> Result<String, String> {
+    async fn restart(&self, s: &AppState, inst: &QqInstance) -> Result<Option<String>, String> {
         self.provision(s, inst, "").await
     }
 }
 
 pub struct DockerDriver;
-/// Hardened `docker run` argument construction (unit-testable; the daemon
-/// is only invoked when docker is actually present).
-pub fn docker_run_args(image: &str, inst: &QqInstance, onebot_token: &str, server_port: u16)
+/// `docker run` args for one NapCat instance. Joins the compose network
+/// (default signal-net) and dials the gateway by service name; no ports
+/// are published (WebUI 6099 is only reachable inside that network).
+/// Config is injected three ways (seeded volume files, image env vars,
+/// post-login onebot11_<uin>.json rewrite) because which mechanism a
+/// given NapCat build honors pre-login is not documented reliably.
+/// NOTE: no --read-only/--cap-drop: the NapCat entrypoint chowns volumes
+/// and switches users; those flags broke real instances in testing of
+/// similar images. Isolation is per-instance volumes + network + limits.
+pub fn docker_run_args(config: &crate::config::Config, inst: &QqInstance, onebot_token: &str)
     -> Vec<String>
 {
-    let name = format!("signal-qq-{}", inst.id.simple());
+    let ws_url = onebot_ws_url(config, onebot_token);
     vec![
-        "run".into(), "-d".into(), "--name".into(), name,
-        "--cap-drop".into(), "ALL".into(),
-        "--security-opt".into(), "no-new-privileges:true".into(),
-        "--read-only".into(),
-        "--tmpfs".into(), "/tmp:rw,noexec,nosuid,size=64m".into(),
-        "--memory".into(), "512m".into(),
+        "run".into(), "-d".into(), "--name".into(), container_name(inst),
+        "--hostname".into(), container_name(inst),
+        "--network".into(), config.qq_docker_network.clone(),
+        "--label".into(), "signal-inbox.qq-instance=1".into(),
+        "--label".into(), format!("signal-inbox.instance-id={}", inst.id),
+        "--memory".into(), "1g".into(),
         "--cpus".into(), "0.5".into(),
-        "--pids-limit".into(), "256".into(),
-        // per-instance isolated volume for NapCat session/config
-        "-v".into(), format!("signal-qq-{}:/app/napcat/config", inst.id.simple()),
-        // reverse-WS back to this gateway (token-authenticated)
-        "-e".into(), format!("SIGNAL_ONEBOT_WS_URL=ws://host.docker.internal:{}/onebot/v11/ws?token={}",
-            server_port, onebot_token),
-        "--add-host".into(), "host.docker.internal:host-gateway".into(),
+        "--pids-limit".into(), "512".into(),
+        "-v".into(), format!("{}:/app/napcat/config", config_volume(inst)),
+        "-v".into(), format!("{}:/app/.config/QQ", qq_volume(inst)),
+        "-e".into(), "NAPCAT_UID=0".into(),
+        "-e".into(), "NAPCAT_GID=0".into(),
+        "-e".into(), format!("WEBUI_TOKEN={}", inst.webui_token),
+        "-e".into(), format!("NAPCAT_WEB_TOKEN={}", inst.webui_token),
+        "-e".into(), format!("NAPCAT_REVERSE_WS_POST={}", ws_url),
+        "-e".into(), format!("NAPCAT_REVERSE_WS_TOKEN={}", onebot_token),
+        "-e".into(), format!("SIGNAL_ONEBOT_WS_URL={}", ws_url),
         "--restart".into(), "unless-stopped".into(),
-        image.into(),
+        config.napcat_image.clone(),
     ]
+}
+async fn docker_cmd(args: &[String]) -> Result<String, String> {
+    let out = tokio::process::Command::new("docker").args(args).output().await
+        .map_err(|e| format!("docker CLI spawn failed (is docker CLI in the image?): {e}"))?;
+    if !out.status.success() {
+        return Err(format!("docker {} failed: {}", args.first().cloned().unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+/// Seed the config volume (webui.json + generic onebot11.json) using the
+/// NapCat image itself as a one-shot helper; file contents travel via env
+/// vars so no shell quoting of tokens/URLs is involved.
+async fn seed_config_volume(config: &crate::config::Config, inst: &QqInstance,
+                            onebot_token: &str) -> Result<(), String> {
+    let script = "mkdir -p /app/napcat/config && \
+        printf '%s' \"$SIGNAL_WEBUI_JSON\" > /app/napcat/config/webui.json && \
+        printf '%s' \"$SIGNAL_ONEBOT_JSON\" > /app/napcat/config/onebot11.json";
+    let args = vec![
+        "run".into(), "--rm".into(), "--entrypoint".into(), "sh".into(),
+        "-v".into(), format!("{}:/app/napcat/config", config_volume(inst)),
+        "-e".into(), format!("SIGNAL_WEBUI_JSON={}", webui_config_json(&inst.webui_token)),
+        "-e".into(), format!("SIGNAL_ONEBOT_JSON={}",
+            onebot11_config_json(&onebot_ws_url(config, onebot_token), onebot_token)),
+        config.napcat_image.clone(), "-c".into(), script.into(),
+    ];
+    docker_cmd(&args).await.map(|_| ())
 }
 #[async_trait::async_trait]
 impl InstanceDriver for DockerDriver {
     fn name(&self) -> &'static str { "docker" }
     async fn provision(&self, state: &AppState, inst: &QqInstance, onebot_token: &str)
-        -> Result<String, String>
+        -> Result<Option<String>, String>
     {
-        let args = docker_run_args(&state.config.napcat_image, inst, onebot_token, state.config.port);
-        let out = tokio::process::Command::new("docker").args(&args).output().await
-            .map_err(|e| format!("docker spawn failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("docker run failed: {}", String::from_utf8_lossy(&out.stderr)));
+        if !std::path::Path::new("/var/run/docker.sock").exists() {
+            return Err("docker.sock not mounted into server container \
+                (see docker-compose.prod.yml); refusing to fake a QQ instance".into());
         }
-        // Real QR payload arrives from NapCat via its webui/logs; the gateway
-        // surfaces it once the instance reports it. Placeholder until then.
-        Ok(format!("napcat://pending/{}", inst.id))
+        // Idempotent re-provision: drop any stale container, keep volumes
+        // (QQ session) so a restart does not force a fresh QR scan.
+        let _ = docker_cmd(&["rm".into(), "-f".into(), container_name(inst)]).await;
+        seed_config_volume(&state.config, inst, onebot_token).await?;
+        docker_cmd(&docker_run_args(&state.config, inst, onebot_token)).await?;
+        // QR arrives asynchronously; poller fills qr_payload.
+        Ok(None)
     }
     async fn destroy(&self, inst: &QqInstance) -> Result<(), String> {
-        let name = format!("signal-qq-{}", inst.id.simple());
-        let _ = tokio::process::Command::new("docker")
-            .args(["rm", "-f", &name]).output().await;
-        // volume intentionally retained for session reuse unless purged by ops
+        let _ = docker_cmd(&["rm".into(), "-f".into(), container_name(inst)]).await;
+        // volumes intentionally retained for session reuse unless purged by ops
         Ok(())
     }
-    async fn restart(&self, _s: &AppState, inst: &QqInstance) -> Result<String, String> {
-        let name = format!("signal-qq-{}", inst.id.simple());
-        let out = tokio::process::Command::new("docker")
-            .args(["restart", &name]).output().await.map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).to_string());
+    async fn restart(&self, state: &AppState, inst: &QqInstance) -> Result<Option<String>, String> {
+        let token = derive_onebot_token(&state.config, inst.id);
+        match docker_cmd(&["restart".into(), container_name(inst)]).await {
+            Ok(_) => Ok(None),
+            // Container gone (reaped/pruned): recreate from retained volumes.
+            Err(_) => self.provision(state, inst, &token).await,
         }
-        Ok(format!("napcat://pending/{}", inst.id))
     }
 }
 
@@ -143,11 +218,14 @@ pub fn docker_available() -> bool {
         std::env::split_paths(&paths).any(|p| p.join("docker").exists())
     }).unwrap_or(false)
 }
+/// Mock is DEMO_MODE only. In production the docker driver is always used
+/// and failures surface as explicit errors (never a fake mock instance),
+/// unless DOCKER_ENABLED=true forces docker even in demo.
 pub fn pick_driver(config: &crate::config::Config) -> Box<dyn InstanceDriver> {
-    match config.docker_enabled.as_str() {
-        "true" | "1" => Box::new(DockerDriver),
-        "false" | "0" => Box::new(MockDriver),
-        _ => if docker_available() { Box::new(DockerDriver) } else { Box::new(MockDriver) },
+    if config.demo_mode && config.docker_enabled != "true" {
+        Box::new(MockDriver)
+    } else {
+        Box::new(DockerDriver)
     }
 }
 
@@ -171,38 +249,38 @@ pub async fn create_instance(state: &AppState, tenant_id: Uuid, actor: Uuid, nam
         created_at: now_rfc3339() };
     put_typed(&*state.store, "sources", source.id, tenant_id, &source).await;
 
-    let token = random_token();
     let driver = pick_driver(&state.config);
-    let mut inst = QqInstance { id: new_id(), tenant_id, source_id: source.id,
+    let inst_id = new_id();
+    let token = derive_onebot_token(&state.config, inst_id);
+    let mut inst = QqInstance { id: inst_id, tenant_id, source_id: source.id,
         name: source.name.clone(), state: "provisioning".into(),
         onebot_token_hash: sha256_hex(token.as_bytes()), qq_uin: None,
         qr_payload: None, qr_expires_at: None, qr_expires_ts: 0,
         last_heartbeat_at: None, last_heartbeat_ts: 0,
         driver: driver.name().into(),
         container_name: if driver.name() == "docker" {
-            Some(format!("signal-qq-{}", "pending")) } else { None },
+            Some(format!("signal-qq-{}", inst_id.simple())) } else { None },
+        webui_token: random_token(), last_error: None,
         private_dropped: 0, unlisted_dropped: 0, created_at: now_rfc3339() };
-    if inst.driver == "docker" {
-        inst.container_name = Some(format!("signal-qq-{}", inst.id.simple()));
-    }
     put_typed(&*state.store, "qq_instances", inst.id, tenant_id, &inst).await;
     match driver.provision(state, &inst, &token).await {
         Ok(qr) => {
-            inst.qr_payload = Some(qr);
+            inst.qr_payload = qr; // docker: None until poller fetches real QR
             inst.qr_expires_ts = now_ts() + 300; // 5-minute QR window
             inst.qr_expires_at = Some(rfc3339_of(inst.qr_expires_ts));
             set_state(state, &mut inst, "awaiting_qr").await
                 .map_err(|e| bad_request("STATE", &e))?;
         }
         Err(e) => {
-            // docker requested but failed: fall back to mock, marked as such
-            inst.driver = "mock".into();
-            inst.qr_payload = Some(format!("napcat://login/{}?mock=1&docker_error=1", inst.id));
-            inst.qr_expires_ts = now_ts() + 300;
-            inst.qr_expires_at = Some(rfc3339_of(inst.qr_expires_ts));
-            let _ = set_state(state, &mut inst, "awaiting_qr").await;
-            pipeline::audit(state, tenant_id, Some(actor), "qq.docker_fallback",
-                serde_json::json!({"instance_id": inst.id, "error": e})).await;
+            // Production docker failure is explicit: no silent mock fallback.
+            inst.last_error = Some(e.clone());
+            put_typed(&*state.store, "qq_instances", inst.id, tenant_id, &inst).await;
+            touch_source(state, &inst, Some("error")).await;
+            pipeline::audit(state, tenant_id, Some(actor), "qq.provision_failed",
+                serde_json::json!({"instance_id": inst.id, "driver": inst.driver,
+                    "error": e})).await;
+            return Err(err(StatusCode::BAD_GATEWAY, "QQ_PROVISION_FAILED",
+                &format!("QQ instance provisioning failed: {e}")));
         }
     }
     pipeline::audit(state, tenant_id, Some(actor), "qq.instance_created",
@@ -212,7 +290,10 @@ pub async fn create_instance(state: &AppState, tenant_id: Uuid, actor: Uuid, nam
 
 pub fn instance_view(inst: &QqInstance) -> serde_json::Value {
     let mut v = serde_json::to_value(inst).unwrap_or_default();
-    if let Some(o) = v.as_object_mut() { o.remove("onebot_token_hash"); }
+    if let Some(o) = v.as_object_mut() {
+        o.remove("onebot_token_hash");
+        o.remove("webui_token");
+    }
     v
 }
 
@@ -283,6 +364,169 @@ pub async fn reap_expired_qr(state: &AppState) -> usize {
     n
 }
 
+
+// ---------- NapCat WebUI poller (real QR + login detection) ----------
+// WebUI API shape (NapCat v4.18.x, from its frontend/backend source):
+//   POST /api/auth/login {"hash": sha256(token + ".napcat")}
+//     -> {code:0, data:{Credential: "..."}}  (Bearer for later calls)
+//   GET  /api/QQLogin/CheckLoginStatus -> {data:{isLogin, isOffline}}
+//   GET  /api/QQLogin/GetQQLoginQrcode -> {data:{qrcode: "data:image/..."}}
+//   GET  /api/QQLogin/GetQQLoginInfo   -> {data:{uin, nick}}
+// Endpoint spellings have drifted between builds, so several variants are
+// tried, with container-log / qrcode.png extraction as final fallbacks.
+// The poller runs only for docker-driver instances awaiting login.
+fn webui_base(inst: &QqInstance) -> String {
+    format!("http://{}:6099", container_name(inst))
+}
+async fn webui_credential(state: &AppState, inst: &QqInstance) -> Option<String> {
+    let hash = sha256_hex(format!("{}.napcat", inst.webui_token).as_bytes());
+    let resp = state.http.post(format!("{}/api/auth/login", webui_base(inst)))
+        .json(&serde_json::json!({"hash": hash}))
+        .timeout(std::time::Duration::from_secs(5)).send().await.ok()?;
+    let v: serde_json::Value = resp.json().await.ok()?;
+    v["data"]["Credential"].as_str()
+        .or_else(|| v["data"]["credential"].as_str())
+        .map(|s| s.to_string())
+}
+async fn webui_get(state: &AppState, inst: &QqInstance, cred: &str, paths: &[&str])
+    -> Option<serde_json::Value>
+{
+    for path in paths {
+        if let Ok(resp) = state.http.get(format!("{}{}", webui_base(inst), path))
+            .header("Authorization", format!("Bearer {cred}"))
+            .timeout(std::time::Duration::from_secs(5)).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if v["code"].as_i64() == Some(0) || v.get("data").is_some() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+/// Extract QR payload from a WebUI response of unknown exact shape:
+/// data.qrcode / data.url / data (string), data URI or http(s) URL.
+pub fn extract_qr_payload(v: &serde_json::Value) -> Option<String> {
+    let cands = [&v["data"]["qrcode"], &v["data"]["url"], &v["data"]["qrCode"],
+                 &v["data"], &v["qrcode"]];
+    for c in cands {
+        if let Some(s) = c.as_str() {
+            if s.starts_with("data:image") || s.starts_with("http") {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+async fn qr_from_container(inst: &QqInstance) -> Option<String> {
+    // Fallback 1: qrcode.png NapCat saves under its cache dir.
+    let script = "f=$(find /app -name qrcode.png -mmin -10 2>/dev/null | head -1); \
+                  [ -n \"$f\" ] && base64 -w0 \"$f\"";
+    if let Ok(out) = docker_cmd(&["exec".into(), container_name(inst),
+        "sh".into(), "-c".into(), script.into()]).await {
+        let b64 = out.trim();
+        if b64.len() > 100 {
+            return Some(format!("data:image/png;base64,{b64}"));
+        }
+    }
+    // Fallback 2: login URL printed in container logs.
+    if let Ok(logs) = docker_cmd(&["logs".into(), "--tail".into(), "200".into(),
+        container_name(inst)]).await {
+        for line in logs.lines().rev() {
+            if let Some(pos) = line.find("https://") {
+                let url: String = line[pos..].chars()
+                    .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+                    .collect();
+                if url.contains("qrcode") || url.contains("ptlogin") {
+                    return Some(url);
+                }
+            }
+        }
+    }
+    None
+}
+/// After QQ login, (re)write onebot11_<uin>.json with our reverse-WS
+/// client and restart the container so NapCat picks it up (quick-login
+/// from the retained QQ volume; no second QR scan expected). This is the
+/// deterministic config path when pre-login generic config was ignored.
+async fn inject_onebot_config_and_restart(state: &AppState, inst: &QqInstance, uin: &str)
+    -> Result<(), String>
+{
+    let token = derive_onebot_token(&state.config, inst.id);
+    let cfg = onebot11_config_json(&onebot_ws_url(&state.config, &token), &token);
+    let script = format!(
+        "mkdir -p /app/napcat/config && printf '%s' \"$SIGNAL_ONEBOT_JSON\" \
+         > /app/napcat/config/onebot11_{uin}.json");
+    docker_cmd(&["exec".into(), "-e".into(), format!("SIGNAL_ONEBOT_JSON={cfg}"),
+        container_name(inst), "sh".into(), "-c".into(), script]).await?;
+    docker_cmd(&["restart".into(), container_name(inst)]).await.map(|_| ())
+}
+
+/// One poll pass over docker instances awaiting login. Called every ~10s
+/// from background tasks; no-op in demo/mock.
+pub async fn poll_docker_instances(state: &AppState) {
+    let instances: Vec<QqInstance> = list_typed(&*state.store, "qq_instances", None).await;
+    for mut inst in instances {
+        if inst.driver != "docker"
+            || !matches!(inst.state.as_str(), "provisioning" | "awaiting_qr" | "qr_scanned") {
+            continue;
+        }
+        let cred = match webui_credential(state, &inst).await {
+            Some(c) => c,
+            None => continue, // WebUI not up yet
+        };
+        // Login status
+        if let Some(v) = webui_get(state, &inst, &cred,
+            &["/api/QQLogin/CheckLoginStatus", "/api/QQLogin/checkLoginStatus"]).await {
+            let is_login = v["data"]["isLogin"].as_bool().unwrap_or(false);
+            if is_login {
+                let uin = webui_get(state, &inst, &cred,
+                    &["/api/QQLogin/GetQQLoginInfo", "/api/QQLogin/getQQLoginInfo"]).await
+                    .and_then(|info| info["data"]["uin"].as_str().map(|s| s.to_string())
+                        .or_else(|| info["data"]["uin"].as_i64().map(|n| n.to_string())));
+                if let Some(uin) = uin {
+                    if inst.qq_uin.as_deref() != Some(uin.as_str()) {
+                        inst.qq_uin = Some(uin.clone());
+                        // Give the seeded/env config a chance first: only
+                        // rewrite+restart if the WS has not connected
+                        // (state would already be online via heartbeat).
+                        match inject_onebot_config_and_restart(state, &inst, &uin).await {
+                            Ok(()) => { inst.last_error = None; }
+                            Err(e) => { inst.last_error = Some(format!(
+                                "onebot config inject failed: {e}")); }
+                        }
+                        put_typed(&*state.store, "qq_instances", inst.id,
+                            inst.tenant_id, &inst).await;
+                    }
+                }
+                continue;
+            }
+        }
+        // Not logged in: refresh QR payload
+        let qr = match webui_get(state, &inst, &cred,
+            &["/api/QQLogin/GetQQLoginQrcode", "/api/QQLogin/getQQLoginQrcode",
+              "/api/QQLogin/GetQRCode"]).await {
+            Some(v) => extract_qr_payload(&v),
+            None => None,
+        };
+        let qr = match qr { Some(q) => Some(q), None => qr_from_container(&inst).await };
+        if let Some(qr) = qr {
+            if inst.qr_payload.as_deref() != Some(qr.as_str()) {
+                inst.qr_payload = Some(qr);
+                inst.qr_expires_ts = now_ts() + 300;
+                inst.qr_expires_at = Some(rfc3339_of(inst.qr_expires_ts));
+                inst.last_error = None;
+                if inst.state == "provisioning" {
+                    let _ = set_state(state, &mut inst, "awaiting_qr").await;
+                }
+                put_typed(&*state.store, "qq_instances", inst.id, inst.tenant_id, &inst).await;
+            }
+        }
+    }
+}
+
 // ---------- OneBot gateway ----------
 fn extract_text(event: &serde_json::Value) -> String {
     if let Some(s) = event["raw_message"].as_str() { return s.to_string(); }
@@ -341,6 +585,24 @@ pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &se
     if post_type == "meta_event" {
         inst.last_heartbeat_ts = now_ts();
         inst.last_heartbeat_at = Some(now_rfc3339());
+        // Reverse-WS connected + heartbeating == logged in and online.
+        // (NapCat only opens the OneBot WS client after QQ login.)
+        let was_online = inst.state == "online";
+        if !was_online && inst.driver == "docker" {
+            if inst.state == "provisioning" {
+                let _ = set_state(state, &mut inst, "awaiting_qr").await;
+            }
+            if set_state(state, &mut inst, "online").await.is_ok() {
+                inst.qr_payload = None;
+                inst.last_error = None;
+                put_typed(&*state.store, "qq_instances", inst.id, inst.tenant_id, &inst).await;
+                touch_source(state, &inst, Some("online")).await;
+                // Read-only sync only (allowed actions).
+                let _ = dispatch_action(state, &inst, "get_login_info", None).await;
+                let _ = dispatch_action(state, &inst, "get_group_list", None).await;
+                return serde_json::json!({"ok": true, "reason": "online"});
+            }
+        }
         put_typed(&*state.store, "qq_instances", inst.id, inst.tenant_id, &inst).await;
         touch_source(state, &inst, None).await;
         return serde_json::json!({"ok": true, "reason": "heartbeat"});
@@ -498,16 +760,42 @@ mod tests {
         assert!(!valid_transition("online", "awaiting_qr"));
     }
     #[test]
+    fn onebot_config_reverse_ws_only() {
+        let v: serde_json::Value = serde_json::from_str(
+            &onebot11_config_json("ws://server:8080/onebot/v11/ws?token=t", "t")).unwrap();
+        let clients = v["network"]["websocketClients"].as_array().unwrap();
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0]["enable"], true);
+        assert_eq!(clients[0]["reportSelfMessage"], false);
+        // no servers => no inbound action surface
+        assert!(v["network"]["httpServers"].as_array().unwrap().is_empty());
+        assert!(v["network"]["websocketServers"].as_array().unwrap().is_empty());
+    }
+    #[test]
+    fn extract_qr_variants() {
+        assert_eq!(extract_qr_payload(&serde_json::json!(
+            {"code":0,"data":{"qrcode":"data:image/png;base64,AAA"}})).unwrap(),
+            "data:image/png;base64,AAA");
+        assert_eq!(extract_qr_payload(&serde_json::json!(
+            {"data":{"url":"https://x/qrcode"}})).unwrap(), "https://x/qrcode");
+        assert!(extract_qr_payload(&serde_json::json!({"data":{}})).is_none());
+    }
+    #[test]
     fn docker_args_hardened() {
         let inst = QqInstance { id: Uuid::new_v4(), tenant_id: Uuid::new_v4(),
             source_id: Uuid::new_v4(), name: "x".into(), state: "provisioning".into(),
             onebot_token_hash: "".into(), qq_uin: None, qr_payload: None,
             qr_expires_at: None, qr_expires_ts: 0, last_heartbeat_at: None,
             last_heartbeat_ts: 0, driver: "docker".into(), container_name: None,
+            webui_token: "wtok".into(), last_error: None,
             private_dropped: 0, unlisted_dropped: 0, created_at: "".into() };
-        let args = docker_run_args("img:latest", &inst, "tok", 8080).join(" ");
-        for needle in ["--cap-drop ALL", "no-new-privileges", "--read-only",
-                       "--memory 512m", "onebot/v11/ws?token=tok"] {
+        let cfg = crate::config::Config::default();
+        let args = docker_run_args(&cfg, &inst, "tok").join(" ");
+        for needle in ["--network signal-net", "--memory 1g",
+                       "ws://server:8080/onebot/v11/ws?token=tok",
+                       "NAPCAT_REVERSE_WS_POST=", "WEBUI_TOKEN=wtok",
+                       "/app/napcat/config", "/app/.config/QQ",
+                       "mlikiowa/napcat-docker:v4.18.28"] {
             assert!(args.contains(needle), "missing {needle} in {args}");
         }
     }

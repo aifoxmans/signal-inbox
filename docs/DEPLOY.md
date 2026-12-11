@@ -52,3 +52,29 @@ cat /home/signaldeploy/.ssh/github_actions   # 私钥全文粘贴到 DEPLOY_SSH_
 2. push `main` 触发 workflow，Actions 全绿即部署成功（健康检查在 workflow 内完成）。
 3. 服务器验证：`sudo -u signaldeploy bash -c 'cd /data/docker/signal-inbox && docker compose ps && curl -s http://127.0.0.1:18080/healthz'`。
 4. 应用仅绑定 127.0.0.1:18080，公网访问需另配反向代理+域名+HTTPS。
+
+## QQ 真实例（模式 B，docker.sock 直挂——最简单方案）
+Elon 2026-12-11 决定先采用最简单方案：`server` 容器挂载宿主机
+`/var/run/docker.sock`，镜像内带 docker CLI，实例管理器为每个 QQ 账号
+创建一个 NapCat 容器（`signal-qq-<id>`，镜像钉版
+`mlikiowa/napcat-docker:v4.18.28`，勿用 latest——上游已停止维护）。
+实例加入 compose 网络 `signal-net`，以反向 WS 连接
+`ws://server:8080/onebot/v11/ws?token=...`；WebUI 6099 与 OneBot 端口
+均不对外发布，仅网络内可达。配置注入三路并行（种子配置卷
+`webui.json`/`onebot11.json` + 镜像 env + 登录后写
+`onebot11_<uin>.json` 并重启容器），只启用反向 WS 客户端、不开任何
+HTTP/WS 服务端；网关只放行 `get_login_info`/`get_group_list`，发送类
+动作硬拦截，私聊丢弃。二维码由后台轮询 NapCat WebUI（每实例随机
+WEBUI_TOKEN）取回展示，5 分钟未扫码实例过期归档、容器销毁（数据卷
+保留）。生产环境 docker 失败会明确报错，不回退 mock；mock 仅
+`DEMO_MODE=true`。
+
+⚠️ 安全边界：docker.sock 等价宿主机 root——`server` 容器被攻破即宿主机
+被攻破。TODO（租户量上来前）：拆独立 instance-agent 服务或独立节点，
+仅由它持有 sock，主服务改走内部 API；届时 QQ 实例也可与主站 IP 分离。
+
+真测步骤：部署后登录后台 → QQ 实例 → 创建并扫码登录 → 等二维码出现
+（容器首次拉镜像可能需几分钟）→ 手机 QQ 小号扫码确认 → 状态变
+online 后同步群列表、勾选白名单 → 群里发一条带关键词消息验证线索
+入箱。服务器排查：`docker ps | grep signal-qq`、
+`docker logs signal-qq-<id>`。

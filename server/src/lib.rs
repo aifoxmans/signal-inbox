@@ -150,6 +150,13 @@ pub fn spawn_background(state: AppState) {
     // Resume real Telegram sessions persisted on the data volume.
     let st = state.clone();
     tokio::spawn(async move { telegram::restore_sessions(&st).await; });
+    // NapCat WebUI poller: real QR payload + login detection for
+    // docker-driver QQ instances (no-op for mock/demo instances).
+    let st = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop { tick.tick().await; qq::poll_docker_instances(&st).await; }
+    });
     let health_secs = state.config.health_check_secs;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(health_secs));

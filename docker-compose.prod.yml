@@ -53,7 +53,9 @@ services:
       ERP_SHARED_SECRET: ${ERP_SHARED_SECRET:-}
       ALERT_WEBHOOK_ALLOWLIST: ${ALERT_WEBHOOK_ALLOWLIST:-}
       NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
-      DOCKER_ENABLED: ${DOCKER_ENABLED:-auto}
+      DOCKER_ENABLED: ${DOCKER_ENABLED:-true}
+      QQ_DOCKER_NETWORK: ${QQ_DOCKER_NETWORK:-signal-net}
+      QQ_SERVER_HOST: ${QQ_SERVER_HOST:-server}
       HEALTH_CHECK_SECS: ${HEALTH_CHECK_SECS:-60}
       PLATFORM_ADMIN_EMAIL: ${PLATFORM_ADMIN_EMAIL:-}
       PLATFORM_ADMIN_PASSWORD: ${PLATFORM_ADMIN_PASSWORD:-}
@@ -68,11 +70,12 @@ services:
       # Persisted grammers session files (per tenant/account); login
       # state survives container rebuilds, restored on startup.
       - signal_data:/data
-    # QQ Mode-B instances are created dynamically by the instance manager
-    # (one container per account), not declared statically here. Enabling
-    # real Docker-driven instances requires mounting docker.sock or a
-    # separate instance node -- evaluate that security boundary first;
-    # until then DOCKER_ENABLED=auto falls back to the mock driver.
+      # QQ Mode-B (simplest option, Elon 2026-12-11): instance manager
+      # creates one NapCat container per QQ account via host docker.sock.
+      # WARNING: docker.sock == host root equivalence for this container.
+      # TODO: split into a dedicated instance-agent service/node so only
+      # it holds the socket (see docs/DEPLOY.md).
+      - /var/run/docker.sock:/var/run/docker.sock
 
   # NapCat single-instance template only; never enable directly.
   napcat-template:
@@ -90,6 +93,13 @@ services:
     mem_limit: 1g
     cpus: 0.5
     # WebUI(6099)/OneBot(3000/3001) ports are never published.
+
+# NapCat instances created by the manager join this network and dial
+# ws://server:8080/onebot/v11/ws; their WebUI (6099) is only reachable
+# inside it, never published.
+networks:
+  default:
+    name: signal-net
 
 volumes:
   pgdata:

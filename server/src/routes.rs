@@ -435,7 +435,15 @@ pub async fn qq_restart(State(state): State<AppState>, Auth(c): Auth,
     }
     let driver = qq::pick_driver(&state.config);
     inst.driver = driver.name().into();
-    if let Ok(qr) = driver.restart(&state, &inst).await { inst.qr_payload = Some(qr); }
+    match driver.restart(&state, &inst).await {
+        Ok(qr) => { inst.qr_payload = qr; inst.last_error = None; }
+        Err(e) => {
+            inst.last_error = Some(e.clone());
+            put_typed(&*state.store, "qq_instances", inst.id, c.tid, &inst).await;
+            return Err(err(StatusCode::BAD_GATEWAY, "QQ_RESTART_FAILED",
+                &format!("QQ instance restart failed: {e}")));
+        }
+    }
     inst.qr_expires_ts = now_ts() + 300;
     inst.qr_expires_at = Some(rfc3339_of(inst.qr_expires_ts));
     // restart returns to QR flow unless it was online with a live session
