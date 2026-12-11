@@ -6,7 +6,6 @@ import Channels from './pages/Channels';
 import { Icon } from './components/icons';
 import Keywords from './pages/Keywords';
 import Offer from './pages/Offer';
-import Health from './pages/Health';
 import Roi from './pages/Roi';
 import Billing from './pages/Billing';
 import Settings from './pages/Settings';
@@ -19,7 +18,6 @@ const NAV: { group: string; items: { path: string; label: string; icon: string }
   ]},
   { group: '渠道', items: [
     { path: 'channels', label: '渠道端', icon: 'channels' },
-    { path: 'health', label: '连接健康', icon: 'heart' },
   ]},
   { group: '配置', items: [
     { path: 'keywords', label: '关键词包', icon: 'key' },
@@ -30,10 +28,10 @@ const NAV: { group: string; items: { path: string; label: string; icon: string }
 ];
 const PAGES: Record<string, React.ComponentType> = {
   inbox: Inbox, roi: Roi, channels: Channels,
-  health: Health, keywords: Keywords, offer: Offer,
+  keywords: Keywords, offer: Offer,
   billing: Billing, settings: Settings,
   // legacy hashes land on the unified channel wall
-  manual: Inbox, sources: Channels, qq: Channels, telegram: Channels,
+  manual: Inbox, sources: Channels, qq: Channels, telegram: Channels, health: Channels,
 };
 
 const params = new URLSearchParams(window.location.search);

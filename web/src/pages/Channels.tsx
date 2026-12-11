@@ -36,6 +36,7 @@ export default function Channels() {
   useFallbackPoll(reload, 30000); // socket 不通时低频兜底
   const drawer = drawerId ? (data || []).find((c: any) => c.channel_id === drawerId) : null;
   const verifyCount = (data || []).filter(needsVerify).length;
+  const down = (data || []).filter((c: any) => ['offline', 'error', 'degraded'].includes(c.status));
   return (
     <div>
       <PageHead title="渠道端" desc="所有渠道实例统一管理 · 只读监听白名单群 · 不自动发消息 · 状态以实例为准">
@@ -43,6 +44,7 @@ export default function Channels() {
         <button className="btn primary" onClick={() => setCreateOpen(true)}><Icon name="plus" size={15}/> 新增渠道</button>
       </PageHead>
       {verifyCount > 0 && <div className="alert warn"><Icon name="alert"/> {verifyCount} 个渠道需要重新扫码/验证码验证，点卡片上的「去验证」处理，避免漏线索。</div>}
+      {down.length > 0 && <div className="alert err"><Icon name="alert"/> {down.length} 个渠道掉线/异常：{down.map((c: any) => c.name).join('、')}。请在下方卡片查看状态与错误信息，必要时重启或重新验证登录。</div>}
       {loading ? <div className="card"><Loading /></div>
         : error ? <div className="card"><ErrorBox msg={error} onRetry={reload} /></div>
         : !data?.length ? <div className="card"><Empty text="暂无渠道实例" hint="点「新增渠道」接入 QQ / TG / Discord / Reddit" /></div>
