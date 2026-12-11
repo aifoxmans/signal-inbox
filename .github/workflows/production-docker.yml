@@ -266,15 +266,17 @@ jobs:
   # mlikiowa/napcat-docker:<version>, so the in-container docker CLI
   # (no TCR credentials) hits the local image.
   #
-  # This is a parallel job with no `needs`: a slow/failed NapCat push
-  # (run #8: 40m timeout, layers Unavailable) must never block the
-  # main service deploy. Re-run manually any time via
-  # workflow_dispatch with mirror_napcat_only=true; already-uploaded
-  # layers are reused by docker push, so retries resume instead of
+  # MANUAL ONLY (2026-12-11): the image tar was downloaded and
+  # `docker load`ed onto the production server by hand, while the
+  # TCR push kept stalling on one Unavailable layer for hours
+  # (runs #8/#9). Push deploys must not spawn this job anymore; it
+  # runs only via workflow_dispatch with mirror_napcat_only=true
+  # (e.g. when provisioning a new server). Already-uploaded layers
+  # are reused by docker push, so retries resume instead of
   # restarting the 612MB upload from zero.
   mirror-napcat:
     name: Mirror NapCat image to TCR
-    if: ${{ inputs.mirror_napcat_only == true || inputs.deploy_existing_sha == '' }}
+    if: ${{ inputs.mirror_napcat_only == true }}
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 200

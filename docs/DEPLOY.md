@@ -85,15 +85,16 @@ env 中钉死的 sha256 校验、`docker load` 后 tag 为
 跳过）；本地镜像名仍回 tag 为 `mlikiowa/napcat-docker:<版本>`，
 driver/compose 默认值不变。信任说明：归档为第三方社区保存，非上游
 官方分发；靠版本+sha256 钉死保证可复现，升级时须重新查证资产与
-校验和。镜像推送是与部署**并行的独立 job**（`mirror-napcat`，无
-`needs`）：612MB 推 TCR 很慢且层会中途 Unavailable（run #8 曾
-40 分钟超时并拖垮整次部署），故其失败/超时不阻断主服务部署；
-job 内自动重试 3 次（每次 55 分钟上限），`docker push` 复用已上传
-层、断点续推；TCR 已有该 tag 时用 `docker manifest inspect` 检出
-并跳过。手动补推：Actions → Production Docker Build and Deploy →
-Run workflow，勾选 `mirror_napcat_only`（只补推镜像、不构建不部署，
-且不取消进行中的部署）；`deploy_existing_sha` 回滚语义不变（该模式
-不跑镜像 job）。部署脚本在
+校验和。镜像推送 job（`mirror-napcat`）**仅手动触发**
+（2026-12-11 起）：612MB 推 TCR 很慢且层会中途 Unavailable
+（run #8 曾 40 分钟超时，run #9 同一层卡数小时），镜像 tar 已由
+人工下载并 `docker load` 到生产服务器，push 部署不再自动跑该 job。
+需要补推时（如换新服务器）：Actions → Production Docker Build and
+Deploy → Run workflow，勾选 `mirror_napcat_only`（只补推镜像、
+不构建不部署，且不取消进行中的部署）；job 内自动重试 3 次
+（每次 55 分钟上限），`docker push` 复用已上传层、断点续推；
+TCR 已有该 tag 时用 `docker manifest inspect` 检出并跳过。
+`deploy_existing_sha` 回滚语义不变（该模式不跑镜像 job）。部署脚本在
 `compose up` 前以 `signaldeploy` 从 TCR 预拉并回 tag 为
 `mlikiowa/napcat-docker:<版本>`，这样 server 容器内的 docker CLI
 （无 TCR 凭据）建实例时直接命中本地镜像、不再触发 Docker Hub 拉取。
@@ -105,7 +106,8 @@ Run workflow，勾选 `mirror_napcat_only`（只补推镜像、不构建不部�
 repository 以仓库 Secrets 实际值为准）。版本号集中在 workflow 的
 `NAPCAT_VERSION` env；升级 NapCat 时同步改 workflow 的
 `NAPCAT_VERSION`、`NAPCAT_TAR_SHA256` 与 `docker-compose.prod.yml` 的 `NAPCAT_IMAGE`
-默认值（及 `.env.example`），push 后新版镜像自动镜像+预拉；
+默认值（及 `.env.example`），然后手动触发 `mirror_napcat_only`
+补推新版镜像（或人工下载 tar 到服务器 `docker load`）；
 服务器 `.env` 若显式设了 `NAPCAT_IMAGE` 也要同步。验证：
 `sudo -u signaldeploy docker images | grep napcat` 应有钉版镜像。
 
