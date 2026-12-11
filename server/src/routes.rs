@@ -375,6 +375,7 @@ pub async fn build_channels(state: &AppState, tid: Uuid) -> Vec<Value> {
             "last_message_at": src.and_then(|x| x.last_message_at.clone()),
             "last_error": src.and_then(|x| x.error_code.clone()),
             "proxy": src.map(|x| proxy::view(&x.config)).unwrap_or(Value::Null),
+            "password_hint": s.password_hint,
             "communities_total": total, "communities_enabled": enabled,
             "leads_today": today, "driver": s.driver, "created_at": s.created_at}));
     }
@@ -972,7 +973,8 @@ pub async fn verify_tg_session(State(state): State<AppState>, Auth(c): Auth,
     let mut s: TgSession = scoped(&state, "tg_sessions", id, c.tid,
         |x: &TgSession| x.tenant_id, "telegram session").await?;
     telegram::verify_session(&state, &mut s, &req.code, req.password.as_deref()).await?;
-    Ok(Json(json!({"id": s.id, "state": s.state})))
+    Ok(Json(json!({"id": s.id, "state": s.state,
+        "password_hint": s.password_hint})))
 }
 pub async fn list_tg_sessions(State(state): State<AppState>, Auth(c): Auth) -> Json<Value> {
     let list: Vec<TgSession> = list_typed(&*state.store, "tg_sessions", Some(c.tid)).await;

@@ -234,6 +234,7 @@ pub async fn create_session(state: &AppState, tenant_id: Uuid, actor: Uuid,
     let session = TgSession { id: session_id, tenant_id, source_id: source.id,
         phone_masked: mask_phone(phone), phone_hash, state: "awaiting_code".into(),
         flood_wait_until: None, flood_wait_ts: 0, verify_attempts: 0,
+        password_hint: None,
         last_heartbeat_at: None, last_heartbeat_ts: 0,
         driver: if real { "grammers".into() } else { "mock".into() },
         created_at: now_rfc3339() };
@@ -333,6 +334,74 @@ fn map_login_request_error(e: &grammers_mtsender::AuthorizationError)
         &format!("failed to request Telegram login code: {}", detail))
 }
 
+/// Fetch FRESH SRP parameters (account.getPassword) and wrap them as a
+/// PasswordToken for grammers' check_password.
+///
+/// Why not reuse the token captured at sign_in time? srp_id is
+/// single-use and the SRP parameters go stale: a token held across
+/// HTTP requests while the user finds/types the 2FA password can be
+/// rejected by Telegram as PASSWORD_HASH_INVALID even when the
+/// password is correct (stale params masquerade as a wrong password;
+/// SRP_ID_INVALID is the other stale-params answer). Fetching fresh
+/// parameters immediately before each check_password removes that
+/// whole failure class. The stored token is kept only as a marker
+/// that the code stage already passed.
+#[cfg(feature = "telegram-mtproto")]
+async fn fresh_password_token(client: &grammers_client::Client)
+    -> Result<grammers_client::types::PasswordToken,
+              grammers_client::InvocationError>
+{
+    use grammers_client::grammers_tl_types as tl;
+    let password: tl::types::account::Password = client
+        .invoke(&tl::functions::account::GetPassword {}).await?.into();
+    Ok(grammers_client::types::PasswordToken::new(password))
+}
+
+/// Check the 2FA password with fresh SRP parameters, retrying ONCE
+/// with another fresh fetch on InvalidPassword / SRP_ID_INVALID:
+/// both can mean "stale single-use srp_id" rather than a wrong
+/// password, and one fresh retry separates the two. The password is
+/// passed through byte-for-byte (UTF-8, never trimmed or escaped).
+/// Only its byte length and edge-whitespace flags are logged, never
+/// the password itself.
+#[cfg(feature = "telegram-mtproto")]
+async fn check_password_fresh(
+    client: &grammers_client::Client, session_id: Uuid, stage: &str,
+    password: &str,
+) -> Result<grammers_client::types::User, grammers_client::SignInError> {
+    use grammers_client::SignInError;
+    eprintln!("tg check_password session={} stage={} pw_bytes={} \
+        edge_whitespace={}", session_id, stage, password.len(),
+        password.starts_with(char::is_whitespace)
+            || password.ends_with(char::is_whitespace));
+    let mut last_err = None;
+    for attempt in 1..=2 {
+        let ptok = match fresh_password_token(client).await {
+            Ok(t) => t,
+            Err(e) => return Err(SignInError::Other(e)),
+        };
+        match client.check_password(ptok, password.as_bytes().to_vec()).await {
+            Ok(user) => return Ok(user),
+            Err(e @ SignInError::InvalidPassword) => {
+                eprintln!("tg check_password session={} stage={} attempt={} \
+                    rpc=PASSWORD_HASH_INVALID", session_id, stage, attempt);
+                last_err = Some(e);
+            }
+            Err(SignInError::Other(inv))
+                if mtproto::srp_stale_retryable(
+                    mtproto::rpc_name(&inv).as_deref()) =>
+            {
+                eprintln!("tg check_password session={} stage={} attempt={} \
+                    rpc=SRP_ID_INVALID (stale srp_id, refetching)",
+                    session_id, stage, attempt);
+                last_err = Some(SignInError::Other(inv));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or(SignInError::InvalidPassword))
+}
+
 /// Real sign-in: code (+ optional 2FA password) are used transiently and
 /// never persisted or logged. On success the grammers session file is
 /// saved to the data volume, dialogs are synced as disabled communities,
@@ -353,16 +422,23 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
     // token (phone + phone_code_hash) is connection-independent, so
     // it stays valid across reconnects until Telegram expires it.
     let mut attempt = 0;
+    // Password stage = the code already passed in a previous verify
+    // (or earlier in this call). Tracked explicitly, not via the
+    // stored token, so network retries stay in the right stage.
+    let mut password_stage = pending.password_token.is_some();
     loop {
     attempt += 1;
-    // Stage 2: a previous verify already passed the code and Telegram
-    // asked for the 2FA password.
-    let result = if let Some(ptok) = pending.password_token.take() {
+    // Stage 2: only check_password runs here; the code is already
+    // consumed and must NOT be re-submitted (the frontend may still
+    // send it — it is ignored in this stage).
+    let stage = if password_stage { "awaiting_password" } else { "awaiting_code" };
+    let result = if password_stage {
+        let ptok = pending.password_token.take();
         match password {
             Some(pw) if !pw.is_empty() =>
-                pending.client.check_password(ptok, pw.as_bytes().to_vec()).await,
+                check_password_fresh(&pending.client, session.id, stage, pw).await,
             _ => {
-                pending.password_token = Some(ptok);
+                pending.password_token = ptok;
                 state.tg_pending.lock().unwrap().insert(session.id, pending);
                 session.state = "awaiting_password".into();
                 put_typed(&*state.store, "tg_sessions", session.id,
@@ -373,9 +449,19 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
     } else {
         match pending.client.sign_in(&pending.token, code).await {
             Err(SignInError::PasswordRequired(ptok)) => {
+                password_stage = true;
+                if let Some(hint) = ptok.hint() {
+                    session.password_hint = Some(hint.to_string());
+                }
                 match password {
-                    Some(pw) if !pw.is_empty() =>
-                        pending.client.check_password(ptok, pw.as_bytes().to_vec()).await,
+                    Some(pw) if !pw.is_empty() => {
+                        // Keep the marker so a failed check stays in
+                        // the password stage instead of re-running
+                        // sign_in with the consumed code.
+                        pending.password_token = Some(ptok);
+                        check_password_fresh(&pending.client, session.id,
+                            stage, pw).await
+                    }
                     _ => {
                         pending.password_token = Some(ptok);
                         state.tg_pending.lock().unwrap().insert(session.id, pending);
@@ -391,6 +477,7 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
     };
     match result {
         Ok(_user) => {
+            session.password_hint = None;
             let path = session_file(state, session.tenant_id, session.id);
             ensure_session_parent(&path);
             if let Err(e) = pending.client.session().save_to_file(&path) {
@@ -409,6 +496,8 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
             return Ok(());
         }
         Err(SignInError::InvalidCode) => {
+            eprintln!("tg sign_in session={} stage={} rpc=PHONE_CODE_INVALID/EXPIRED",
+                session.id, stage);
             session.verify_attempts += 1;
             if session.verify_attempts >= 3 {
                 set_flood_wait(state, session, 60).await;
@@ -420,20 +509,30 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
             return Err(bad_request("INVALID_CODE", "invalid verification code"));
         }
         Err(SignInError::InvalidPassword) => {
-            // Password token was consumed; keep the login token so the
-            // user can retry code+password together.
-            session.state = "awaiting_code".into();
+            // Fresh-SRP retry already ran inside check_password_fresh,
+            // so this is a genuine PASSWORD_HASH_INVALID. Stay in the
+            // password stage: the code is consumed, re-running
+            // sign_in with it cannot help and only muddies the state.
+            // The user just retypes the 2FA password.
+            session.verify_attempts += 1;
+            session.state = "awaiting_password".into();
             put_typed(&*state.store, "tg_sessions", session.id,
                 session.tenant_id, session).await;
             state.tg_pending.lock().unwrap().insert(session.id, pending);
             return Err(bad_request("INVALID_PASSWORD",
-                "invalid 2FA password; retry with code and password"));
+                "Telegram rejected the 2FA password (PASSWORD_HASH_INVALID) \
+                 even after a fresh SRP retry; retype the two-step \
+                 verification password (check the password hint) — no \
+                 new code needed"));
         }
         Err(SignInError::SignUpRequired { .. }) => {
             return Err(bad_request("SIGNUP_REQUIRED",
                 "this phone number has no Telegram account"));
         }
         Err(SignInError::PasswordRequired(ptok)) => {
+            if let Some(hint) = ptok.hint() {
+                session.password_hint = Some(hint.to_string());
+            }
             pending.password_token = Some(ptok);
             state.tg_pending.lock().unwrap().insert(session.id, pending);
             session.state = "awaiting_password".into();
@@ -443,13 +542,28 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
         }
         Err(SignInError::Other(inv)) => {
             let detail = mtproto::describe_invocation_error(&inv);
-            eprintln!("tg sign_in failed session={} attempt={} err={}",
-                session.id, attempt, detail);
+            eprintln!("tg sign_in failed session={} stage={} attempt={} err={}",
+                session.id, stage, attempt, detail);
             if let Some(secs) = mtproto::flood_wait_secs(&inv) {
                 state.tg_pending.lock().unwrap().insert(session.id, pending);
                 set_flood_wait(state, session, secs).await;
                 return Err(err(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
                     &format!("Telegram flood wait {}s", secs)));
+            }
+            // SRP parameters went stale / password changed under us:
+            // the pending login cannot be redeemed; say so plainly
+            // instead of blaming the password.
+            match mtproto::rpc_name(&inv).as_deref() {
+                r if mtproto::srp_login_expired(r) => {
+                    session.state = "login_expired".into();
+                    put_typed(&*state.store, "tg_sessions", session.id,
+                        session.tenant_id, session).await;
+                    return Err(bad_request("LOGIN_EXPIRED",
+                        &format!("Telegram SRP parameters expired ({}); \
+                            please destroy this session and create a new \
+                            one to receive a new code", detail)));
+                }
+                _ => {}
             }
             if let Some(dc) = mtproto::dc_migrate_target(&inv) {
                 // Code was issued on another DC and cannot be redeemed
@@ -465,10 +579,12 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                         dc, detail)));
             }
             if mtproto::is_network_error(&inv) && attempt < 2 {
-                // password_token, if any, was consumed; the retry goes
-                // through sign_in again and re-obtains it if needed.
+                // The retry re-enters the same stage (password_stage
+                // is sticky): password stage re-runs check_password
+                // with fresh SRP parameters; code stage re-runs
+                // sign_in, whose login token survives reconnects.
                 eprintln!("tg sign_in network error, retrying once \
-                    session={}", session.id);
+                    session={} stage={}", session.id, stage);
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             }
@@ -835,7 +951,8 @@ mod tests {
         let session = TgSession { id: new_id(), tenant_id, source_id,
             phone_masked: "+861****000".into(), phone_hash: String::new(),
             state: "online".into(), flood_wait_until: None, flood_wait_ts: 0,
-            verify_attempts: 0, last_heartbeat_at: None, last_heartbeat_ts: 0,
+            verify_attempts: 0, password_hint: None,
+            last_heartbeat_at: None, last_heartbeat_ts: 0,
             driver: "grammers".into(), created_at: now_rfc3339() };
         (state, session)
     }
@@ -846,6 +963,22 @@ mod tests {
             author_external_id: "42".into(), author_name: "卖家小王".into(),
             text: "求推荐靠谱的海外仓，预算多少合适？".into(),
             external_msg_id: "7".into(), occurred_at: now_ts(), outgoing: false }
+    }
+
+    #[test]
+    fn password_hint_defaults_for_legacy_rows() {
+        // Rows persisted before password_hint existed must still load.
+        let legacy = serde_json::json!({
+            "id": new_id(), "tenant_id": new_id(), "source_id": new_id(),
+            "phone_masked": "+861****000", "state": "awaiting_password",
+            "flood_wait_until": null, "last_heartbeat_at": null,
+            "driver": "grammers", "created_at": now_rfc3339()});
+        let s: TgSession = serde_json::from_value(legacy).unwrap();
+        assert_eq!(s.password_hint, None);
+        // Hint round-trips through session_view (frontend display).
+        let mut s = s;
+        s.password_hint = Some("hint-text".into());
+        assert_eq!(session_view(&s)["password_hint"], "hint-text");
     }
 
     #[tokio::test]
@@ -998,6 +1131,29 @@ pub mod mtproto {
         matches!(e, InvocationError::Dropped
             | InvocationError::Read(ReadError::Io(_))
             | InvocationError::Read(ReadError::Transport(_)))
+    }
+
+    /// RPC error name (e.g. SRP_ID_INVALID), if this is an RPC error.
+    pub fn rpc_name(e: &grammers_client::InvocationError) -> Option<String> {
+        if let grammers_client::InvocationError::Rpc(rpc) = e {
+            return Some(rpc.name.clone());
+        }
+        None
+    }
+
+    /// auth.checkPassword answers that mean the single-use SRP
+    /// parameters went stale (not necessarily a wrong password):
+    /// PASSWORD_HASH_INVALID is also Telegram's stale-params answer,
+    /// SRP_ID_INVALID is explicit. Both justify ONE retry with
+    /// freshly fetched account.getPassword parameters.
+    pub fn srp_stale_retryable(rpc: Option<&str>) -> bool {
+        matches!(rpc, Some("PASSWORD_HASH_INVALID") | Some("SRP_ID_INVALID"))
+    }
+
+    /// SRP answers after which the pending login is unredeemable and
+    /// a fresh session/code is required.
+    pub fn srp_login_expired(rpc: Option<&str>) -> bool {
+        matches!(rpc, Some("SRP_ID_INVALID") | Some("SRP_PASSWORD_CHANGED"))
     }
 
     /// DC migration RPC (303 PHONE_MIGRATE_x / NETWORK_MIGRATE_x).
@@ -1179,6 +1335,23 @@ pub mod mtproto {
             assert_eq!(dc_migrate_target(&rpc(400, "PHONE_CODE_INVALID", None)),
                 None);
             assert_eq!(dc_migrate_target(&InvocationError::Dropped), None);
+        }
+
+        #[test]
+        fn srp_error_classification() {
+            // stale single-use SRP params: one fresh retry justified
+            assert!(srp_stale_retryable(Some("PASSWORD_HASH_INVALID")));
+            assert!(srp_stale_retryable(Some("SRP_ID_INVALID")));
+            assert!(!srp_stale_retryable(Some("SRP_PASSWORD_CHANGED")));
+            assert!(!srp_stale_retryable(Some("FLOOD_WAIT")));
+            assert!(!srp_stale_retryable(None));
+            // unredeemable pending login: fresh session/code required
+            assert!(srp_login_expired(Some("SRP_ID_INVALID")));
+            assert!(srp_login_expired(Some("SRP_PASSWORD_CHANGED")));
+            assert!(!srp_login_expired(Some("PASSWORD_HASH_INVALID")));
+            assert_eq!(rpc_name(&rpc(400, "SRP_ID_INVALID", None)).as_deref(),
+                Some("SRP_ID_INVALID"));
+            assert_eq!(rpc_name(&InvocationError::Dropped), None);
         }
 
         #[test]

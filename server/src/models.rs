@@ -382,6 +382,11 @@ pub struct TgSession {
     pub flood_wait_ts: i64,
     #[serde(default)]
     pub verify_attempts: i64,
+    /// 2FA password hint from Telegram (account.getPassword), shown
+    /// while awaiting_password so the user can tell WHICH password is
+    /// being asked for. Not a secret; cleared once online.
+    #[serde(default)]
+    pub password_hint: Option<String>,
     pub last_heartbeat_at: Option<String>,
     #[serde(default)]
     pub last_heartbeat_ts: i64,

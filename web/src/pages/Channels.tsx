@@ -122,16 +122,18 @@ function TgVerify({ c, reload }: { c: any; reload: () => void }) {
   return (
     <div className="section"><h4>验证码登录</h4>
       <div className="alert info">{c.raw_state === 'awaiting_password'
-        ? '验证码已通过，请输入两步验证（2FA）密码。' : '请输入 Telegram 收到的验证码；开启两步验证的账号再填 2FA 密码。验证码与密码不落库。'}</div>
+        ? <>验证码已通过，请输入两步验证（2FA）密码{c.password_hint ? <>（密码提示：<b>{c.password_hint}</b>）</> : null}。只需填密码，不要再填验证码。</>
+        : '请输入 Telegram 收到的验证码；开启两步验证的账号建议验证码与 2FA 密码一次填齐提交。验证码与密码不落库。'}</div>
       <div className="toolbar" style={{ marginBottom: 0 }}>
-        <div className="field"><label>验证码</label><input value={code} onChange={e => setCode(e.target.value)} /></div>
-        <div className="field wide"><label>2FA 密码（可选）</label>
-          <input type="password" value={password} onChange={e => setPassword(e.target.value)} /></div>
-        <button className="btn primary" disabled={busy} onClick={async () => {
+        {c.raw_state !== 'awaiting_password' &&
+          <div className="field"><label>验证码</label><input autoComplete="one-time-code" value={code} onChange={e => setCode(e.target.value)} /></div>}
+        <div className="field wide"><label>{c.raw_state === 'awaiting_password' ? '2FA 密码' : '2FA 密码（可选）'}</label>
+          <input type="password" autoComplete="off" name="tg-2fa-password" value={password} onChange={e => setPassword(e.target.value)} /></div>
+        <button className="btn primary" disabled={busy || (c.raw_state === 'awaiting_password' ? !password : !code.trim())} onClick={async () => {
           setBusy(true);
           try {
             const r = await api.post(`/api/telegram/sessions/${c.channel_id}/verify`,
-              { code: code.trim(), ...(password ? { password } : {}) });
+              { code: c.raw_state === 'awaiting_password' ? '' : code.trim(), ...(password ? { password } : {}) });
             toast(r.state === 'awaiting_password' ? '请填写 2FA 密码' : 'Telegram 会话已上线', 'ok'); reload();
           } catch (e) { showError(e); } finally { setBusy(false); }
         }}>{busy ? '验证中…' : '验证并上线'}</button>

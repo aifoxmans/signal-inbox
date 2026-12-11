@@ -27,9 +27,9 @@ export default function Telegram() {
     if (!pending) return;
     setBusy(true);
     try {
-      const r = await api.post(`/api/telegram/sessions/${pending.id}/verify`, { code: code.trim(), ...(password ? { password } : {}) });
+      const r = await api.post(`/api/telegram/sessions/${pending.id}/verify`, { code: pending.state === 'awaiting_password' ? '' : code.trim(), ...(password ? { password } : {}) });
       if (r.state === 'awaiting_password') {
-        setPending({ ...pending, state: 'awaiting_password' });
+        setPending({ ...pending, state: 'awaiting_password', password_hint: r.password_hint });
         toast('该账号开启了两步验证，请填写 2FA 密码', 'ok'); return;
       }
       toast('Telegram 会话已上线', 'ok'); setPending(null); setCode(''); setPassword(''); setSelId(pending.id); reload();
@@ -54,13 +54,14 @@ export default function Telegram() {
             <span>我已知晓个人账号接入的风险并确认已获授权（risk_ack）</span></label>
         </> : <>
           <div className="alert info">{pending.state === 'awaiting_password'
-            ? '验证码已通过，请输入该账号的两步验证（2FA）密码完成登录。'
-            : <>验证码已发送到 {phone}。{pending.driver === 'grammers' ? '请填 Telegram 收到的验证码；如账号开启两步验证，再填 2FA 密码。' : <>Mock 环境请输入 <b>12345</b>。</>}</>}</div>
+            ? <>验证码已通过，请输入该账号的两步验证（2FA）密码完成登录{pending.password_hint ? <>（密码提示：<b>{pending.password_hint}</b>）</> : null}。只需填密码。</>
+            : <>验证码已发送到 {phone}。{pending.driver === 'grammers' ? '请填 Telegram 收到的验证码；如账号开启两步验证，建议验证码与 2FA 密码一次填齐提交。' : <>Mock 环境请输入 <b>12345</b>。</>}</>}</div>
           <div className="toolbar" style={{ marginBottom: 0 }}>
-            <div className="field"><label>验证码</label>
-              <input placeholder="12345" value={code} onChange={e => setCode(e.target.value)} /></div>
-            <div className="field wide"><label>2FA 密码（可选）</label>
-              <input type="password" placeholder="未开启两步验证可留空" value={password} onChange={e => setPassword(e.target.value)} /></div>
+            {pending.state !== 'awaiting_password' &&
+              <div className="field"><label>验证码</label>
+                <input placeholder="12345" autoComplete="one-time-code" value={code} onChange={e => setCode(e.target.value)} /></div>}
+            <div className="field wide"><label>{pending.state === 'awaiting_password' ? '2FA 密码' : '2FA 密码（可选）'}</label>
+              <input type="password" autoComplete="off" name="tg-2fa-password" placeholder="未开启两步验证可留空" value={password} onChange={e => setPassword(e.target.value)} /></div>
             <button className="btn primary" disabled={busy || (pending.state === 'awaiting_password' ? !password : !code.trim())} onClick={verify}>{busy ? '验证中…' : '验证并上线'}</button>
             <button className="btn" onClick={() => setPending(null)}>取消</button>
           </div>
