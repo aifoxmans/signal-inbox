@@ -31,7 +31,7 @@ export default function Qq() {
       <div className="card mb"><h3>创建实例</h3>
         <div className="toolbar" style={{ marginBottom: 0 }}>
           <div className="field wide"><label>实例名称（可选）</label>
-            <input placeholder="如：QQ 小号 1" value={name} onChange={e => setName(e.target.value)} /></div>
+            <input name="si-qq-1" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="如：QQ 小号 1" value={name} onChange={e => setName(e.target.value)} /></div>
           <button className="btn primary" disabled={busy} onClick={create}>{busy ? '创建中…' : '创建并扫码登录'}</button>
         </div>
         <ProxyFields value={proxy} onChange={setProxy} kind="qq" />

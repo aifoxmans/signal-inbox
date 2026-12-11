@@ -32,7 +32,7 @@ export default function Roi() {
   return (
     <div>
       <PageHead title="ROI 看板" desc="线索漏斗、成交与响应速度，证明这套监听值不值">
-        <select style={{ width: 130 }} value={days} onChange={e => setDays(Number(e.target.value))}>
+        <select name="si-roi-1" autoComplete="off" data-lpignore="true" data-1p-ignore="true" style={{ width: 130 }} value={days} onChange={e => setDays(Number(e.target.value))}>
           <option value={7}>近 7 天</option><option value={30}>近 30 天</option><option value={90}>近 90 天</option>
         </select>
         <button className="btn" onClick={() => { roi.reload(); weekly.reload(); }}>刷新</button>

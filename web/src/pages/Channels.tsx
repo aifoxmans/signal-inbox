@@ -128,9 +128,9 @@ function TgVerify({ c, reload }: { c: any; reload: () => void }) {
         : '请输入 Telegram 收到的验证码；开启两步验证的账号建议验证码与 2FA 密码一次填齐提交。验证码与密码不落库。'}</div>
       <div className="toolbar" style={{ marginBottom: 0 }}>
         {c.raw_state !== 'awaiting_password' &&
-          <div className="field"><label>验证码</label><input autoComplete="one-time-code" value={code} onChange={e => setCode(e.target.value)} /></div>}
+          <div className="field"><label>验证码</label><input name="si-channels-1" autoComplete="one-time-code" value={code} onChange={e => setCode(e.target.value)} /></div>}
         <div className="field wide"><label>{c.raw_state === 'awaiting_password' ? '2FA 密码' : '2FA 密码（可选）'}</label>
-          <input type="password" autoComplete="off" name="tg-2fa-password" value={password} onChange={e => setPassword(e.target.value)} /></div>
+          <input type="password" autoComplete="new-password" name="si-tg-2fa" data-lpignore="true" data-1p-ignore="true" value={password} onChange={e => setPassword(e.target.value)} /></div>
         <button className="btn primary" disabled={busy || (c.raw_state === 'awaiting_password' ? !password : !code.trim())} onClick={async () => {
           setBusy(true);
           try {
@@ -161,8 +161,8 @@ function SourceCommunities({ sourceId }: { sourceId: string }) {
             <Badge tone={cm.enabled ? 'green' : 'gray'}>{cm.enabled ? '监听中' : '未启用'}</Badge>
           </div>))}
       <div className="toolbar mt" style={{ marginBottom: 0 }}>
-        <div className="field"><label>外部 ID</label><input value={extId} onChange={e => setExtId(e.target.value)} /></div>
-        <div className="field wide"><label>名称</label><input value={name} onChange={e => setName(e.target.value)} /></div>
+        <div className="field"><label>外部 ID</label><input name="si-channels-2" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={extId} onChange={e => setExtId(e.target.value)} /></div>
+        <div className="field wide"><label>名称</label><input name="si-channels-3" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={name} onChange={e => setName(e.target.value)} /></div>
         <button className="btn" disabled={!extId.trim()} onClick={async () => {
           try {
             await api.post(`/api/sources/${sourceId}/communities`,
@@ -214,20 +214,20 @@ function CreateModal({ onClose, reload, open }: { onClose: () => void; reload: (
         ))}
       </div>
       {kind === 'qq' && <div className="field"><label>实例名称（可选）</label>
-        <input placeholder="如：QQ 小号 1" value={name} onChange={e => setName(e.target.value)} /></div>}
+        <input name="si-channels-4" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="如：QQ 小号 1" value={name} onChange={e => setName(e.target.value)} /></div>}
       {kind === 'telegram' && <div className="field"><label>手机号（含国家码）</label>
-        <input placeholder="+8613800000000" value={phone} onChange={e => setPhone(e.target.value)} /></div>}
+        <input name="si-channels-5" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="+8613800000000" value={phone} onChange={e => setPhone(e.target.value)} /></div>}
       {kind === 'discord' && <div className="grid2">
-        <div><label>Guild ID</label><input value={guildId} onChange={e => setGuildId(e.target.value)} /></div>
-        <div><label>Bot Token（不回显）</label><input type="password" value={botToken} onChange={e => setBotToken(e.target.value)} /></div>
+        <div><label>Guild ID</label><input name="si-channels-6" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={guildId} onChange={e => setGuildId(e.target.value)} /></div>
+        <div><label>Bot Token（不回显）</label><input name="si-channels-7" autoComplete="new-password" data-lpignore="true" data-1p-ignore="true" type="password" value={botToken} onChange={e => setBotToken(e.target.value)} /></div>
       </div>}
       {kind === 'reddit' && <div className="field"><label>Subreddit</label>
-        <input placeholder="如 crossborder" value={subreddit} onChange={e => setSubreddit(e.target.value)} /></div>}
+        <input name="si-channels-8" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="如 crossborder" value={subreddit} onChange={e => setSubreddit(e.target.value)} /></div>}
       {kind === 'manual' && <div className="alert info">手动提交渠道：在线索收件箱点「手动提交」粘贴文本评分入库，无需登录。</div>}
       {kind !== 'manual' && <ProxyFields value={proxy} onChange={setProxy} kind={kind} />}
       {tier2 && <div className="alert warn mt">
         个人账号接入存在违反平台服务条款、账号被限制或封禁的风险。系统仅只读监听你显式启用的白名单群，不自动发送、不抓取成员名单。
-        <label className="check-line mt"><input type="checkbox" checked={riskAck} onChange={e => setRiskAck(e.target.checked)} />
+        <label className="check-line mt"><input name="si-channels-9" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="checkbox" checked={riskAck} onChange={e => setRiskAck(e.target.checked)} />
           <span>我已知晓风险并确认已获授权</span></label>
       </div>}
       <div className="btn-row mt">

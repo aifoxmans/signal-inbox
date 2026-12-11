@@ -179,11 +179,11 @@ function AuthPage({ onDone }: { onDone: () => void }) {
           <button className={mode === 'register' ? 'active' : ''} onClick={() => setMode('register')}>注册</button>
         </div>
         {mode === 'register' && <div className="field"><label>租户 / 公司名称</label>
-          <input placeholder="如：XX 跨境电商" value={tenantName} onChange={e => setTenantName(e.target.value)} /></div>}
+          <input autoComplete="off" data-lpignore="true" name="si-tenant-name" placeholder="如：XX 跨境电商" value={tenantName} onChange={e => setTenantName(e.target.value)} /></div>}
         <div className="field"><label>邮箱</label>
-          <input type="email" placeholder="you@example.com" value={email} onChange={e => setEmail(e.target.value)} /></div>
+          <input type="email" name="username" autoComplete="username" placeholder="you@example.com" value={email} onChange={e => setEmail(e.target.value)} /></div>
         <div className="field"><label>密码</label>
-          <input type="password" placeholder="请输入密码" value={password} onChange={e => setPassword(e.target.value)}
+          <input type="password" name="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} placeholder="请输入密码" value={password} onChange={e => setPassword(e.target.value)}
             onKeyDown={e => e.key === 'Enter' && submit()} /></div>
         <button className="btn primary" style={{ width: '100%', padding: 11 }} disabled={busy} onClick={submit}>
           {busy ? '处理中…' : mode === 'login' ? '登录' : '注册并开始使用'}</button>

@@ -41,19 +41,19 @@ export default function Inbox() {
       </PageHead>
       <div className="toolbar card" style={{ padding: 14 }}>
         <div className="field"><label>状态</label>
-          <select value={status} onChange={e => setStatus(e.target.value)}>
+          <select name="si-inbox-1" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={status} onChange={e => setStatus(e.target.value)}>
             <option value="">全部状态</option>
             {Object.entries(STATUS_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select></div>
         <div className="field"><label>平台</label>
-          <select value={platform} onChange={e => setPlatform(e.target.value)}>
+          <select name="si-inbox-2" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={platform} onChange={e => setPlatform(e.target.value)}>
             <option value="">全部平台</option><option value="qq">QQ</option><option value="qq_guild">QQ频道</option><option value="telegram">Telegram</option>
             <option value="discord">Discord</option><option value="reddit">Reddit</option><option value="manual">手动</option>
           </select></div>
         <div className="field"><label>最低分</label>
-          <input type="number" min={0} max={100} placeholder="如 60" value={minScore} onChange={e => setMinScore(e.target.value)} /></div>
+          <input name="si-inbox-3" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="number" min={0} max={100} placeholder="如 60" value={minScore} onChange={e => setMinScore(e.target.value)} /></div>
         <div className="field wide"><label>搜索原文 / 作者 / 群</label>
-          <input placeholder="输入关键词回车搜索" value={q} onChange={e => setQ(e.target.value)}
+          <input name="si-inbox-4" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="输入关键词回车搜索" value={q} onChange={e => setQ(e.target.value)}
             onKeyDown={e => e.key === 'Enter' && apply()} /></div>
         <button className="btn primary" onClick={apply}>筛选</button>
         <button className="btn" onClick={() => { setStatus(''); setPlatform(''); setMinScore(''); setQ(''); setOffset(0); setApplied({ status: '', platform: '', minScore: '', q: '' }); }}>重置</button>
@@ -122,11 +122,11 @@ function ManualModal({ onClose, onDone }: { onClose: () => void; onDone: () => v
     <Modal title="手动提交线索" onClose={onClose} wide>
       <div className="small muted mb">粘贴任意群聊/私信文本，立即走预筛 + 评分管线；判定为线索自动进入收件箱。也适合验证关键词包效果。</div>
       <label>文本内容</label>
-      <textarea rows={6} placeholder="例如：求推荐一款适合小户型的扫地机器人，预算 2000 左右，这周就要下单"
+      <textarea name="si-inbox-5" autoComplete="off" data-lpignore="true" data-1p-ignore="true" rows={6} placeholder="例如：求推荐一款适合小户型的扫地机器人，预算 2000 左右，这周就要下单"
         value={text} onChange={e => setText(e.target.value)} />
       <div className="grid2 mt">
-        <div><label>来源标签（可选）</label><input placeholder="如：XX 行业交流群" value={source} onChange={e => setSource(e.target.value)} /></div>
-        <div><label>作者标签（可选）</label><input placeholder="如：群友小王" value={author} onChange={e => setAuthor(e.target.value)} /></div>
+        <div><label>来源标签（可选）</label><input name="si-inbox-6" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="如：XX 行业交流群" value={source} onChange={e => setSource(e.target.value)} /></div>
+        <div><label>作者标签（可选）</label><input name="si-inbox-7" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="如：群友小王" value={author} onChange={e => setAuthor(e.target.value)} /></div>
       </div>
       {result && <div className="mt" style={{ borderTop: '1px solid #eef2f7', paddingTop: 14 }}>
         <div className="row mb"><ScoreBadge score={result.score} />
@@ -235,7 +235,7 @@ function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
                     ))}
                   </div>}
               <div className="row mt"><div style={{ width: 200 }}><label>成交金额（¥，流转到已成交时带上）</label>
-                <input type="number" min={0} placeholder="如 5000" value={deal} onChange={e => setDeal(e.target.value)} /></div></div>
+                <input name="si-inbox-8" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="number" min={0} placeholder="如 5000" value={deal} onChange={e => setDeal(e.target.value)} /></div></div>
             </div>
 
             <div className="section"><h4>快速标注（校准评分）</h4>
@@ -248,7 +248,7 @@ function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
             </div>
 
             <div className="section"><h4>负责人</h4>
-              <div className="row"><div className="grow"><input placeholder="负责人用户 ID（assignee_id）" value={assignee} onChange={e => setAssignee(e.target.value)} /></div>
+              <div className="row"><div className="grow"><input name="si-inbox-9" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="负责人用户 ID（assignee_id）" value={assignee} onChange={e => setAssignee(e.target.value)} /></div>
                 <button className="btn" disabled={!!busy || !assignee.trim()}
                   onClick={() => act('assign', () => api.post(`/api/leads/${id}/assign`, { assignee_id: assignee.trim() }), '已分配')}>分配</button></div>
               <div className="small muted mt">当前负责人：{lead.assignee_id || '未分配'}</div>

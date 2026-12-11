@@ -34,14 +34,14 @@ export default function Keywords() {
       <div className="card mb"><h3>新增关键词</h3>
         <div className="toolbar" style={{ marginBottom: 0 }}>
           <div className="field wide"><label>关键词</label>
-            <input placeholder="如：扫地机器人 / 求推荐 / 广告勿扰" value={term} onChange={e => setTerm(e.target.value)}
+            <input name="si-keywords-1" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="如：扫地机器人 / 求推荐 / 广告勿扰" value={term} onChange={e => setTerm(e.target.value)}
               onKeyDown={e => e.key === 'Enter' && add()} /></div>
           <div className="field"><label>类型</label>
-            <select value={kind} onChange={e => setKind(e.target.value)}>
+            <select name="si-keywords-2" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={kind} onChange={e => setKind(e.target.value)}>
               {Object.entries(KINDS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
             </select></div>
           <div className="field" style={{ minWidth: 100 }}><label>权重（可选）</label>
-            <input type="number" step="0.1" placeholder="1.0" value={weight} onChange={e => setWeight(e.target.value)} /></div>
+            <input name="si-keywords-3" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="number" step="0.1" placeholder="1.0" value={weight} onChange={e => setWeight(e.target.value)} /></div>
           <button className="btn primary" disabled={busy} onClick={add}>{busy ? '添加中…' : '添加'}</button>
         </div>
       </div>

@@ -62,20 +62,20 @@ export function ProxyFields({ value, onChange, kind }: {
       <summary style={{ cursor: 'pointer' }}>代理 IP（可选，留空直连）</summary>
       <div className="toolbar mt" style={{ marginBottom: 0 }}>
         <div className="field"><label>协议</label>
-          <select value={kind === 'telegram' ? 'socks5' : value.scheme}
+          <select name="si-proxyfields-1" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={kind === 'telegram' ? 'socks5' : value.scheme}
             disabled={kind === 'telegram'} onChange={set('scheme')}>
             <option value="socks5">socks5</option>
             <option value="http">http</option>
             <option value="https">https</option>
           </select></div>
         <div className="field wide"><label>代理 Host</label>
-          <input placeholder="如 proxy.example.com 或 1.2.3.4" value={value.host} onChange={set('host')} /></div>
+          <input name="si-proxyfields-2" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="如 proxy.example.com 或 1.2.3.4" value={value.host} onChange={set('host')} /></div>
         <div className="field"><label>端口</label>
-          <input placeholder="1080" inputMode="numeric" value={value.port} onChange={set('port')} /></div>
+          <input name="si-proxyfields-3" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="1080" inputMode="numeric" value={value.port} onChange={set('port')} /></div>
         <div className="field"><label>用户名（可选）</label>
-          <input placeholder="无认证可留空" value={value.username} onChange={set('username')} /></div>
+          <input name="si-proxyfields-4" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="无认证可留空" value={value.username} onChange={set('username')} /></div>
         <div className="field"><label>密码（可选）</label>
-          <input type="password" placeholder="加密存储，不回显" value={value.password} onChange={set('password')} /></div>
+          <input name="si-proxyfields-5" autoComplete="new-password" data-lpignore="true" data-1p-ignore="true" type="password" placeholder="加密存储，不回显" value={value.password} onChange={set('password')} /></div>
         <button className="btn" disabled={!payload || testing}
           onClick={() => payload && runProxyTest({ proxy: payload, kind }, setResult, setTesting)}>
           {testing ? '测试中…' : '测试代理'}</button>
@@ -157,7 +157,7 @@ export function ProxyEditor({ sourceId, kind, proxy, onChanged }: {
         <ProxyFields value={form} onChange={setForm} kind={kind} />
         {proxy?.has_password && (
           <label className="check-line mt">
-            <input type="checkbox" checked={keepPassword}
+            <input name="si-proxyfields-6" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="checkbox" checked={keepPassword}
               onChange={e => setKeepPassword(e.target.checked)} />
             <span>保留原密码（密码不回显；取消勾选且不填新密码 = 无密码）</span>
           </label>

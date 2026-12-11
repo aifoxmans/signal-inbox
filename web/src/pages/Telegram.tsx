@@ -46,11 +46,11 @@ export default function Telegram() {
         {!pending ? <>
           <div className="toolbar" style={{ marginBottom: 0 }}>
             <div className="field wide"><label>手机号（含国家码）</label>
-              <input placeholder="+8613800000000" value={phone} onChange={e => setPhone(e.target.value)} /></div>
+              <input name="si-telegram-1" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="+8613800000000" value={phone} onChange={e => setPhone(e.target.value)} /></div>
             <button className="btn primary" disabled={busy} onClick={create}>{busy ? '发送中…' : '发送验证码'}</button>
           </div>
           <ProxyFields value={proxy} onChange={setProxy} kind="telegram" />
-          <label className="check-line mt"><input type="checkbox" checked={riskAck} onChange={e => setRiskAck(e.target.checked)} />
+          <label className="check-line mt"><input name="si-telegram-2" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="checkbox" checked={riskAck} onChange={e => setRiskAck(e.target.checked)} />
             <span>我已知晓个人账号接入的风险并确认已获授权（risk_ack）</span></label>
         </> : <>
           <div className="alert info">{pending.state === 'awaiting_password'
@@ -59,9 +59,9 @@ export default function Telegram() {
           <div className="toolbar" style={{ marginBottom: 0 }}>
             {pending.state !== 'awaiting_password' &&
               <div className="field"><label>验证码</label>
-                <input placeholder="12345" autoComplete="one-time-code" value={code} onChange={e => setCode(e.target.value)} /></div>}
+                <input name="si-telegram-3" placeholder="12345" autoComplete="one-time-code" value={code} onChange={e => setCode(e.target.value)} /></div>}
             <div className="field wide"><label>{pending.state === 'awaiting_password' ? '2FA 密码' : '2FA 密码（可选）'}</label>
-              <input type="password" autoComplete="off" name="tg-2fa-password" placeholder="未开启两步验证可留空" value={password} onChange={e => setPassword(e.target.value)} /></div>
+              <input type="password" autoComplete="new-password" name="si-tg-2fa" data-lpignore="true" data-1p-ignore="true" placeholder="未开启两步验证可留空" value={password} onChange={e => setPassword(e.target.value)} /></div>
             <button className="btn primary" disabled={busy || (pending.state === 'awaiting_password' ? !password : !code.trim())} onClick={verify}>{busy ? '验证中…' : '验证并上线'}</button>
             <button className="btn" onClick={() => setPending(null)}>取消</button>
           </div>

@@ -39,7 +39,7 @@ export function Whitelist({ items, onChange, noun, extraNote }: {
       </div>
       <div className="toolbar" style={{ marginBottom: 8 }}>
         <div className="field wide">
-          <input placeholder={`搜索${noun}名称或 ID`} value={query}
+          <input name="si-whitelist-1" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder={`搜索${noun}名称或 ID`} value={query}
             onChange={e => setQuery(e.target.value)} />
         </div>
         <button className="btn sm" disabled={!visible.length} onClick={() => setVisible(true)}>

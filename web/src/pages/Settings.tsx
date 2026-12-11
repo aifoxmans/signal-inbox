@@ -33,10 +33,10 @@ function LlmSettings() {
         {!data?.configured && <div className="alert warn">当前未配置 LLM，线索使用规则评分（降级）。配置后评分与回复草稿走 LLM，调用失败自动降级规则并标注。</div>}
         {data?.configured && <div className="alert info">LLM 已配置{data.enabled === false ? '（已停用，当前规则评分）' : ''}，API Key：{data.api_key_masked || '已配置'}（加密存储，不回显）。</div>}
         <div className="grid2">
-          <div><label>Base URL</label><input placeholder="https://api.openai.com/v1" value={baseUrl} onChange={e => setBaseUrl(e.target.value)} /></div>
-          <div><label>Model</label><input placeholder="如 gpt-4o-mini / deepseek-chat" value={model} onChange={e => setModel(e.target.value)} /></div>
+          <div><label>Base URL</label><input name="si-settings-1" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="https://api.openai.com/v1" value={baseUrl} onChange={e => setBaseUrl(e.target.value)} /></div>
+          <div><label>Model</label><input name="si-settings-2" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="如 gpt-4o-mini / deepseek-chat" value={model} onChange={e => setModel(e.target.value)} /></div>
           <div><label>API Key{data?.configured ? '（留空保留原 Key）' : ''}</label>
-            <input type="password" placeholder="sk-…" value={apiKey} onChange={e => setApiKey(e.target.value)} /></div>
+            <input name="si-settings-3" autoComplete="new-password" data-lpignore="true" data-1p-ignore="true" type="password" placeholder="sk-…" value={apiKey} onChange={e => setApiKey(e.target.value)} /></div>
           <div className="row" style={{ alignItems: 'flex-end', paddingBottom: 8 }}>
             <Switch checked={enabled} onChange={setEnabled} /><span>启用 LLM 评分</span></div>
         </div>
@@ -44,7 +44,7 @@ function LlmSettings() {
         <div className="btn-row mt">
           <button className="btn primary" disabled={!!busy} onClick={async () => {
             setBusy('save');
-            try { await api.put('/api/llm-settings', payload()); setApiKey(''); toast('LLM 配置已保存', 'ok'); reload(); }
+            try { const r = await api.put('/api/llm-settings', payload()); setApiKey(''); if (r) { setBaseUrl(r.base_url || ''); setModel(r.model || ''); setEnabled(r.enabled !== false); } toast('LLM 配置已保存', 'ok'); reload(); }
             catch (e) { showError(e); } finally { setBusy(''); }
           }}>{busy === 'save' ? '保存中…' : '保存'}</button>
           <button className="btn" disabled={!!busy} onClick={async () => {
@@ -79,22 +79,23 @@ function AlertSettings() {
       {loading ? <Loading /> : error ? <ErrorBox msg={error} onRetry={reload} /> : <>
         <div className="grid2">
           <div><label>企业微信机器人 Webhook（仅 https://qyapi.weixin.qq.com）</label>
-            <input placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…" value={url} onChange={e => setUrl(e.target.value)} /></div>
-          <div><label>提醒邮箱</label><input placeholder="you@example.com" value={email} onChange={e => setEmail(e.target.value)} /></div>
+            <input name="si-settings-4" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…" value={url} onChange={e => setUrl(e.target.value)} /></div>
+          <div><label>提醒邮箱</label><input name="si-settings-5" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="you@example.com" value={email} onChange={e => setEmail(e.target.value)} /></div>
         </div>
         <div className="grid2 mt">
           <div><label>高分线索告警阈值（≥ 分推送）</label>
-            <input type="number" min={0} max={100} value={threshold} onChange={e => setThreshold(Number(e.target.value))} /></div>
+            <input name="si-settings-6" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="number" min={0} max={100} value={threshold} onChange={e => setThreshold(Number(e.target.value))} /></div>
           <div><label>同类告警冷却（分钟，防刷屏合并）</label>
-            <input type="number" min={0} max={1440} value={cooldown} onChange={e => setCooldown(Number(e.target.value))} /></div>
+            <input name="si-settings-7" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="number" min={0} max={1440} value={cooldown} onChange={e => setCooldown(Number(e.target.value))} /></div>
         </div>
         <div className="row mt"><Switch checked={onHealth} onChange={setOnHealth} /><span>渠道掉线 / 需重新验证时推送</span></div>
         <div className="row mt"><Switch checked={webPush} onChange={setWebPush} /><span>浏览器 Web Push</span></div>
         <div className="btn-row mt">
           <button className="btn primary" disabled={!!busy} onClick={async () => {
             setBusy('save');
-            try { await api.put('/api/alert-settings', { wecom_webhook_url: url || undefined, email: email || undefined, web_push_enabled: webPush, high_score_threshold: threshold, cooldown_minutes: cooldown, alert_on_health: onHealth });
-              toast('提醒设置已保存', 'ok'); } catch (e) { showError(e); } finally { setBusy(''); }
+            try { const r = await api.put('/api/alert-settings', { wecom_webhook_url: url.trim() || undefined, email: email.trim() || undefined, web_push_enabled: webPush, high_score_threshold: threshold, cooldown_minutes: cooldown, alert_on_health: onHealth });
+              if (r) { setUrl(r.wecom_webhook_url || ''); setEmail(r.email || ''); setWebPush(!!r.web_push_enabled); setThreshold(r.high_score_threshold ?? 70); setCooldown(r.cooldown_minutes ?? 30); setOnHealth(r.alert_on_health !== false); }
+              toast('提醒设置已保存', 'ok'); reload(); } catch (e) { showError(e); } finally { setBusy(''); }
           }}>{busy === 'save' ? '保存中…' : '保存'}</button>
           <button className="btn" disabled={!!busy} onClick={async () => {
             setBusy('test');
@@ -119,9 +120,9 @@ function Webhooks() {
       <div className="small muted mb">线索事件推送到你的系统，签名头 X-Signal-Signature: sha256=&lt;hmac&gt;，含幂等键 X-Signal-Delivery。</div>
       <div className="toolbar">
         <div className="field wide"><label>回调 URL（https）</label>
-          <input placeholder="https://your-system.example.com/hooks/signal" value={url} onChange={e => setUrl(e.target.value)} /></div>
-        <div className="field"><label>签名 Secret（可选）</label>
-          <input placeholder="用于 HMAC 签名" value={secret} onChange={e => setSecret(e.target.value)} /></div>
+          <input name="si-settings-8" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="https://your-system.example.com/hooks/signal" value={url} onChange={e => setUrl(e.target.value)} /></div>
+        <div className="field"><label>签名 Secret（可选，不回显）</label>
+          <input name="si-settings-9" type="password" autoComplete="new-password" data-lpignore="true" data-1p-ignore="true" placeholder="用于 HMAC 签名" value={secret} onChange={e => setSecret(e.target.value)} /></div>
         <button className="btn primary" disabled={!url.trim() || events.length === 0} onClick={async () => {
           try { await api.post('/api/webhooks', { url: url.trim(), ...(secret ? { secret } : {}), events });
             toast('Webhook 已创建', 'ok'); setUrl(''); setSecret(''); hooks.reload(); } catch (e) { showError(e); }
@@ -129,7 +130,7 @@ function Webhooks() {
       </div>
       <div className="row mb">
         {['lead.created', 'lead.status_changed'].map(ev => (
-          <label key={ev} className="check-line"><input type="checkbox" checked={events.includes(ev)} onChange={() => toggleEvent(ev)} />
+          <label key={ev} className="check-line"><input name="si-settings-10" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="checkbox" checked={events.includes(ev)} onChange={() => toggleEvent(ev)} />
             <span className="mono small">{ev}</span></label>
         ))}
       </div>
@@ -138,7 +139,7 @@ function Webhooks() {
         : hooks.data.map((w: any) => (
           <div key={w.id} className="row" style={{ padding: '8px 0', borderBottom: '1px solid #eef2f7', justifyContent: 'space-between' }}>
             <div><span className="mono small">{w.url}</span>
-              <div className="small muted">{(w.events || []).join('、')}</div></div>
+              <div className="small muted">{(w.events || []).join('、')} · {w.enabled === false ? '已停用' : '启用中'} · Secret {w.has_secret ? '已设置（不回显）' : '未设置'}</div></div>
             <button className="btn sm" onClick={async () => {
               if (!confirm('删除该 Webhook？')) return;
               try { await api.del(`/api/webhooks/${w.id}`); toast('已删除', 'ok'); hooks.reload(); } catch (e) { showError(e); }
@@ -227,9 +228,9 @@ function AuditLogs() {
         <button className="btn sm" onClick={reload}><Icon name="refresh" size={14}/> 刷新</button></div>
       <div className="toolbar mt">
         <div className="field wide"><label>动作类型（包含）</label>
-          <input placeholder="如 qq. / lead. / telegram." value={action} onChange={e => setAction(e.target.value)} /></div>
-        <div className="field"><label>起始日期</label><input type="date" value={from} onChange={e => setFrom(e.target.value)} /></div>
-        <div className="field"><label>结束日期</label><input type="date" value={to} onChange={e => setTo(e.target.value)} /></div>
+          <input name="si-settings-11" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="如 qq. / lead. / telegram." value={action} onChange={e => setAction(e.target.value)} /></div>
+        <div className="field"><label>起始日期</label><input name="si-settings-12" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="date" value={from} onChange={e => setFrom(e.target.value)} /></div>
+        <div className="field"><label>结束日期</label><input name="si-settings-13" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="date" value={to} onChange={e => setTo(e.target.value)} /></div>
         <button className="btn primary" onClick={() => setApplied({ action: action.trim(), from, to })}>筛选</button>
         <button className="btn" onClick={() => { setAction(''); setFrom(''); setTo(''); setApplied({ action: '', from: '', to: '' }); }}>重置</button>
       </div>

@@ -1546,7 +1546,7 @@ pub async fn delete_tenant_data(State(state): State<AppState>, Auth(c): Auth) ->
 // ---------------- open webhooks ----------------
 pub fn webhook_view(w: &Webhook) -> Value {
     json!({"id": w.id, "url": w.url, "events": w.events, "enabled": w.enabled,
-        "created_at": w.created_at})
+        "has_secret": !w.secret.is_empty(), "created_at": w.created_at})
 }
 pub async fn list_webhooks(State(state): State<AppState>, Auth(c): Auth) -> Json<Value> {
     let list: Vec<Webhook> = list_typed(&*state.store, "webhooks", Some(c.tid)).await;
