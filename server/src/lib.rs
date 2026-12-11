@@ -62,6 +62,8 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/auth/register", post(r::register))
         .route("/api/auth/login", post(r::login))
         .route("/api/me", get(r::me))
+        .route("/api/platform/tenants", get(r::platform_tenants))
+        .route("/api/platform/health", get(r::platform_health))
         // entitlements / billing
         .route("/api/entitlements", get(r::get_entitlements))
         .route("/api/billing/plans", get(r::billing_plans))
@@ -180,6 +182,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let port = config.port;
     let state = AppState::new(config, store);
+    if routes::seed_platform_admin(&state).await {
+        println!("platform admin seeded from env");
+    }
     if state.config.spawn_background {
         spawn_background(state.clone());
     }

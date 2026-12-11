@@ -18,7 +18,7 @@ pub struct User {
     pub email: String,
     #[serde(default)]
     pub password_hash: String,
-    pub role: String, // owner | admin | member
+    pub role: String, // owner | admin | member | platform_admin
     pub created_at: String,
 }
 

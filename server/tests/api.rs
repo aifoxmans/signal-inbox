@@ -417,3 +417,58 @@ async fn onebot_reverse_ws_real_socket() {
     assert_eq!(v["private_dropped"], 1);
     ws.close(None).await.ok();
 }
+
+#[tokio::test]
+async fn platform_admin_seed_idempotent_login_and_forbidden() {
+    let (app, state) = test_app();
+    // no env configured -> no seed
+    assert!(!signal_inbox::routes::seed_platform_admin(&state).await);
+
+    // configure + seed twice (idempotent, single account)
+    let mut cfg = (*state.config).clone();
+    cfg.platform_admin_email = Some("Admin@Test.com".into());
+    cfg.platform_admin_password = Some("admin-pass-1".into());
+    let state2 = AppState::new(cfg, state.store.clone());
+    assert!(signal_inbox::routes::seed_platform_admin(&state2).await);
+    assert!(signal_inbox::routes::seed_platform_admin(&state2).await);
+
+    // admin can login (email case-insensitive) and use platform endpoints
+    let (s, v) = call(&app, "POST", "/api/auth/login", None,
+        Some(json!({"email": "admin@test.com", "password": "admin-pass-1"}))).await;
+    assert_eq!(s, StatusCode::OK, "admin login: {}", v);
+    assert_eq!(v["user"]["role"], "platform_admin");
+    assert_eq!(v["user"]["is_platform_admin"], true);
+    let admin_token = v["token"].as_str().unwrap().to_string();
+    let (s, v) = call(&app, "GET", "/api/platform/tenants", Some(&admin_token), None).await;
+    assert_eq!(s, StatusCode::OK, "platform tenants: {}", v);
+    assert_eq!(v["total"], 1);
+    let (s, v) = call(&app, "GET", "/api/platform/health", Some(&admin_token), None).await;
+    assert_eq!(s, StatusCode::OK, "platform health: {}", v);
+    assert_eq!(v["ok"], true);
+
+    // re-seed with rotated password updates credentials, still one account
+    let mut cfg = (*state2.config).clone();
+    cfg.platform_admin_password = Some("admin-pass-2".into());
+    let state3 = AppState::new(cfg, state.store.clone());
+    assert!(signal_inbox::routes::seed_platform_admin(&state3).await);
+    let (s, _) = call(&app, "POST", "/api/auth/login", None,
+        Some(json!({"email": "admin@test.com", "password": "admin-pass-1"}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v) = call(&app, "POST", "/api/auth/login", None,
+        Some(json!({"email": "admin@test.com", "password": "admin-pass-2"}))).await;
+    assert_eq!(s, StatusCode::OK, "rotated login: {}", v);
+    let (s, v) = call(&app, "GET", "/api/platform/tenants",
+        Some(v["token"].as_str().unwrap()), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["total"], 1, "seed must not duplicate tenant: {}", v);
+
+    // normal tenant user gets 403 on platform endpoints
+    let user_token = register(&app, "plain@test.com").await;
+    for uri in ["/api/platform/tenants", "/api/platform/health"] {
+        let (s, _) = call(&app, "GET", uri, Some(&user_token), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{}", uri);
+    }
+    // unauthenticated gets 401
+    let (s, _) = call(&app, "GET", "/api/platform/tenants", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}

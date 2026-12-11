@@ -24,6 +24,9 @@ pub struct Config {
     /// Spawn background worker/reaper/health tasks (tests may disable and
     /// drive processing manually; default true).
     pub spawn_background: bool,
+    /// Seed platform admin (both must be set; password only ever hashed).
+    pub platform_admin_email: Option<String>,
+    pub platform_admin_password: Option<String>,
 }
 
 fn env(key: &str) -> Option<String> {
@@ -49,6 +52,8 @@ impl Default for Config {
             docker_enabled: "auto".into(),
             health_check_secs: 60,
             spawn_background: true,
+            platform_admin_email: None,
+            platform_admin_password: None,
         }
     }
 }
@@ -72,6 +77,8 @@ impl Config {
         }
         if let Some(v) = env("NAPCAT_IMAGE") { c.napcat_image = v; }
         if let Some(v) = env("DOCKER_ENABLED") { c.docker_enabled = v.to_lowercase(); }
+        c.platform_admin_email = env("PLATFORM_ADMIN_EMAIL").map(|v| v.trim().to_lowercase());
+        c.platform_admin_password = env("PLATFORM_ADMIN_PASSWORD");
         if let Some(v) = env("HEALTH_CHECK_SECS") { c.health_check_secs = v.parse().unwrap_or(60).max(1); }
         c.web_dist = detect_web_dist(env("WEB_DIST"));
         c

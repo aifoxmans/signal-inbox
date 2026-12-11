@@ -28,7 +28,10 @@ cat /home/signaldeploy/.ssh/github_actions   # 私钥全文粘贴到 DEPLOY_SSH_
 必填：`POSTGRES_PASSWORD`、`JWT_SECRET`（均用强随机串）。
 可选：`POSTGRES_USER/DB`、`DEMO_MODE=false`、`LLM_BASE_URL/LLM_API_KEY/LLM_MODEL`、
 `ERP_BASE_URL/ERP_SHARED_SECRET`、`ALERT_WEBHOOK_ALLOWLIST`、`NAPCAT_IMAGE`（钉版，勿用 latest）、
-`DOCKER_ENABLED`、`HEALTH_CHECK_SECS`。
+`DOCKER_ENABLED`、`HEALTH_CHECK_SECS`、`PLATFORM_ADMIN_EMAIL`/`PLATFORM_ADMIN_PASSWORD`
+（两者都填则启动时幂等种子平台管理员：不存在则创建、存在则更新密码并确保
+`platform_admin` 角色；可用该账号登录并调用只读端点 `GET /api/platform/tenants`、
+`GET /api/platform/health`，普通租户用户访问返回 403。改密码只需改 .env 后重启容器。）
 
 ## 首次部署与验证
 1. 建仓并配置上述 Secrets；服务器写好 `.env`。

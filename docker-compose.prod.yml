@@ -55,6 +55,8 @@ services:
       NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
       DOCKER_ENABLED: ${DOCKER_ENABLED:-auto}
       HEALTH_CHECK_SECS: ${HEALTH_CHECK_SECS:-60}
+      PLATFORM_ADMIN_EMAIL: ${PLATFORM_ADMIN_EMAIL:-}
+      PLATFORM_ADMIN_PASSWORD: ${PLATFORM_ADMIN_PASSWORD:-}
     ports:
       - "127.0.0.1:18080:8080"
     # QQ Mode-B instances are created dynamically by the instance manager

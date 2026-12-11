@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 pub fn user_view(u: &User) -> Value {
     json!({"id": u.id, "email": u.email, "role": u.role, "tenant_id": u.tenant_id,
+           "is_platform_admin": u.role == "platform_admin",
            "created_at": u.created_at})
 }
 pub fn tenant_view(t: &Tenant) -> Value {
@@ -106,6 +107,90 @@ pub async fn me(State(state): State<AppState>, Auth(claims): Auth) -> ApiResult<
         .ok_or_else(|| not_found("entitlements"))?;
     Ok(Json(json!({"user": user_view(&user), "tenant": tenant_view(&tenant),
         "entitlements": ent_view(&ent)})))
+}
+
+
+// ---------------- platform admin ----------------
+/// Idempotent seed from PLATFORM_ADMIN_EMAIL / PLATFORM_ADMIN_PASSWORD.
+/// Both env vars must be non-empty. Creates the account (with its own
+/// platform tenant) if missing; otherwise updates the password hash and
+/// ensures the platform_admin role. Plaintext password is never logged.
+pub async fn seed_platform_admin(state: &AppState) -> bool {
+    let (email, password) = match (&state.config.platform_admin_email,
+                                   &state.config.platform_admin_password) {
+        (Some(e), Some(p)) if !e.trim().is_empty() && !p.is_empty() =>
+            (e.trim().to_lowercase(), p.clone()),
+        _ => return false,
+    };
+    let users: Vec<User> = list_typed(&*state.store, "users", None).await;
+    if let Some(mut user) = users.into_iter().find(|u| u.email == email) {
+        user.password_hash = hash_password(&password);
+        user.role = "platform_admin".into();
+        put_typed(&*state.store, "users", user.id, user.tenant_id, &user).await;
+        let memberships: Vec<Membership> = list_typed(&*state.store, "memberships", None).await;
+        for mut m in memberships.into_iter().filter(|m| m.user_id == user.id) {
+            m.role = "platform_admin".into();
+            put_typed(&*state.store, "memberships", m.id, m.tenant_id, &m).await;
+        }
+        pipeline::audit(state, user.tenant_id, Some(user.id),
+            "platform_admin.seeded", json!({"email": email, "created": false})).await;
+    } else {
+        let (tenant, mut user) = create_tenant_with_owner(state, "Platform", &email,
+            &hash_password(&password), "pro").await;
+        user.role = "platform_admin".into();
+        put_typed(&*state.store, "users", user.id, tenant.id, &user).await;
+        let memberships: Vec<Membership> = list_typed(&*state.store, "memberships", None).await;
+        for mut m in memberships.into_iter().filter(|m| m.user_id == user.id) {
+            m.role = "platform_admin".into();
+            put_typed(&*state.store, "memberships", m.id, m.tenant_id, &m).await;
+        }
+        pipeline::audit(state, tenant.id, Some(user.id),
+            "platform_admin.seeded", json!({"email": email, "created": true})).await;
+    }
+    true
+}
+
+fn require_platform_admin(claims: &crate::auth::Claims) -> ApiResult<()> {
+    if claims.role == "platform_admin" { Ok(()) }
+    else { Err(forbidden("PLATFORM_ADMIN_REQUIRED", "platform admin only")) }
+}
+
+pub async fn platform_tenants(State(state): State<AppState>, Auth(c): Auth)
+    -> ApiResult<Json<Value>> {
+    require_platform_admin(&c)?;
+    let tenants: Vec<Tenant> = list_typed(&*state.store, "tenants", None).await;
+    let users: Vec<User> = list_typed(&*state.store, "users", None).await;
+    let leads: Vec<Lead> = list_typed(&*state.store, "leads", None).await;
+    let out: Vec<Value> = tenants.iter().map(|t| json!({
+        "id": t.id, "name": t.name, "plan": t.plan, "created_at": t.created_at,
+        "users": users.iter().filter(|u| u.tenant_id == t.id).count(),
+        "leads": leads.iter().filter(|l| l.tenant_id == t.id).count(),
+    })).collect();
+    Ok(Json(json!({"tenants": out, "total": out.len()})))
+}
+
+pub async fn platform_health(State(state): State<AppState>, Auth(c): Auth)
+    -> ApiResult<Json<Value>> {
+    require_platform_admin(&c)?;
+    let tenants: Vec<Tenant> = list_typed(&*state.store, "tenants", None).await;
+    let users: Vec<User> = list_typed(&*state.store, "users", None).await;
+    let sources: Vec<Source> = list_typed(&*state.store, "sources", None).await;
+    let jobs: Vec<Job> = list_typed(&*state.store, "jobs", None).await;
+    Ok(Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "store": state.store.kind(),
+        "demo_mode": state.config.demo_mode,
+        "llm_configured": state.config.llm_configured(),
+        "uptime_seconds": now_ts() - state.started_ts,
+        "counts": {
+            "tenants": tenants.len(), "users": users.len(),
+            "sources_online": sources.iter().filter(|s| s.status == "online").count(),
+            "sources_total": sources.len(),
+            "jobs_pending": jobs.iter().filter(|j| j.status == "pending").count(),
+            "jobs_dead": jobs.iter().filter(|j| j.status == "dead").count(),
+        },
+    })))
 }
 
 // ---------------- billing / entitlements ----------------
