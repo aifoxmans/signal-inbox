@@ -1,0 +1,6 @@
+.git
+server/target
+web/node_modules
+web/dist
+.env
+*.log

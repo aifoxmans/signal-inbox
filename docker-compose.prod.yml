@@ -1,0 +1,86 @@
+# Production compose for the server (same pattern as Kuaxixing ERP).
+# The server only needs this file + .env; the app image is built by GitHub
+# Actions, mirrored to Tencent TCR, and pulled from there.
+# IMAGE_REGISTRY/IMAGE_NAMESPACE/IMAGE_NAME/IMAGE_TAG are injected by the
+# deploy workflow; defaults point at GHCR for local inspection.
+# App is bound to 127.0.0.1:18080 (ERP uses 8999); put a reverse proxy /
+# domain in front for public access. Health endpoint: GET /healthz
+services:
+  postgres:
+    image: registry.cn-shenzhen.aliyuncs.com/epur_tools/postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-signal}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-signal_inbox}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-signal} -d ${POSTGRES_DB:-signal_inbox}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # One-shot schema init/upgrade from migrations baked into the app image
+  # (server holds no source tree). 001_init.sql is idempotent.
+  migrate:
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:-aifoxmans}/${IMAGE_NAME:-signal-inbox}:${IMAGE_TAG:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-signal}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-signal_inbox}
+    entrypoint: ["sh", "-c", "psql \"$$DATABASE_URL\" -v ON_ERROR_STOP=1 -f /app/migrations/001_init.sql"]
+    restart: "no"
+
+  server:
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:-aifoxmans}/${IMAGE_NAME:-signal-inbox}:${IMAGE_TAG:-latest}
+    container_name: signal-inbox
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PORT: "8080"
+      STORE: postgres
+      DATABASE_URL: postgres://${POSTGRES_USER:-signal}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-signal_inbox}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      DEMO_MODE: ${DEMO_MODE:-false}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      ERP_BASE_URL: ${ERP_BASE_URL:-}
+      ERP_SHARED_SECRET: ${ERP_SHARED_SECRET:-}
+      ALERT_WEBHOOK_ALLOWLIST: ${ALERT_WEBHOOK_ALLOWLIST:-}
+      NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
+      DOCKER_ENABLED: ${DOCKER_ENABLED:-auto}
+      HEALTH_CHECK_SECS: ${HEALTH_CHECK_SECS:-60}
+    ports:
+      - "127.0.0.1:18080:8080"
+    # QQ Mode-B instances are created dynamically by the instance manager
+    # (one container per account), not declared statically here. Enabling
+    # real Docker-driven instances requires mounting docker.sock or a
+    # separate instance node -- evaluate that security boundary first;
+    # until then DOCKER_ENABLED=auto falls back to the mock driver.
+
+  # NapCat single-instance template only; never enable directly.
+  napcat-template:
+    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
+    profiles: ["template"]
+    environment:
+      ACCOUNT: ""
+      ONEBOT_WS_URL: ws://server:8080/onebot/v11/ws
+    volumes:
+      - napcat-config:/app/napcat/config
+      - napcat-qq:/app/.config/QQ
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    cpus: 0.5
+    # WebUI(6099)/OneBot(3000/3001) ports are never published.
+
+volumes:
+  pgdata:
+  napcat-config:
+  napcat-qq:
