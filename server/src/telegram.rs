@@ -156,9 +156,11 @@ pub async fn create_session(state: &AppState, tenant_id: Uuid, actor: Uuid,
     if real {
         let path = session_file(state, tenant_id, session_id);
         ensure_session_parent(&path);
+        // Pre-resolve the proxy host to IPv4: grammers' resolver asks
+        // AAAA only and fails on docker service names (A-only DNS).
         let proxy_url = match proxy_cfg {
-            Some(p) => Some(proxy::telegram_proxy_url(p)
-                .map_err(|e| bad_request("PROXY_SCHEME_UNSUPPORTED", &e))?),
+            Some(p) => Some(proxy::telegram_proxy_url_resolved(p).await
+                .map_err(|e| bad_request("PROXY_RESOLVE_FAILED", &e))?),
             None => None,
         };
         let cfg = mtproto::MtprotoConfig {
@@ -423,7 +425,8 @@ pub async fn session_proxy_url(state: &AppState, session: &TgSession)
     let src = get_typed::<Source>(&*state.store, "sources", session.source_id).await;
     match src {
         Some(src) => match proxy::from_config(&src.config, &state.config.jwt_secret)? {
-            Some(p) => Ok(Some(proxy::telegram_proxy_url(&p)?)),
+            // IPv4 pre-resolution, same AAAA reason as create_session.
+            Some(p) => Ok(Some(proxy::telegram_proxy_url_resolved(&p).await?)),
             None => Ok(None),
         },
         None => Ok(None),

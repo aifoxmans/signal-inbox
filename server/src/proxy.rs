@@ -294,6 +294,49 @@ pub fn telegram_proxy_url(p: &ProxyConfig) -> Result<String, String> {
     Ok(url(p))
 }
 
+/// First IPv4 address from a resolution result, if any.
+fn pick_ipv4(addrs: &[std::net::SocketAddr]) -> Option<std::net::Ipv4Addr> {
+    addrs.iter().find_map(|a| match a.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
+    })
+}
+
+/// TG proxy_url with the proxy host pre-resolved to an IPv4 literal.
+///
+/// grammers' proxy dialer resolves the proxy host via hickory/trust-dns,
+/// which asks for AAAA and fails outright when there is no AAAA record —
+/// exactly the case for a docker service name (docker's embedded DNS
+/// answers A only for container names on a user network), producing
+/// `no record found for Query { name: Name("xray."), query_type: AAAA }`.
+/// Resolving here with the system resolver (tokio lookup_host, which
+/// uses getaddrinfo and sees docker DNS) and handing grammers an IPv4
+/// literal sidesteps its resolver entirely. IP-literal hosts pass
+/// through unchanged (v4 and v6). Credentials/port are untouched; the
+/// returned URL contains the plaintext password — never log it.
+pub async fn telegram_proxy_url_resolved(p: &ProxyConfig) -> Result<String, String> {
+    if p.scheme != "socks5" {
+        return Err(format!(
+            "Telegram 仅支持 socks5 代理，当前配置为 {}，请修改代理协议", p.scheme));
+    }
+    if p.host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(url(p));
+    }
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((p.host.as_str(), p.port)).await
+            .map_err(|e| format!(
+                "代理 host「{}」域名解析失败：{}（请确认代理容器与 server 在同一 docker 网络）",
+                p.host, e.kind()))?
+            .collect();
+    if addrs.iter().any(|a| is_metadata_ip(&a.ip())) {
+        return Err("代理 host 解析到云元数据/链路本地地址，已禁止".into());
+    }
+    let v4 = pick_ipv4(&addrs).ok_or_else(|| format!(
+        "代理 host「{}」无 IPv4（A）记录，Telegram 代理连接需要 IPv4 地址", p.host))?;
+    let resolved = ProxyConfig { host: v4.to_string(), ..p.clone() };
+    Ok(url(&resolved))
+}
+
 /// reqwest client honouring the proxy — wiring point for the real
 /// Discord/Reddit HTTP clients (skeleton today) and the proxy test.
 pub fn reqwest_client(proxy: Option<&ProxyConfig>, timeout: std::time::Duration)
@@ -345,7 +388,12 @@ async fn test_proxy_inner(p: &ProxyConfig) -> (bool, &'static str, String) {
         return (false, "blocked", "代理 host 解析到云元数据/链路本地地址，已禁止探测".into());
     }
     match p.scheme.as_str() {
-        "socks5" => test_socks5(p, addrs[0]).await,
+        // Prefer IPv4 (docker service names resolve A-only; a leading
+        // AAAA result could be unroutable in the container network).
+        "socks5" => {
+            let addr = addrs.iter().find(|a| a.is_ipv4()).copied().unwrap_or(addrs[0]);
+            test_socks5(p, addr).await
+        }
         _ => test_http_proxy(p).await,
     }
 }
@@ -557,6 +605,56 @@ mod tests {
             Some("secret"));
         let cfg3 = config_with_proxy_keep(cfg, Some(&edited), false, "s");
         assert!(from_config(&cfg3, "s").unwrap().unwrap().password.is_none());
+    }
+
+    #[test]
+    fn pick_ipv4_skips_v6() {
+        use std::net::SocketAddr;
+        let addrs: Vec<SocketAddr> = vec![
+            "[2001:db8::1]:1080".parse().unwrap(),
+            "172.18.0.5:1080".parse().unwrap(),
+            "10.0.0.1:1080".parse().unwrap(),
+        ];
+        assert_eq!(pick_ipv4(&addrs).unwrap().to_string(), "172.18.0.5");
+        assert!(pick_ipv4(&addrs[..1]).is_none());
+        assert!(pick_ipv4(&[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn tg_resolved_url_ip_passthrough() {
+        let v4 = ProxyConfig { scheme: "socks5".into(), host: "172.18.0.5".into(),
+            port: 1080, username: Some("u".into()), password: Some("p".into()) };
+        assert_eq!(telegram_proxy_url_resolved(&v4).await.unwrap(),
+            "socks5://u:p@172.18.0.5:1080");
+        let v6 = ProxyConfig { host: "2001:db8::1".into(), ..v4.clone() };
+        assert_eq!(telegram_proxy_url_resolved(&v6).await.unwrap(),
+            "socks5://u:p@[2001:db8::1]:1080");
+        let http = ProxyConfig { scheme: "http".into(), ..v4 };
+        assert!(telegram_proxy_url_resolved(&http).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tg_resolved_url_service_name_becomes_ipv4() {
+        // "localhost" stands in for a docker service name: whatever the
+        // resolver returns (often ::1 first), the URL must carry IPv4.
+        let p = ProxyConfig { scheme: "socks5".into(), host: "localhost".into(),
+            port: 1080, username: Some("u@corp".into()),
+            password: Some("p:ss".into()) };
+        let u = telegram_proxy_url_resolved(&p).await.unwrap();
+        assert_eq!(u, "socks5://u%40corp:p%3Ass@127.0.0.1:1080");
+    }
+
+    #[tokio::test]
+    async fn tg_resolved_url_dns_failure_is_explicit() {
+        // Over-long DNS label: resolution fails in any environment
+        // (a plain nonexistent name may be wildcard-resolved by
+        // fake-IP DNS setups, as in this sandbox).
+        let host = format!("{}.invalid", "a".repeat(64));
+        let p = ProxyConfig { scheme: "socks5".into(), host: host.clone(),
+            port: 1080, username: None, password: None };
+        let err = telegram_proxy_url_resolved(&p).await.unwrap_err();
+        assert!(err.contains("解析失败"), "{err}");
+        assert!(err.contains(&host), "{err}");
     }
 
     #[test]
