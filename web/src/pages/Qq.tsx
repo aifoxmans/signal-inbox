@@ -52,13 +52,24 @@ export default function Qq() {
                 <span className="muted small">心跳 {fmtTime(inst.last_heartbeat_at)}</span></div>
               <div className="btn-row">
                 <button className="btn sm" onClick={() => setSelId(selId === inst.id ? null : inst.id)}>{selId === inst.id ? '收起' : '登录 / 群白名单'}</button>
-                <button className="btn sm" onClick={async () => {
-                  try { await api.post(`/api/qq/instances/${inst.id}/restart`); toast('已请求重启', 'ok'); reload(); } catch (e) { showError(e); }
-                }}>重启</button>
-                <button className="btn sm" onClick={async () => {
-                  if (!confirm('删除该实例？将归档并销毁会话。')) return;
-                  try { await api.del(`/api/qq/instances/${inst.id}`); toast('已删除', 'ok'); if (selId === inst.id) setSelId(null); reload(); } catch (e) { showError(e); }
-                }}>删除</button>
+                {inst.state !== 'archived' && <>
+                  <button className="btn sm" onClick={async () => {
+                    try { await api.post(`/api/qq/instances/${inst.id}/restart`); toast('已请求重启', 'ok'); reload(); } catch (e) { showError(e); }
+                  }}>重启</button>
+                  <button className="btn sm" onClick={async () => {
+                    if (!confirm('归档该实例？将停止容器并归档，登录卷保留；归档后可彻底删除。')) return;
+                    try { await api.del(`/api/qq/instances/${inst.id}`); toast('已归档', 'ok'); if (selId === inst.id) setSelId(null); reload(); } catch (e) { showError(e); }
+                  }}>归档</button>
+                </>}
+                {inst.state === 'archived' &&
+                  <button className="btn sm danger" onClick={async () => {
+                    if (!confirm('彻底删除该已归档实例？\n\n将删除：NapCat 容器、登录卷（QQ 登录态/配置）、实例记录、群白名单记录。\n已产生的线索保留（仅解除与该账号的关联）。\n此操作不可恢复。')) return;
+                    try {
+                      const r = await api.del(`/api/qq/instances/${inst.id}/purge`);
+                      toast(`已彻底删除（群记录 ${r.communities_deleted ?? 0} 个，保留线索 ${r.leads_kept_unlinked ?? 0} 条）`, 'ok');
+                      if (selId === inst.id) setSelId(null); reload();
+                    } catch (e) { showError(e); }
+                  }}>彻底删除</button>}
               </div>
             </div>
             <div className="small muted mono mt">{inst.id}</div>

@@ -656,3 +656,64 @@ async fn proxy_config_masked_encrypted_editable_and_testable() {
     assert_eq!(s, StatusCode::OK, "{}", v);
     assert_eq!(v["kind"], "qq");
 }
+
+/// Archived QQ instance thorough delete: unarchived rejected, cross-tenant
+/// rejected; after archive, purge removes instance/source/communities but
+/// keeps leads (unlinked from the deleted source).
+#[tokio::test]
+async fn qq_archived_instance_purge_keeps_leads() {
+    let (app, state) = test_app();
+    let token = register(&app, "purge@test.com").await;
+    let other = register(&app, "purge-other@test.com").await;
+    let id = qq_setup(&app, &token).await;
+
+    // produce one lead from the enabled group
+    let (_, v) = call(&app, "POST", &format!("/api/qq/instances/{}/mock-event", id),
+        Some(&token), Some(json!({"event": group_event(10001, 42, 99,
+            "求推荐靠谱的海外仓，多少钱？急着发货")}))).await;
+    assert_eq!(v["reason"], "queued", "{}", v);
+    signal_inbox::pipeline::process_pending(&state).await;
+    let (_, leads) = call(&app, "GET", "/api/leads", Some(&token), None).await;
+    assert_eq!(leads["total"], 1, "{}", leads);
+    assert!(leads["items"][0]["source_id"].as_str().is_some());
+
+    // unarchived purge rejected; cross-tenant purge not found
+    let (s, v) = call(&app, "DELETE", &format!("/api/qq/instances/{}/purge", id),
+        Some(&token), None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{}", v);
+    assert_eq!(v["error"]["code"], "NOT_ARCHIVED");
+    let (s, _) = call(&app, "DELETE", &format!("/api/qq/instances/{}/purge", id),
+        Some(&other), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // archive, then cross-tenant still rejected, owner purge succeeds
+    let (s, _) = call(&app, "DELETE", &format!("/api/qq/instances/{}", id),
+        Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&app, "DELETE", &format!("/api/qq/instances/{}/purge", id),
+        Some(&other), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, v) = call(&app, "DELETE", &format!("/api/qq/instances/{}/purge", id),
+        Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["purged"], true);
+    assert_eq!(v["communities_deleted"], 3);
+    assert_eq!(v["leads_kept_unlinked"], 1);
+
+    // instance/source/communities gone, lead kept unlinked, audit written
+    let (_, list) = call(&app, "GET", "/api/qq/instances", Some(&token), None).await;
+    assert_eq!(list.as_array().unwrap().len(), 0);
+    let (s, _) = call(&app, "GET", &format!("/api/qq/instances/{}", id),
+        Some(&token), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, sources) = call(&app, "GET", "/api/sources", Some(&token), None).await;
+    assert!(sources.as_array().unwrap().iter().all(|x| x["kind"] != "qq"),
+        "{}", sources);
+    assert_eq!(state.store.list("communities", None).await.len(), 0);
+    let (_, leads) = call(&app, "GET", "/api/leads", Some(&token), None).await;
+    assert_eq!(leads["total"], 1, "{}", leads);
+    assert!(leads["items"][0]["source_id"].is_null(), "{}", leads);
+    let (_, audit) = call(&app, "GET", "/api/audit-logs", Some(&token), None).await;
+    assert!(audit.as_array().unwrap().iter()
+        .any(|l| l["action"] == "qq.instance_purged"));
+}

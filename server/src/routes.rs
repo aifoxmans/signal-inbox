@@ -601,6 +601,60 @@ pub async fn qq_delete(State(state): State<AppState>, Auth(c): Auth,
         json!({"instance_id": id})).await;
     Ok(Json(json!({"ok": true})))
 }
+
+/// Thorough delete of an ARCHIVED instance (Elon 2026-12-11): docker
+/// container + named volumes (NapCat config / QQ login state), instance
+/// record, its source and whitelist communities, instance events.
+/// Leads are historical data and are KEPT, only unlinked from the
+/// deleted source (source_id -> null; community/author snapshot fields
+/// on the lead remain). Docker failure aborts with the record kept so
+/// the user can retry; nothing is reported deleted that is not.
+pub async fn qq_purge(State(state): State<AppState>, Auth(c): Auth,
+    Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
+    let mut inst = scoped_qq(&state, id, c.tid).await?;
+    if inst.state != "archived" {
+        return Err(conflict("NOT_ARCHIVED",
+            "实例未归档，请先归档/停用后再彻底删除"));
+    }
+    if let Err(e) = qq::purge_instance(&inst).await {
+        inst.last_error = Some(e.clone());
+        put_typed(&*state.store, "qq_instances", inst.id, c.tid, &inst).await;
+        pipeline::audit(&state, c.tid, Some(c.sub), "qq.instance_purge_failed",
+            json!({"instance_id": id, "driver": inst.driver, "error": e})).await;
+        return Err(err(StatusCode::BAD_GATEWAY, "QQ_PURGE_FAILED",
+            &format!("彻底删除失败（记录已保留，可重试）: {e}")));
+    }
+    let communities: Vec<Community> =
+        list_typed(&*state.store, "communities", Some(c.tid)).await;
+    let mut communities_deleted = 0usize;
+    for cm in communities.iter().filter(|cm| cm.source_id == inst.source_id) {
+        if state.store.delete("communities", cm.id).await {
+            communities_deleted += 1;
+        }
+    }
+    let leads: Vec<Lead> = list_typed(&*state.store, "leads", Some(c.tid)).await;
+    let mut leads_unlinked = 0usize;
+    for mut lead in leads.into_iter().filter(|l| l.source_id == Some(inst.source_id)) {
+        lead.source_id = None;
+        put_typed(&*state.store, "leads", lead.id, c.tid, &lead).await;
+        leads_unlinked += 1;
+    }
+    let events: Vec<InstanceEvent> =
+        list_typed(&*state.store, "instance_events", Some(c.tid)).await;
+    for ev in events.iter().filter(|ev| ev.instance_id == id) {
+        state.store.delete("instance_events", ev.id).await;
+    }
+    state.store.delete("sources", inst.source_id).await;
+    state.store.delete("qq_instances", id).await;
+    pipeline::audit(&state, c.tid, Some(c.sub), "qq.instance_purged",
+        json!({"instance_id": id, "source_id": inst.source_id,
+               "driver": inst.driver,
+               "communities_deleted": communities_deleted,
+               "leads_kept_unlinked": leads_unlinked})).await;
+    Ok(Json(json!({"ok": true, "purged": true,
+        "communities_deleted": communities_deleted,
+        "leads_kept_unlinked": leads_unlinked})))
+}
 #[derive(Deserialize)]
 pub struct QqActionReq { pub action: String, #[serde(default)] pub params: Value }
 pub async fn qq_action(State(state): State<AppState>, Auth(c): Auth,

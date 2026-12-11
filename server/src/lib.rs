@@ -98,6 +98,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/qq/instances/:id/login-qrcode", get(r::qq_login_qrcode))
         .route("/api/qq/instances/:id/groups", get(r::qq_groups).put(r::qq_update_groups))
         .route("/api/qq/instances/:id/restart", post(r::qq_restart))
+        .route("/api/qq/instances/:id/purge", delete(r::qq_purge))
         .route("/api/qq/instances/:id/action", post(r::qq_action))
         .route("/api/qq/instances/:id/mock-login", post(r::qq_mock_login))
         .route("/api/qq/instances/:id/mock-event", post(r::qq_mock_event))

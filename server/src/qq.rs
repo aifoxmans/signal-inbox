@@ -100,6 +100,11 @@ pub trait InstanceDriver: Send + Sync {
     async fn provision(&self, state: &AppState, inst: &QqInstance, onebot_token: &str)
         -> Result<Option<String>, String>;
     async fn destroy(&self, inst: &QqInstance) -> Result<(), String>;
+    /// Irreversible purge of an archived instance: container AND named
+    /// volumes (NapCat config + QQ login state). Missing container/volume
+    /// is success (already gone); any other docker failure is an error so
+    /// the caller keeps the record and can retry.
+    async fn purge(&self, inst: &QqInstance) -> Result<(), String>;
     async fn restart(&self, state: &AppState, inst: &QqInstance) -> Result<Option<String>, String>;
 }
 
@@ -113,6 +118,7 @@ impl InstanceDriver for MockDriver {
         Ok(Some(format!("napcat://login/{}?mock=1", inst.id)))
     }
     async fn destroy(&self, _inst: &QqInstance) -> Result<(), String> { Ok(()) }
+    async fn purge(&self, _inst: &QqInstance) -> Result<(), String> { Ok(()) }
     async fn restart(&self, s: &AppState, inst: &QqInstance) -> Result<Option<String>, String> {
         self.provision(s, inst, "").await
     }
@@ -212,6 +218,28 @@ async fn docker_cmd(args: &[String]) -> Result<String, String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
+/// docker_cmd variant where "already gone" stderr counts as success
+/// (idempotent purge / retry after partial failure).
+async fn docker_cmd_allow_missing(args: &[String], missing_markers: &[&str])
+    -> Result<(), String>
+{
+    match docker_cmd(args).await {
+        Ok(_) => Ok(()),
+        Err(e) if missing_markers.iter().any(|m| e.contains(m)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+/// Purge dispatch follows the driver recorded on the instance (not the
+/// current config), so a docker instance is really cleaned up even if
+/// the server later runs in demo mode, and a mock instance never shells
+/// out to docker.
+pub async fn purge_instance(inst: &QqInstance) -> Result<(), String> {
+    if inst.driver == "docker" {
+        DockerDriver.purge(inst).await
+    } else {
+        MockDriver.purge(inst).await
+    }
+}
 /// Seed the config volume (webui.json + generic onebot11.json) using the
 /// NapCat image itself as a one-shot helper; file contents travel via env
 /// vars so no shell quoting of tokens/URLs is involved.
@@ -252,7 +280,22 @@ impl InstanceDriver for DockerDriver {
     }
     async fn destroy(&self, inst: &QqInstance) -> Result<(), String> {
         let _ = docker_cmd(&["rm".into(), "-f".into(), container_name(inst)]).await;
-        // volumes intentionally retained for session reuse unless purged by ops
+        // volumes intentionally retained for session reuse unless purged
+        Ok(())
+    }
+    async fn purge(&self, inst: &QqInstance) -> Result<(), String> {
+        // Container first (volumes cannot be removed while in use), then
+        // both named volumes: config + QQ login state. "No such ..."
+        // means already deleted (e.g. archive-time destroy / retry) and
+        // counts as success; anything else aborts with the record kept.
+        docker_cmd_allow_missing(
+            &["rm".into(), "-f".into(), container_name(inst)],
+            &["No such container"]).await?;
+        for vol in [config_volume(inst), qq_volume(inst)] {
+            docker_cmd_allow_missing(
+                &["volume".into(), "rm".into(), vol],
+                &["No such volume", "no such volume"]).await?;
+        }
         Ok(())
     }
     async fn restart(&self, state: &AppState, inst: &QqInstance) -> Result<Option<String>, String> {
