@@ -369,7 +369,7 @@ pub async fn build_channels(state: &AppState, tid: Uuid) -> Vec<Value> {
         let src = src_of(s.source_id);
         let (total, enabled, today) = counts(s.source_id);
         out.push(json!({"channel_id": s.id, "kind": "telegram",
-            "name": src.map(|x| x.name.clone()).unwrap_or_else(|| "Telegram".into()),
+            "name": src.map(|x| x.name.clone()).unwrap_or_else(|| "TG".into()),
             "tier": 2, "status": normalize_status(&s.state), "raw_state": s.state,
             "source_id": s.source_id, "account_label": s.phone_masked,
             "last_heartbeat_at": s.last_heartbeat_at,
@@ -483,6 +483,9 @@ pub async fn put_llm_settings(State(state): State<AppState>, Auth(c): Auth,
     pipeline::audit(&state, c.tid, Some(c.sub), "llm.settings_updated",
         json!({"base_url": s.base_url, "model": s.model, "enabled": s.enabled,
                "has_key": !s.api_key_enc.is_empty()})).await;
+    let configured = s.enabled && !s.api_key_enc.is_empty() && !s.base_url.is_empty();
+    state.realtime.emit(c.tid, "system.status",
+        json!({"llm_configured": configured, "llm_degraded": !configured}));
     Ok(Json(llm_settings_view(&state, Some(&s))))
 }
 pub async fn test_llm_settings(State(state): State<AppState>, Auth(c): Auth,
@@ -1213,6 +1216,7 @@ pub async fn lead_status(State(state): State<AppState>, Auth(c): Auth,
         to_status: Some(req.status.clone()), actor_id: Some(c.sub),
         note: req.note, created_at: now_rfc3339() };
     put_typed(&*state.store, "lead_events", ev.id, c.tid, &ev).await;
+    crate::realtime::emit_lead(&state, "lead.updated", &lead);
     pipeline::dispatch_webhooks(&state, c.tid, "lead.status_changed",
         json!({"lead": lead_view(&lead)})).await;
     Ok(Json(lead_view(&lead)))
@@ -1235,6 +1239,7 @@ pub async fn lead_feedback(State(state): State<AppState>, Auth(c): Auth,
         event_type: "feedback".into(), from_status: None, to_status: None,
         actor_id: Some(c.sub), note: Some(req.feedback), created_at: now_rfc3339() };
     put_typed(&*state.store, "lead_events", ev.id, c.tid, &ev).await;
+    crate::realtime::emit_lead(&state, "lead.updated", &lead);
     Ok(Json(lead_view(&lead)))
 }
 
@@ -1280,6 +1285,7 @@ pub async fn lead_assign(State(state): State<AppState>, Auth(c): Auth,
     let mut lead = scoped_lead(&state, id, c.tid).await?;
     lead.assignee_id = Some(req.assignee_id);
     put_typed(&*state.store, "leads", lead.id, c.tid, &lead).await;
+    crate::realtime::emit_lead(&state, "lead.updated", &lead);
     Ok(Json(lead_view(&lead)))
 }
 
@@ -1311,6 +1317,7 @@ pub async fn lead_push_erp(State(state): State<AppState>, Auth(c): Auth,
     put_typed(&*state.store, "leads", lead.id, c.tid, &lead).await;
     pipeline::audit(&state, c.tid, Some(c.sub), "lead.pushed_erp",
         json!({"lead_id": id, "erp_ref": erp_ref, "stub": stub})).await;
+    crate::realtime::emit_lead(&state, "lead.updated", &lead);
     Ok(Json(json!({"ok": true, "erp_ref": erp_ref, "stub": stub})))
 }
 

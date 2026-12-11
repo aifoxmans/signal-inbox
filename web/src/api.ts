@@ -73,6 +73,29 @@ export const fmtTime = (v?: string | number | null) => {
   return d.toLocaleString('zh-CN', { hour12: false });
 };
 export const fmtDate = (v?: string | null) => v ? new Date(v).toLocaleDateString('zh-CN') : '—';
+
+const parseTime = (v?: string | number | null): Date | null => {
+  if (!v) return null;
+  const d = typeof v === 'number' ? new Date(v < 1e12 ? v * 1000 : v) : new Date(v);
+  return isNaN(d.getTime()) ? null : d;
+};
+const pad2 = (n: number) => String(n).padStart(2, '0');
+/** 简洁相对时间：刚刚 / 3分钟前 / 今天 01:54 / 昨天 23:10 / 12月10日 09:30 / 2025年12月10日 */
+export const fmtRelative = (v?: string | number | null, now = Date.now()): string => {
+  const d = parseTime(v);
+  if (!d) return v ? String(v) : '—';
+  const diff = now - d.getTime();
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  if (diff < 45_000 && diff > -45_000) return '刚刚';
+  if (diff >= 0 && diff < 3600_000) return `${Math.max(1, Math.floor(diff / 60_000))}分钟前`;
+  const startOfDay = (t: Date) => new Date(t.getFullYear(), t.getMonth(), t.getDate()).getTime();
+  const days = Math.round((startOfDay(new Date(now)) - startOfDay(d)) / 86_400_000);
+  if (days === 0) return `今天 ${hm}`;
+  if (days === 1) return `昨天 ${hm}`;
+  if (d.getFullYear() === new Date(now).getFullYear())
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+};
 export const qs = (obj: Record<string, string | number | undefined>) => {
   const p = new URLSearchParams();
   Object.entries(obj).forEach(([k, v]) => { if (v !== undefined && v !== '') p.set(k, String(v)); });

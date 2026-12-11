@@ -126,3 +126,17 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 - GET /api/system/status -> {version,store:"memory|postgres",demo_mode,llm_configured,llm_degraded,uptime_seconds,counts:{tenants,leads,jobs_pending,jobs_dead}}
 - GET /healthz -> {ok:true}
 前端静态托管：后端若存在 web/dist 则托管 / 并 SPA fallback。
+
+## 实时推送（socket.io）
+
+- 连接：同源 `/socket.io/`，握手 `auth: {token: <JWT>}`；token 无效返回
+  `connect_error UNAUTHORIZED`。服务端按 JWT 的 tenant 加入房间
+  `tenant:{tid}`，事件只推本租户。
+- 事件（payload 均为完整视图对象，前端增量合并）：
+  `ready {tenant_id}`、`channel.updated {channel}`、
+  `channel.removed {channel_id}`、`qq.instance {instance}`（含 QR）、
+  `lead.created {lead}`、`lead.updated {lead}`、
+  `notify {msg, kind}`、`system.status {llm_configured, llm_degraded}`。
+- REST 仍负责初始加载与所有操作；socket 只推增量。客户端断线自动
+  重连，重连后做一次 REST 全量对账；socket 不通时前端低频轮询兜底。
+- nginx 需 websocket Upgrade 配置，见 docs/DEPLOY.md「实时推送」。

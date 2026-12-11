@@ -1,11 +1,21 @@
 import React from 'react';
-import { api, fmtTime } from '../api';
-import { Badge, ConnBadge, Empty, ErrorBox, Loading, PageHead, PlatformBadge, useLoad } from '../components/ui';
+import { api } from '../api';
+import { useFallbackPoll, useRealtime } from '../realtime';
+import { Badge, ConnBadge, Empty, ErrorBox, Loading, PageHead, PlatformBadge, RelTime, useLoad } from '../components/ui';
 
 const isDown = (s?: string) => ['offline', 'error', 'disconnected', 'archived'].includes(s || '');
 
 export default function Health() {
-  const { data, loading, error, reload } = useLoad<any[]>(() => api.get('/api/health/connections'));
+  const { data, setData, loading, error, reload } = useLoad<any[]>(() => api.get('/api/health/connections'));
+  useRealtime('channel.updated', (p: any) => {
+    const ch = p.channel; if (!ch?.source_id) return;
+    setData((prev: any) => (prev || []).map((c: any) => c.source_id === ch.source_id
+      ? { ...c, status: ch.status, name: ch.name, kind: ch.kind,
+          last_message_at: ch.last_message_at ?? c.last_message_at,
+          error_code: ch.last_error ?? c.error_code } : c));
+  });
+  useRealtime('reconnected', reload);
+  useFallbackPoll(reload, 30000);
   const down = (data || []).filter(c => isDown(c.status));
   return (
     <div>
@@ -24,8 +34,8 @@ export default function Health() {
                   <ConnBadge s={c.status} />{isDown(c.status) && <Badge tone="red">掉线</Badge>}</td>
                 <td><b>{c.name}</b><div className="small muted mono">{c.source_id}</div></td>
                 <td><PlatformBadge p={c.kind} /></td>
-                <td className="small">{fmtTime(c.last_heartbeat_at)}</td>
-                <td className="small">{fmtTime(c.last_message_at)}</td>
+                <td className="small"><RelTime v={c.last_heartbeat_at} /></td>
+                <td className="small"><RelTime v={c.last_message_at} /></td>
                 <td className="mono small">{c.error_code || '—'}</td>
               </tr>
             ))}</tbody>

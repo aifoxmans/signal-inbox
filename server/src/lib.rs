@@ -6,6 +6,7 @@ pub mod models;
 pub mod pipeline;
 pub mod proxy;
 pub mod qq;
+pub mod realtime;
 pub mod routes;
 pub mod store;
 pub mod telegram;
@@ -62,6 +63,8 @@ pub struct AppState {
     /// notices on its idle tick, drops the client and reconnects with
     /// the source's current proxy config.
     pub tg_restart: Arc<Mutex<HashSet<Uuid>>>,
+    /// socket.io realtime push hub (tenant-room scoped)
+    pub realtime: realtime::RealtimeHub,
     pub started_ts: i64,
 }
 
@@ -84,6 +87,7 @@ impl AppState {
             tg_pending: Arc::new(Mutex::new(HashMap::new())),
             tg_running: Arc::new(Mutex::new(HashSet::new())),
             tg_restart: Arc::new(Mutex::new(HashSet::new())),
+            realtime: realtime::RealtimeHub::default(),
             started_ts: util::now_ts(),
         }
     }
@@ -183,12 +187,15 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/system/status", get(i::system_status))
         .fallback(i::static_fallback)
         .layer(CorsLayer::permissive()) // demo; tighten origins in production
-        .with_state(state)
+        .with_state(state.clone())
+        // socket.io realtime layer (/socket.io, JWT handshake auth)
+        .layer(realtime::layer(&state))
 }
 
 /// Background tasks: job worker, QR reaper, health check, hourly digest check.
 pub fn spawn_background(state: AppState) {
     pipeline::spawn_worker(state.clone());
+    realtime::spawn_watcher(state.clone());
     // Startup reconcile: source.status mirrors instance truth after
     // service/host restart; QQ recovery patrol + TG restore below
     // bring instances themselves back.

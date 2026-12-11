@@ -22,7 +22,7 @@ export function proxyPayload(f: ProxyForm, extra?: Record<string, any>) {
 }
 
 export const PROXY_NOTE: Record<string, string> = {
-  telegram: 'Telegram（MTProto）仅支持 socks5 代理，http/https 代理会被服务端拒绝。',
+  telegram: 'TG（MTProto）仅支持 socks5 代理，http/https 代理会被服务端拒绝。',
   qq: '代理将以 ALL_PROXY/HTTP_PROXY/HTTPS_PROXY 等环境变量注入 NapCat 容器；NTQQ 是否实际经代理出网未经证实，请自行验证出口 IP。',
   discord: 'Discord 当前为骨架/mock：代理配置会保存，真实 HTTP 客户端接入后按此代理出网。',
   reddit: 'Reddit 当前为骨架/mock：代理配置会保存，真实 HTTP 客户端接入后按此代理出网。',

@@ -1126,3 +1126,114 @@ async fn channels_llm_settings_and_audit_filter() {
     assert_eq!(v["cooldown_minutes"], 15);
     assert_eq!(v["alert_on_health"], false);
 }
+
+/// socket.io realtime: JWT handshake auth, tenant-room isolation,
+/// lead.created push over a real socket (engine.io v4 websocket).
+#[tokio::test]
+async fn socketio_realtime_tenant_isolation() {
+    use futures_util::{SinkExt, StreamExt};
+    let mut config = Config::default();
+    config.demo_mode = true;
+    config.spawn_background = false;
+    let state = AppState::memory(config);
+    let app = build_app(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = format!("http://{}", addr);
+    let http = reqwest::Client::new();
+    let reg = |email: &'static str| {
+        let (http, base) = (http.clone(), base.clone());
+        async move {
+            let v: Value = http.post(format!("{}/api/auth/register", base))
+                .json(&json!({"tenant_name": "t", "email": email, "password": "secret123"}))
+                .send().await.unwrap().json().await.unwrap();
+            v["token"].as_str().unwrap().to_string()
+        }
+    };
+    let token_a = reg("sio-a@test.com").await;
+    let token_b = reg("sio-b@test.com").await;
+
+    // engine.io websocket connect + socket.io namespace connect with auth
+    async fn sio_connect(addr: std::net::SocketAddr, token: &str)
+        -> tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let (mut ws, _) = tokio_tungstenite::connect_async(
+            format!("ws://{}/socket.io/?EIO=4&transport=websocket", addr))
+            .await.unwrap();
+        // engine.io open packet
+        let open = ws.next().await.unwrap().unwrap();
+        assert!(open.to_text().unwrap().starts_with('0'), "open: {}", open);
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            format!("40{{\"token\":\"{}\"}}", token))).await.unwrap();
+        ws
+    }
+    async fn next_packet(ws: &mut (impl futures_util::StreamExt<
+        Item = Result<tokio_tungstenite::tungstenite::Message,
+            tokio_tungstenite::tungstenite::Error>> + Unpin), secs: u64)
+        -> Option<String>
+    {
+        // skip engine.io ping/pong packets ("2"/"3")
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(secs), ws.next()).await {
+                Ok(Some(Ok(m))) => {
+                    let t = m.to_text().ok().map(|s| s.to_string());
+                    if t.as_deref() == Some("2") || t.as_deref() == Some("3") { continue; }
+                    return t;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    // bad JWT -> connect_error (44...), never ready
+    let mut bad = sio_connect(addr, "not-a-token").await;
+    let p = next_packet(&mut bad, 3).await.expect("connect_error packet");
+    assert!(p.starts_with("44"), "bad token packet: {}", p);
+    drop(bad);
+
+    // tenant A + B both connect and get ready
+    let mut ws_a = sio_connect(addr, &token_a).await;
+    let mut ws_b = sio_connect(addr, &token_b).await;
+    for ws in [&mut ws_a, &mut ws_b] {
+        let mut got_ready = false;
+        for _ in 0..4 {
+            match next_packet(ws, 3).await {
+                Some(p) if p.contains("\"ready\"") => { got_ready = true; break; }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        assert!(got_ready, "ready event expected");
+    }
+
+    // A creates a lead via manual submit -> lead.created + notify to A only
+    let v: Value = http.post(format!("{}/api/manual/submit", base))
+        .bearer_auth(&token_a)
+        .json(&json!({"text": "求推荐靠谱的海外仓，多少钱？急"}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["is_lead"], true, "{}", v);
+
+    let mut a_events: Vec<String> = vec![];
+    for _ in 0..6 {
+        match next_packet(&mut ws_a, 3).await {
+            Some(p) => {
+                a_events.push(p);
+                if a_events.iter().any(|e| e.contains("\"lead.created\""))
+                    && a_events.iter().any(|e| e.contains("\"notify\"")) { break; }
+            }
+            None => break,
+        }
+    }
+    assert!(a_events.iter().any(|p| p.contains("\"lead.created\"")),
+        "A should get lead.created: {:?}", a_events);
+    assert!(a_events.iter().any(|p| p.contains("\"notify\"")),
+        "A should get notify: {:?}", a_events);
+
+    // B receives nothing for A's lead (tenant room isolation)
+    let leaked = next_packet(&mut ws_b, 1).await;
+    assert!(leaked.is_none()
+        || !leaked.as_deref().unwrap_or("").contains("lead"),
+        "B must not see A's lead: {:?}", leaked);
+}

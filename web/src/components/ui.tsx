@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { fmtRelative, fmtTime } from '../api';
 import { Icon } from './icons';
 
 export const Loading = ({ text = '加载中…' }: { text?: string }) => (
@@ -27,7 +28,7 @@ export const STATUS_LABEL: Record<string, string> = {
 export const statusTone = (s: string) => ({ new: 'blue', viewed: 'gray', replied: 'purple', connected: 'cyan', negotiating: 'orange', won: 'green', lost: 'gray', invalid: 'gray' } as any)[s] || 'gray';
 export const StatusBadge = ({ status }: { status: string }) => <Badge tone={statusTone(status)}>{STATUS_LABEL[status] || status}</Badge>;
 
-export const PLATFORM_LABEL: Record<string, string> = { qq: 'QQ', qq_guild: 'QQ频道', telegram: 'Telegram', discord: 'Discord', reddit: 'Reddit', manual: '手动' };
+export const PLATFORM_LABEL: Record<string, string> = { qq: 'QQ', qq_guild: 'QQ频道', telegram: 'TG', discord: 'Discord', reddit: 'Reddit', manual: '手动' };
 export const PlatformBadge = ({ p }: { p: string }) => <Badge tone="outline">{PLATFORM_LABEL[p] || p}</Badge>;
 
 export const connTone = (s?: string) => {
@@ -44,17 +45,30 @@ export const CONN_LABEL: Record<string, string> = {
 };
 export const ConnBadge = ({ s }: { s?: string }) => <Badge tone={connTone(s)}>{CONN_LABEL[s || ''] || s || '未知'}</Badge>;
 
-/** 简单数据加载 hook */
+/** 相对时间（hover 显示完整时间），每 30 秒本地重渲染，不发请求 */
+export const RelTime = ({ v }: { v?: string | number | null }) => {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setTick(x => x + 1), 30000);
+    return () => clearInterval(t);
+  }, []);
+  if (!v) return <>—</>;
+  return <span title={fmtTime(v)}>{fmtRelative(v)}</span>;
+};
+
+/** 简单数据加载 hook：仅首次加载显示 loading，reload 静默更新不闪烁 */
 export function useLoad<T>(fn: () => Promise<T>, deps: any[] = []) {
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [tick, setTick] = useState(0);
+  const hasData = useRef(false);
   const reload = () => setTick(t => t + 1);
   useEffect(() => {
-    let alive = true; setLoading(true); setError('');
-    fn().then(d => { if (alive) { setData(d); setLoading(false); } })
-      .catch(e => { if (alive) { setError(e?.message || '加载失败'); setLoading(false); } });
+    let alive = true;
+    if (!hasData.current) setLoading(true); // 已有数据时静默刷新，界面不闪
+    fn().then(d => { if (alive) { hasData.current = true; setData(d); setError(''); setLoading(false); } })
+      .catch(e => { if (alive) { if (!hasData.current) setError(e?.message || '加载失败'); setLoading(false); } });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, tick]);

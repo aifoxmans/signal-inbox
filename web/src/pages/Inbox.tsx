@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api, copyText, fmtTime, qs, showError, toast } from '../api';
-import { Badge, Empty, ErrorBox, Loading, Modal, PageHead, PlatformBadge, ScoreBadge, STATUS_LABEL, StatusBadge } from '../components/ui';
+import { Badge, Empty, ErrorBox, Loading, Modal, PageHead, PlatformBadge, RelTime, ScoreBadge, STATUS_LABEL, StatusBadge } from '../components/ui';
+import { useFallbackPoll, useRealtime } from '../realtime';
 import { Icon } from '../components/icons';
 
 const NEXT: Record<string, string[]> = {
@@ -22,14 +23,35 @@ export default function Inbox() {
   const [detailId, setDetailId] = useState<string | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
 
+  const [loaded, setLoaded] = useState(false);
   const load = useCallback(async () => {
-    setLoading(true); setError('');
+    if (!loaded) setLoading(true);
     try {
       const d = await api.get(`/api/leads${qs({ status: applied.status, platform: applied.platform, min_score: applied.minScore, q: applied.q, limit: LIMIT, offset })}`);
-      setItems(d.items || []); setTotal(d.total ?? (d.items || []).length);
-    } catch (e: any) { setError(e.message); } finally { setLoading(false); }
-  }, [applied, offset]);
+      setItems(d.items || []); setTotal(d.total ?? (d.items || []).length); setError('');
+    } catch (e: any) { if (!loaded) setError(e.message); }
+    finally { setLoading(false); setLoaded(true); }
+  }, [applied, offset, loaded]);
   useEffect(() => { load(); }, [load]);
+
+  // socket 增量：新线索原地插入（符合当前筛选且在第一页），更新原地合并
+  const matches = (l: any) =>
+    (!applied.status || l.status === applied.status) &&
+    (!applied.platform || l.platform === applied.platform) &&
+    (!applied.minScore || l.score >= Number(applied.minScore)) &&
+    (!applied.q || `${l.text} ${l.author_name} ${l.community_name}`.includes(applied.q));
+  useRealtime('lead.created', (p: any) => {
+    const l = p.lead; if (!l) return;
+    setTotal(t => t + 1);
+    if (offset === 0 && matches(l))
+      setItems(prev => prev.some((x: any) => x.id === l.id) ? prev : [l, ...prev].slice(0, LIMIT));
+  });
+  useRealtime('lead.updated', (p: any) => {
+    const l = p.lead; if (!l) return;
+    setItems(prev => prev.map((x: any) => x.id === l.id ? { ...x, ...l } : x));
+  });
+  useRealtime('reconnected', load);
+  useFallbackPoll(load, 30000);
 
   const apply = () => { setOffset(0); setApplied({ status, platform, minScore, q }); };
 
@@ -47,7 +69,7 @@ export default function Inbox() {
           </select></div>
         <div className="field"><label>平台</label>
           <select name="si-inbox-2" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={platform} onChange={e => setPlatform(e.target.value)}>
-            <option value="">全部平台</option><option value="qq">QQ</option><option value="qq_guild">QQ频道</option><option value="telegram">Telegram</option>
+            <option value="">全部平台</option><option value="qq">QQ</option><option value="qq_guild">QQ频道</option><option value="telegram">TG</option>
             <option value="discord">Discord</option><option value="reddit">Reddit</option><option value="manual">手动</option>
           </select></div>
         <div className="field"><label>最低分</label>
@@ -79,7 +101,7 @@ export default function Inbox() {
                       </div></td>
                     <td>{l.category || '—'}<div className="small muted">{l.intent_type || ''}{l.urgency ? ` · 紧急度 ${l.urgency}` : ''}</div></td>
                     <td><PlatformBadge p={l.platform} /><div className="small muted" style={{ marginTop: 4 }}>{l.community_name || l.community_external_id || '—'}</div></td>
-                    <td className="small" style={{ whiteSpace: 'nowrap' }}>{fmtTime(l.created_at)}</td>
+                    <td className="small" style={{ whiteSpace: 'nowrap' }}><RelTime v={l.created_at} /></td>
                     <td><StatusBadge status={l.status} /></td>
                   </tr>
                 ))}
@@ -151,8 +173,7 @@ function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
   const [draft, setDraft] = useState<any>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    try { const d = await api.get(`/api/leads/${id}`); setData(d); setAssignee(d.lead?.assignee_id || ''); }
+    try { const d = await api.get(`/api/leads/${id}`); setData(d); setAssignee(d.lead?.assignee_id || ''); setError(''); }
     catch (e: any) { setError(e.message); } finally { setLoading(false); }
   }, [id]);
   useEffect(() => { load(); }, [load]);
@@ -210,8 +231,8 @@ function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
               <dl className="kv mt">
                 <dt>作者</dt><dd>{lead.author_name || '—'} <span className="muted mono small">{lead.author_external_id || ''}</span></dd>
                 <dt>来源群</dt><dd>{lead.community_name || '—'} <span className="muted mono small">{lead.community_external_id || ''}</span></dd>
-                <dt>创建时间</dt><dd>{fmtTime(lead.created_at)}</dd>
-                {lead.first_replied_at && <><dt>首次回复</dt><dd>{fmtTime(lead.first_replied_at)}</dd></>}
+                <dt>创建时间</dt><dd><RelTime v={lead.created_at} /></dd>
+                {lead.first_replied_at && <><dt>首次回复</dt><dd><RelTime v={lead.first_replied_at} /></dd></>}
                 {lead.budget_signal && <><dt>预算信号</dt><dd>{lead.budget_signal}</dd></>}
                 {lead.deal_amount_cny != null && <><dt>成交金额</dt><dd>¥{lead.deal_amount_cny}</dd></>}
               </dl>
@@ -288,7 +309,7 @@ function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
                 : data.author_history.map((h: any) => (
                   <div key={h.id} className="row" style={{ borderBottom: '1px solid #eef2f7', padding: '7px 0', alignItems: 'flex-start' }}>
                     <ScoreBadge score={h.score} /><div className="grow"><div className="lead-text">{h.text}</div>
-                      <div className="small muted">{fmtTime(h.created_at)} · {h.community_name || ''}</div></div>
+                      <div className="small muted"><RelTime v={h.created_at} /> · {h.community_name || ''}</div></div>
                     <StatusBadge status={h.status} />
                   </div>))}
             </div>
@@ -299,7 +320,7 @@ function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
                   <li key={ev.id}><div>{ev.event_type}
                     {ev.from_status && <>：{STATUS_LABEL[ev.from_status] || ev.from_status} → {STATUS_LABEL[ev.to_status] || ev.to_status}</>}
                     {ev.note && <span className="muted">（{ev.note}）</span>}</div>
-                    <div className="small muted">{fmtTime(ev.created_at)}{ev.actor_id ? ` · ${ev.actor_id}` : ''}</div></li>
+                    <div className="small muted"><RelTime v={ev.created_at} />{ev.actor_id ? ` · ${ev.actor_id}` : ''}</div></li>
                 ))}</ul>}
             </div>
           </>

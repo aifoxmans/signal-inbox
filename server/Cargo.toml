@@ -36,6 +36,8 @@ futures-util = "0.3"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors"] }
 url = "2"
+# socket.io server (tower layer on axum): realtime push to web UI
+socketioxide = "0.19"
 # Proxy password at-rest encryption (AES-256-GCM, key derived from JWT_SECRET)
 aes-gcm = "0.10"
 sqlx = { version = "0.8", optional = true, default-features = false, features = ["runtime-tokio-rustls", "postgres", "uuid", "json"] }

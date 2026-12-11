@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { api, fmtDate, fmtTime, showError, toast } from '../api';
-import { Badge, Empty, ErrorBox, Loading, PageHead, useLoad } from '../components/ui';
+import { api, fmtDate, showError, toast } from '../api';
+import { Badge, Empty, ErrorBox, Loading, PageHead, RelTime, useLoad } from '../components/ui';
 
 export default function Billing() {
   const plans = useLoad<any[]>(() => api.get('/api/billing/plans'));
@@ -39,7 +39,7 @@ export default function Billing() {
           <div className="stat-grid" style={{ marginBottom: 0 }}>
             <div className="stat"><div className="num" style={{ fontSize: 20 }}>{e.plan}</div><div className="lbl">当前套餐 · {e.status || ''}</div></div>
             <div className="stat"><div className="num">{e.max_qq_accounts ?? '—'}</div><div className="lbl">QQ 账号上限</div></div>
-            <div className="stat"><div className="num">{e.max_tg_accounts ?? '—'}</div><div className="lbl">Telegram 上限</div></div>
+            <div className="stat"><div className="num">{e.max_tg_accounts ?? '—'}</div><div className="lbl">TG 上限</div></div>
             <div className="stat"><div className="num">{e.max_communities ?? '—'}</div><div className="lbl">白名单群上限</div></div>
             <div className="stat"><div className="num">{e.max_seats ?? '—'}</div><div className="lbl">席位</div></div>
             <div className="stat"><div className="num">{e.llm_used_today ?? 0}<span className="small muted"> / {e.llm_daily_limit ?? '—'}</span></div><div className="lbl">今日 LLM 用量</div></div>
@@ -81,7 +81,7 @@ export default function Billing() {
                 <tr key={o.order_id || o.id}><td className="mono small">{o.order_id || o.id}</td>
                   <td>{o.plan}</td><td>¥{o.amount_cny ?? o.amount ?? '—'}</td>
                   <td><Badge tone={o.status === 'paid' ? 'green' : 'orange'}>{o.status}</Badge></td>
-                  <td className="small">{fmtTime(o.created_at)}</td></tr>
+                  <td className="small"><RelTime v={o.created_at} /></td></tr>
               ))}</tbody></table></div>}
       </div>
     </div>

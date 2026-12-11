@@ -1,23 +1,40 @@
 import React, { useEffect, useState } from 'react';
-import { api, fmtTime, showError, toast } from '../api';
-import { Badge, ConnBadge, Empty, ErrorBox, Loading, Modal, PageHead, Switch, useLoad } from '../components/ui';
+import { api, showError, toast } from '../api';
+import { useFallbackPoll, useRealtime } from '../realtime';
+import { Badge, ConnBadge, Empty, ErrorBox, Loading, Modal, PageHead, RelTime, Switch, useLoad } from '../components/ui';
 import { Icon, channelIcon } from '../components/icons';
 import { emptyProxy, ProxyBadge, ProxyEditor, ProxyFields, proxyPayload, ProxyForm } from '../components/ProxyFields';
 import { InstanceDetail } from './Qq';
 import { TgChats } from './Telegram';
 
 const KIND_LABEL: Record<string, string> = {
-  qq: 'QQ · NTQQ 实例', telegram: 'Telegram · MTProto', discord: 'Discord Bot',
+  qq: 'QQ · NTQQ 实例', telegram: 'TG · MTProto', discord: 'Discord Bot',
   reddit: 'Reddit', manual: '手动提交',
 };
 const needsVerify = (c: any) =>
   c.status === 'awaiting_verify' || ['awaiting_qr', 'needs_verify', 'awaiting_code', 'awaiting_password', 'qr_scanned'].includes(c.raw_state);
 
 export default function Channels() {
-  const { data, loading, error, reload } = useLoad<any[]>(() => api.get('/api/channels'));
+  const { data, setData, loading, error, reload } = useLoad<any[]>(() => api.get('/api/channels'));
   const [createOpen, setCreateOpen] = useState(false);
-  const [drawer, setDrawer] = useState<any>(null);
-  useEffect(() => { const t = setInterval(reload, 15000); return () => clearInterval(t); }, []); // eslint-disable-line
+  const [drawerId, setDrawerId] = useState<string | null>(null);
+  const setDrawer = (c: any) => setDrawerId(c?.channel_id ?? null);
+  // socket 增量更新：原地合并单张卡片，稳定排序（created_at）不重排跳动
+  useRealtime('channel.updated', (p: any) => {
+    const ch = p.channel; if (!ch) return;
+    setData((prev: any) => {
+      const list = prev ? [...prev] : [];
+      const i = list.findIndex((x: any) => x.channel_id === ch.channel_id);
+      if (i >= 0) list[i] = ch; else list.push(ch);
+      list.sort((a: any, b: any) => String(a.created_at).localeCompare(String(b.created_at)));
+      return list;
+    });
+  });
+  useRealtime('channel.removed', (p: any) =>
+    setData((prev: any) => (prev || []).filter((x: any) => x.channel_id !== p.channel_id)));
+  useRealtime('reconnected', reload); // 重连后全量对账一次
+  useFallbackPoll(reload, 30000); // socket 不通时低频兜底
+  const drawer = drawerId ? (data || []).find((c: any) => c.channel_id === drawerId) : null;
   const verifyCount = (data || []).filter(needsVerify).length;
   return (
     <div>
@@ -28,12 +45,12 @@ export default function Channels() {
       {verifyCount > 0 && <div className="alert warn"><Icon name="alert"/> {verifyCount} 个渠道需要重新扫码/验证码验证，点卡片上的「去验证」处理，避免漏线索。</div>}
       {loading ? <div className="card"><Loading /></div>
         : error ? <div className="card"><ErrorBox msg={error} onRetry={reload} /></div>
-        : !data?.length ? <div className="card"><Empty text="暂无渠道实例" hint="点「新增渠道」接入 QQ / Telegram / Discord / Reddit" /></div>
+        : !data?.length ? <div className="card"><Empty text="暂无渠道实例" hint="点「新增渠道」接入 QQ / TG / Discord / Reddit" /></div>
         : <div className="channel-grid">
             {data.map(c => <ChannelCard key={c.channel_id} c={c} reload={reload} open={setDrawer} />)}
           </div>}
       {createOpen && <CreateModal onClose={() => setCreateOpen(false)} reload={reload} open={setDrawer} />}
-      {drawer && <ChannelDrawer c={drawer} onClose={() => setDrawer(null)} reload={reload} />}
+      {drawer && <ChannelDrawer c={drawer} onClose={() => setDrawerId(null)} reload={reload} />}
     </div>
   );
 }
@@ -59,8 +76,8 @@ function ChannelCard({ c, reload, open }: { c: any; reload: () => void; open: (c
         <span>账号 <b>{c.account_label || '—'}</b></span>
         <span>今日线索 <b>{c.leads_today ?? 0}</b></span>
         <span>监听群 <b>{c.communities_enabled ?? 0}/{c.communities_total ?? 0}</b></span>
-        <span>心跳 <b>{fmtTime(c.last_heartbeat_at)}</b></span>
-        <span>最近消息 <b>{fmtTime(c.last_message_at)}</b></span>
+        <span>心跳 <b><RelTime v={c.last_heartbeat_at} /></b></span>
+        <span>最近消息 <b><RelTime v={c.last_message_at} /></b></span>
         <span><ProxyBadge proxy={c.proxy} /></span>
         {c.kind === 'qq' && c.anti_detect && <span title="o3HookMode=1、反检测 bypass 全部开启、packetBackend=auto；随实例创建/重启写入 NapCat 配置，存量实例点「重启」后生效，可在 NapCat WebUI 系统配置核对">
           <Badge tone="green">o3Hook · 反检测 已开启</Badge></span>}
@@ -79,7 +96,7 @@ function ChannelCard({ c, reload, open }: { c: any; reload: () => void; open: (c
             act(() => api.del(`/api/qq/instances/${c.channel_id}/purge`), '已彻底删除')}>彻底删除</button>}
         {c.kind === 'telegram' && <>
           <button className="btn sm" onClick={() => act(() => api.post(`/api/telegram/sessions/${c.channel_id}/reconnect`), '已请求重连')}>重连</button>
-          <button className="btn sm" onClick={() => confirm('销毁该 Telegram 会话？记录与登录态彻底删除，线索保留。') &&
+          <button className="btn sm" onClick={() => confirm('销毁该 TG 会话？记录与登录态彻底删除，线索保留。') &&
             act(() => api.del(`/api/telegram/sessions/${c.channel_id}`), '会话已销毁')}>销毁</button>
         </>}
         {!['qq', 'telegram'].includes(c.kind) && c.source_id &&
@@ -125,7 +142,7 @@ function TgVerify({ c, reload }: { c: any; reload: () => void }) {
     <div className="section"><h4>验证码登录</h4>
       <div className="alert info">{c.raw_state === 'awaiting_password'
         ? <>验证码已通过，请输入两步验证（2FA）密码{c.password_hint ? <>（密码提示：<b>{c.password_hint}</b>）</> : null}。只需填密码，不要再填验证码。</>
-        : '请输入 Telegram 收到的验证码；开启两步验证的账号建议验证码与 2FA 密码一次填齐提交。验证码与密码不落库。'}</div>
+        : '请输入 TG 收到的验证码；开启两步验证的账号建议验证码与 2FA 密码一次填齐提交。验证码与密码不落库。'}</div>
       <div className="toolbar" style={{ marginBottom: 0 }}>
         {c.raw_state !== 'awaiting_password' &&
           <div className="field"><label>验证码</label><input name="si-channels-1" autoComplete="one-time-code" value={code} onChange={e => setCode(e.target.value)} /></div>}
@@ -137,7 +154,7 @@ function TgVerify({ c, reload }: { c: any; reload: () => void }) {
           try {
             const r = await api.post(`/api/telegram/sessions/${c.channel_id}/verify`,
               { code: c.raw_state === 'awaiting_password' ? '' : code.trim(), ...(password ? { password } : {}) });
-            toast(r.state === 'awaiting_password' ? '请填写 2FA 密码' : 'Telegram 会话已上线', 'ok'); reload();
+            toast(r.state === 'awaiting_password' ? '请填写 2FA 密码' : 'TG 会话已上线', 'ok'); reload();
           } catch (e) { showError(e); reload(); } finally { setBusy(false); }
         }}>{busy ? '验证中…' : '验证并上线'}</button>
       </div>

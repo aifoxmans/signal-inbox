@@ -10,6 +10,7 @@ import Health from './pages/Health';
 import Roi from './pages/Roi';
 import Billing from './pages/Billing';
 import Settings from './pages/Settings';
+import { connectRealtime, disconnectRealtime, useFallbackPoll, useRealtime, useRealtimeConnected } from './realtime';
 
 const NAV: { group: string; items: { path: string; label: string; icon: string }[] }[] = [
   { group: '线索', items: [
@@ -92,14 +93,26 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // socket.io realtime: connect once logged in; server pushes
+  // notify/system.status/channel/lead events. REST only for initial
+  // load + one reconcile after reconnect.
   useEffect(() => {
     if (!me) return;
+    connectRealtime();
     api.get('/api/system/status').then(setSys).catch(() => setSys(null));
-    const t = setInterval(() => api.get('/api/system/status').then(setSys).catch(() => {}), 60000);
-    return () => clearInterval(t);
   }, [me]);
+  useRealtime('notify', (p: any) => toast(p.msg, p.kind || 'info'));
+  useRealtime('system.status', (p: any) => setSys((s: any) => ({ ...(s || {}), ...p })));
+  useRealtime('reconnected', () => {
+    api.get('/api/system/status').then(setSys).catch(() => {});
+  });
+  // socket down (e.g. nginx websocket not configured): low-freq poll
+  useFallbackPoll(() => {
+    if (me) api.get('/api/system/status').then(setSys).catch(() => {});
+  }, 60000);
+  const rtUp = useRealtimeConnected();
 
-  const logout = () => { setToken(null); setMe(null); window.location.hash = '#/inbox'; };
+  const logout = () => { disconnectRealtime(); setToken(null); setMe(null); window.location.hash = '#/inbox'; };
 
   if (booting) return <div className="auth-wrap"><div className="auth-card"><Loading text="正在加载…" /></div></div>;
   if (!me) return <><ToastBox toasts={toasts} /><AuthPage onDone={loadMe} /></>;
@@ -135,6 +148,7 @@ export default function App() {
           {plan && <Badge tone="blue">{plan}</Badge>}
           {EMBED && <Badge tone="cyan">ERP 内嵌</Badge>}
           <span className="grow" />
+          {me && !rtUp && <Badge tone="orange">实时连接未通（轮询兜底）</Badge>}
           {sys?.llm_degraded && <Badge tone="orange">LLM 降级中（规则评分）</Badge>}
           {sys && !sys.llm_configured && !sys.llm_degraded && <Badge tone="orange">LLM 未配置</Badge>}
           <span className="muted small hide-m">{user.email}</span>

@@ -20,7 +20,7 @@ export default function Telegram() {
       const p = proxyPayload(proxy);
       const r = await api.post('/api/telegram/sessions',
         { phone: phone.trim(), risk_ack: true, ...(p ? { proxy: p } : {}) });
-      setPending(r); toast(r.driver === 'grammers' ? '验证码已发送到 Telegram' : '验证码已发送（mock 环境验证码为 12345）', 'ok'); reload();
+      setPending(r); toast(r.driver === 'grammers' ? '验证码已发送到 TG' : '验证码已发送（mock 环境验证码为 12345）', 'ok'); reload();
     } catch (e) { showError(e); } finally { setBusy(false); }
   };
   const verify = async () => {
@@ -32,16 +32,16 @@ export default function Telegram() {
         setPending({ ...pending, state: 'awaiting_password', password_hint: r.password_hint });
         toast('该账号开启了两步验证，请填写 2FA 密码', 'ok'); return;
       }
-      toast('Telegram 会话已上线', 'ok'); setPending(null); setCode(''); setPassword(''); setSelId(pending.id); reload();
+      toast('TG 会话已上线', 'ok'); setPending(null); setCode(''); setPassword(''); setSelId(pending.id); reload();
     } catch (e) { showError(e); } finally { setBusy(false); }
   };
 
   return (
     <div>
-      <PageHead title="Telegram 会话" desc="用户账号 MTProto 接入（非 Bot API）· 只读监听白名单群/频道">
+      <PageHead title="TG 会话" desc="用户账号 MTProto 接入（非 Bot API）· 只读监听白名单群/频道">
         <button className="btn" onClick={reload}>刷新</button>
       </PageHead>
-      <div className="alert warn">账号风险提示：Telegram 个人账号接入存在被限制风险。系统仅只读监听你勾选的白名单会话，不自动发送消息。验证码与 2FA 密码仅用于本次登录，不落库。</div>
+      <div className="alert warn">账号风险提示：TG 个人账号接入存在被限制风险。系统仅只读监听你勾选的白名单会话，不自动发送消息。验证码与 2FA 密码仅用于本次登录，不落库。</div>
       <div className="card mb"><h3>新增会话</h3>
         {!pending ? <>
           <div className="toolbar" style={{ marginBottom: 0 }}>
@@ -55,7 +55,7 @@ export default function Telegram() {
         </> : <>
           <div className="alert info">{pending.state === 'awaiting_password'
             ? <>验证码已通过，请输入该账号的两步验证（2FA）密码完成登录{pending.password_hint ? <>（密码提示：<b>{pending.password_hint}</b>）</> : null}。只需填密码。</>
-            : <>验证码已发送到 {phone}。{pending.driver === 'grammers' ? '请填 Telegram 收到的验证码；如账号开启两步验证，建议验证码与 2FA 密码一次填齐提交。' : <>Mock 环境请输入 <b>12345</b>。</>}</>}</div>
+            : <>验证码已发送到 {phone}。{pending.driver === 'grammers' ? '请填 TG 收到的验证码；如账号开启两步验证，建议验证码与 2FA 密码一次填齐提交。' : <>Mock 环境请输入 <b>12345</b>。</>}</>}</div>
           <div className="toolbar" style={{ marginBottom: 0 }}>
             {pending.state !== 'awaiting_password' &&
               <div className="field"><label>验证码</label>
@@ -70,11 +70,11 @@ export default function Telegram() {
 
       {loading ? <div className="card"><Loading /></div>
         : error ? <div className="card"><ErrorBox msg={error} onRetry={reload} /></div>
-        : !data?.length ? <div className="card"><Empty text="暂无 Telegram 会话" /></div>
+        : !data?.length ? <div className="card"><Empty text="暂无 TG 会话" /></div>
         : data.map(s => (
           <div key={s.id} className="card mb">
             <div className="row" style={{ justifyContent: 'space-between' }}>
-              <div className="row"><b>{s.phone_masked || s.phone || s.name || 'Telegram 会话'}</b><ConnBadge s={s.state || s.status} />
+              <div className="row"><b>{s.phone_masked || s.phone || s.name || 'TG 会话'}</b><ConnBadge s={s.state || s.status} />
                 <ProxyBadge proxy={s.proxy} />
                 <span className="muted small mono">{s.id}</span></div>
               <div className="btn-row">
@@ -83,7 +83,7 @@ export default function Telegram() {
                   try { const r = await api.post(`/api/telegram/sessions/${s.id}/reconnect`); toast(r.message || '已请求重连', 'ok'); } catch (e) { showError(e); }
                 }}>重连</button>
                 <button className="btn sm" onClick={async () => {
-                  if (!confirm('销毁该 Telegram 会话？')) return;
+                  if (!confirm('销毁该 TG 会话？')) return;
                   try { await api.del(`/api/telegram/sessions/${s.id}`); toast('会话已销毁', 'ok'); reload(); } catch (e) { showError(e); }
                 }}>销毁会话</button>
               </div>

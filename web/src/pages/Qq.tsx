@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { api, copyText, fmtTime, showError, toast } from '../api';
-import { Badge, ConnBadge, Empty, ErrorBox, Loading, PageHead, useLoad } from '../components/ui';
+import { api, copyText, showError, toast } from '../api';
+import { useFallbackPoll, useRealtime } from '../realtime';
+import { Badge, ConnBadge, Empty, ErrorBox, Loading, PageHead, RelTime, useLoad } from '../components/ui';
 import { emptyProxy, ProxyBadge, ProxyEditor, ProxyFields, proxyPayload, ProxyForm } from '../components/ProxyFields';
 import { Whitelist } from '../components/Whitelist';
 
@@ -50,7 +51,7 @@ export default function Qq() {
               <div className="row"><b>{inst.name || 'QQ 实例'}</b><ConnBadge s={inst.state} />
                 {inst.qq_uin && <Badge tone="outline">QQ {inst.qq_uin}</Badge>}
                 <ProxyBadge proxy={inst.proxy} />
-                <span className="muted small">心跳 {fmtTime(inst.last_heartbeat_at)}</span></div>
+                <span className="muted small">心跳 <RelTime v={inst.last_heartbeat_at} /></span></div>
               <div className="btn-row">
                 <button className="btn sm" onClick={() => setSelId(selId === inst.id ? null : inst.id)}>{selId === inst.id ? '收起' : '登录 / 白名单'}</button>
                 {inst.state !== 'archived' && <>
@@ -86,22 +87,28 @@ export function InstanceDetail({ id, onStateChange }: { id: string; onStateChang
   const [inst, setInst] = useState<any>(null); const [qr, setQr] = useState<any>(null);
   const [groups, setGroups] = useState<any[]>([]); const [gLoading, setGLoading] = useState(false);
   const [guildNote, setGuildNote] = useState('');
-  const [busy, setBusy] = useState(''); const timer = useRef<any>(null);
+  const [busy, setBusy] = useState('');
 
   const poll = async () => {
     try {
       const d = await api.get(`/api/qq/instances/${id}`); setInst(d);
-      if (['awaiting_qr', 'provisioning', 'qr_scanned', 'needs_verify'].includes(d.state)) {
+      if (['awaiting_qr', 'provisioning', 'qr_scanned', 'needs_verify'].includes(d.state)
+          && !d.qr_payload) {
         try { setQr(await api.get(`/api/qq/instances/${id}/login-qrcode`)); } catch { /* 二维码未就绪 */ }
       }
       if (d.state === 'online') onStateChange();
-    } catch { /* 轮询失败静默，下轮重试 */ }
+    } catch { /* 静默，下次事件/兜底重试 */ }
   };
-  useEffect(() => {
-    poll(); timer.current = setInterval(poll, 3000);
-    return () => clearInterval(timer.current);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
+  useEffect(() => { poll(); /* eslint-disable-next-line */ }, [id]);
+  // QR/状态变化走 socket 推送（qq.instance 带完整 instance 视图含 qr_payload）
+  useRealtime('qq.instance', (p: any) => {
+    const d = p.instance;
+    if (!d || d.id !== id) return;
+    setInst((prev: any) => ({ ...(prev || {}), ...d }));
+    if (d.state === 'online') onStateChange();
+  });
+  useRealtime('reconnected', poll);
+  useFallbackPoll(poll, 10000); // socket 不通时兜底（QR 场景稍密）
 
   const gLoadingRef = useRef(false);
   const loadGroups = async () => {
@@ -138,7 +145,7 @@ export function InstanceDetail({ id, onStateChange }: { id: string; onStateChang
         <div>
           <h3 style={{ marginTop: 0 }}>扫码登录</h3>
           <div className="row mb"><span className="muted small">当前状态</span><ConnBadge s={state} />
-            {inst?.qr_expires_at && <span className="muted small">二维码过期 {fmtTime(inst.qr_expires_at)}</span>}</div>
+            {inst?.qr_expires_at && <span className="muted small">二维码过期 <RelTime v={inst.qr_expires_at} /></span>}</div>
           {inst?.anti_detect && <div className="row mb">
             <Badge tone="green">o3Hook · 反检测 已开启</Badge>
             <span className="muted small">o3HookMode=1、bypass 全部开启、packetBackend=auto；随创建/重启写入，存量实例重启后生效</span>
@@ -158,7 +165,7 @@ export function InstanceDetail({ id, onStateChange }: { id: string; onStateChang
                 </div>
                 {inst?.last_error && <div className="alert warn mt">实例错误：{inst.last_error}</div>}
                 {!(qr?.qr_payload || inst?.qr_payload) &&
-                  <div className="small muted mt">等待二维码生成…（NapCat 容器启动后自动出现，状态每 3 秒刷新；超过 5 分钟未扫码实例将过期归档，需重新创建）</div>}
+                  <div className="small muted mt">等待二维码生成…（NapCat 容器启动后自动出现，状态实时推送；超过 5 分钟未扫码实例将过期归档，需重新创建）</div>}
                 {inst?.driver === 'mock' && <>
                   <div className="alert warn mt">Mock / 演示环境提示：后端 mock 驱动时无需真实扫码，点击下方按钮模拟登录。</div>
                   <button className="btn primary" disabled={busy === 'mock'} onClick={mockLogin}>

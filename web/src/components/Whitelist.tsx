@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Badge, Empty, Switch } from './ui';
 
 /**
- * 群/会话白名单列表（QQ 群、Telegram 群/频道共用，风格与 Sources 页一致）：
+ * 群/会话白名单列表（QQ 群、TG 群/频道共用，风格与 Sources 页一致）：
  * 顶部说明 + 名称/ID 搜索 + 全选/清空（只作用于当前可见项）+ 已选计数 +
  * 每项「监听中」绿徽标 /「未启用」灰徽标。开关只是本地勾选，点保存才生效。
  */

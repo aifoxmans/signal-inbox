@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api, fmtTime, showError, toast } from '../api';
-import { Badge, Empty, ErrorBox, Loading, Modal, PageHead, Switch, useLoad } from '../components/ui';
+import { Badge, Empty, ErrorBox, Loading, Modal, PageHead, RelTime, Switch, useLoad } from '../components/ui';
 import { Icon } from '../components/icons';
 
 export default function Settings() {
@@ -153,7 +153,7 @@ function Webhooks() {
           <div key={d.id} className="row small" style={{ padding: '6px 0', borderBottom: '1px solid #eef2f7' }}>
             <Badge tone={d.status === 'delivered' || d.status === 'success' ? 'green' : 'orange'}>{d.status}</Badge>
             <span className="mono">{d.event}</span><span className="muted">尝试 {d.attempts ?? 0} 次</span>
-            <span className="muted">{fmtTime(d.created_at)}</span>
+            <span className="muted"><RelTime v={d.created_at} /></span>
             {d.last_error && <span style={{ color: '#b91c1c' }}>{d.last_error}</span>}
           </div>
         ))}
@@ -238,7 +238,7 @@ function AuditLogs() {
         : !data?.length ? <Empty text="暂无审计日志" />
         : <div>{data.map((l: any) => (
             <div key={l.id} className="audit-row" onClick={() => setDetail(l)} title="点击查看详情">
-              <span className="a-time">{fmtTime(l.created_at)}</span>
+              <span className="a-time"><RelTime v={l.created_at} /></span>
               <span className="a-action">{l.action}</span>
               <span className="a-detail">{JSON.stringify(l.detail ?? {})}</span>
             </div>))}</div>}

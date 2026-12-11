@@ -461,6 +461,11 @@ async fn score_and_maybe_create_lead(state: &AppState, job: &Job)
         actor_id: None, note: Some(format!("score={}", lead.score)), created_at: now_rfc3339() };
     put_typed(&*state.store, "lead_events", ev.id, lead.tenant_id, &ev).await;
 
+    crate::realtime::emit_lead(state, "lead.created", &lead);
+    state.realtime.notify(lead.tenant_id,
+        format!("新线索（{} 分）: {}", lead.score,
+            lead.text.chars().take(40).collect::<String>()),
+        if lead.score >= 70 { "ok" } else { "info" });
     dispatch_high_score_alert(state, &lead).await; // threshold inside
     dispatch_webhooks(state, lead.tenant_id, "lead.created",
         serde_json::json!({"lead": lead_view(&lead)})).await;
@@ -790,6 +795,9 @@ pub async fn health_check(state: &AppState) -> usize {
                 channels, delivered,
                 merged_count: 1, created_at: now_rfc3339(), created_ts: now_ts() };
             put_typed(&*state.store, "alerts", alert.id, tid, &alert).await;
+            state.realtime.notify(tid,
+                format!("渠道「{}」状态变为 {}", src.name, new_status),
+                if new_status == "online" { "ok" } else { "err" });
             transitions += 1;
         }
     }
@@ -827,11 +835,12 @@ async fn notify_verify_needed(state: &AppState) -> usize {
             delivered.push(marker);
         }
         let alert = Alert { id: new_id(), tenant_id: tid, lead_id: None,
-            kind: "verify_needed".into(), title: label.clone(), body: label,
+            kind: "verify_needed".into(), title: label.clone(), body: label.clone(),
             community_external_id: key, author_external_id: "".into(),
             channels: vec!["wecom".into()], delivered,
             merged_count: 1, created_at: now_rfc3339(), created_ts: now_ts() };
         put_typed(&*state.store, "alerts", alert.id, tid, &alert).await;
+        state.realtime.notify(tid, label.clone(), "err");
         sent += 1;
     }
     sent

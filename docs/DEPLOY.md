@@ -53,6 +53,33 @@ cat /home/signaldeploy/.ssh/github_actions   # 私钥全文粘贴到 DEPLOY_SSH_
 3. 服务器验证：`sudo -u signaldeploy bash -c 'cd /data/docker/signal-inbox && docker compose ps && curl -s http://127.0.0.1:18080/healthz'`。
 4. 应用仅绑定 127.0.0.1:18080，公网访问需另配反向代理+域名+HTTPS。
 
+## 实时推送（socket.io）与 nginx 配置（必做）
+
+前端与后端通过 socket.io 长连接实时同步（渠道状态/QR/新线索/通知），
+路径 `/socket.io/`，JWT 握手鉴权、按租户房间隔离。**nginx 反代必须
+支持 websocket Upgrade**，否则前端会降级为低频轮询并在顶栏提示
+「实时连接未通（轮询兜底）」（功能可用但不实时）。在站点 server 块中
+加入（与普通 `/` location 并存，`proxy_pass` 端口按实际 18080）：
+
+```nginx
+location /socket.io/ {
+    proxy_pass http://127.0.0.1:18080;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+}
+```
+
+改完 `nginx -t && nginx -s reload`。验证：浏览器打开站点登录后顶栏
+不应出现「实时连接未通」徽标；或 `curl -s "https://<域名>/socket.io/?EIO=4&transport=polling"`
+应返回以 `0{` 开头的 engine.io 握手包。
+
 ## QQ 真实例（模式 B，docker.sock 直挂——最简单方案）
 Elon 2026-12-11 决定先采用最简单方案：`server` 容器挂载宿主机
 `/var/run/docker.sock`，镜像内带 docker CLI，实例管理器为每个 QQ 账号
