@@ -29,13 +29,13 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 - GET /api/qq/instances -> [instance 不含 token]
 - GET /api/qq/instances/{id} -> instance {state: provisioning|awaiting_qr|qr_scanned|needs_verify|online|degraded|offline|archived, qq_uin?, last_heartbeat_at, qr_expires_at}
 - GET /api/qq/instances/{id}/login-qrcode -> {qr_payload,expires_at,state}
-- GET /api/qq/instances/{id}/groups -> {groups:[{external_id,name,enabled}],synced,sync_timeout}（实例 online 时下发 get_group_list 并等待 echo 落库最多 5 秒，新群同一次响应可见，synced=true；超时/发送失败返回上次列表且 sync_timeout=true；未 online 时 synced=false,sync_timeout=false。mock 无 WS 时快速返回模拟群且 sync_timeout=true）
+- GET /api/qq/instances/{id}/groups -> {groups:[{external_id,name,enabled,kind:group|guild_channel}],synced,sync_timeout,guild_synced,guild_note}（实例 online 时并发下发 get_group_list 与 get_guild_list→get_guild_channel_list 并等待 echo 落库最多 5 秒，新群/新子频道同一次响应可见；频道子频道 external_id 为 `guild:{guild_id}:{channel_id}`，名称「频道名 / 子频道名」，默认未启用。**NapCat v4.18.42 的 get_guild_list 是空实现（返回 null）、无 get_guild_channel_list、且不把频道消息转成 OneBot 事件**（已查镜像内 napcat.mjs），此时 guild_synced=false 且 guild_note 说明原因，群聊同步不受影响；网关侧已按 go-cqhttp 频道扩展格式兼容解析，待能返回频道数据的实现验证）
 - PUT /api/qq/instances/{id}/groups {groups:[{external_id,name,enabled}]} -> 同上对象（保存后不等待同步，synced=false,sync_timeout=false）
 - POST /api/qq/instances/{id}/restart -> instance
 - DELETE /api/qq/instances/{id} -> {ok:true}（归档+销毁会话）
 - OneBot 反向 WS：GET /onebot/v11/ws?token=<onebot_token> （或 Authorization: Bearer token / X-Self-ID 头）
   事件：OneBot11 group message {post_type:"message",message_type:"group",group_id,user_id,message_id,raw_message,sender:{nickname,card},time}
-  私聊事件丢弃；服务端仅下发 get_login_info/get_group_list；任何发送类 action 请求（经 HTTP 网关测试端点 POST /api/qq/instances/{id}/action {action,params}）硬拒绝 403 ACTION_FORBIDDEN 并审计。
+  私聊事件丢弃；服务端仅下发 get_login_info/get_group_list/get_guild_list/get_guild_channel_list（只读）；频道消息（message_type=guild/channel 或带 guild_id+channel_id）仅白名单启用的子频道进管线，线索 platform=qq_guild；任何发送类 action 请求（经 HTTP 网关测试端点 POST /api/qq/instances/{id}/action {action,params}）硬拒绝 403 ACTION_FORBIDDEN 并审计。
 
 ## Telegram 会话（mock 驱动）
 - POST /api/telegram/sessions {phone,risk_ack,proxy?}（proxy 仅 socks5） -> {id,state:"awaiting_code",source_id}

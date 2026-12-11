@@ -1,7 +1,22 @@
 //! QQ Mode-B: OneBot v11 reverse-WS gateway + instance manager.
 //! Read-only by construction: the gateway only ever dispatches
-//! get_login_info / get_group_list; any send-class action is hard-rejected
+//! get_login_info / get_group_list / get_guild_list /
+//! get_guild_channel_list; any send-class action is hard-rejected
 //! (403 ACTION_FORBIDDEN) and audited. Private messages are dropped.
+//!
+//! QQ频道 (guild): verified against the pinned NapCat v4.18.42 image
+//! bundle (napcat.mjs inside NapCat.Shell.zip): get_guild_list and
+//! get_guild_service_profile are empty stubs (`async _handle() {}`,
+//! returnSchema Null), there is no get_guild_channel_list action, and
+//! the message parser only converts GROUP/C2C/TEMP chat types to
+//! OneBot events (guild chatType=4 is dropped inside NapCat). So with
+//! this NapCat build, guild sync returns no data and guild messages
+//! never reach this gateway. The gateway side below implements the
+//! go-cqhttp guild extension shapes tolerantly (multiple field names)
+//! so it works unchanged if a future/other OneBot implementation
+//! actually emits them; sync failures surface as a UI note + audit
+//! instead of breaking group sync. Real guild delivery is UNVERIFIED
+//! until an instance actually returns channels / a guild message.
 
 use crate::error::*;
 use crate::models::*;
@@ -21,7 +36,12 @@ pub const MOCK_GROUPS: &[(&str, &str)] = &[
     ("10002", "TikTok Shop运营群"),
     ("10003", "海外仓物流群"),
 ];
-pub const ALLOWED_ACTIONS: &[&str] = &["get_login_info", "get_group_list"];
+pub const ALLOWED_ACTIONS: &[&str] = &["get_login_info", "get_group_list",
+    "get_guild_list", "get_guild_channel_list"];
+/// Mock guild sub-channels (demo only): (guild_id, guild_name, channel_id, channel_name)
+pub const MOCK_GUILD_CHANNELS: &[(&str, &str, &str, &str)] = &[
+    ("90001", "跨境卖家频道", "91001", "求购专区"),
+];
 
 // ---------- 8-state machine ----------
 pub fn valid_transition(from: &str, to: &str) -> bool {
@@ -444,21 +464,45 @@ pub fn instance_view(inst: &QqInstance) -> serde_json::Value {
 pub async fn seed_mock_groups(state: &AppState, inst: &QqInstance) {
     upsert_groups(state, inst, MOCK_GROUPS.iter()
         .map(|(id, name)| (id.to_string(), name.to_string())).collect()).await;
+    upsert_guild_channels(state, inst, MOCK_GUILD_CHANNELS.iter()
+        .map(|(gid, gname, cid, cname)| (guild_external_id(gid, cid),
+            format!("{gname} / {cname}"))).collect()).await;
+}
+
+/// Community external_id for a guild sub-channel. Prefixed so a channel
+/// id can never collide with a numeric QQ group id in the whitelist.
+pub fn guild_external_id(guild_id: &str, channel_id: &str) -> String {
+    format!("guild:{guild_id}:{channel_id}")
+}
+pub fn is_guild_external_id(external_id: &str) -> bool {
+    external_id.starts_with("guild:")
 }
 
 pub async fn upsert_groups(state: &AppState, inst: &QqInstance, groups: Vec<(String, String)>) {
+    upsert_communities(state, inst, "group", groups).await;
+}
+pub async fn upsert_guild_channels(state: &AppState, inst: &QqInstance,
+                                   channels: Vec<(String, String)>) {
+    upsert_communities(state, inst, "guild_channel", channels).await;
+}
+
+/// Upsert whitelist candidates of one kind. New rows default disabled;
+/// existing rows keep their enabled flag (and kind), only the display
+/// name is refreshed.
+pub async fn upsert_communities(state: &AppState, inst: &QqInstance, kind: &str,
+                                items: Vec<(String, String)>) {
     let existing: Vec<Community> = list_typed(&*state.store, "communities", Some(inst.tenant_id)).await;
-    for (external_id, name) in groups {
+    for (external_id, name) in items {
         if let Some(mut c) = existing.iter()
             .find(|c| c.source_id == inst.source_id && c.external_id == external_id).cloned() {
-            if c.name != name {
+            if c.name != name && !name.is_empty() {
                 c.name = name;
                 put_typed(&*state.store, "communities", c.id, inst.tenant_id, &c).await;
             }
         } else {
             let c = Community { id: new_id(), tenant_id: inst.tenant_id,
                 source_id: inst.source_id, platform: "qq".into(), external_id, name,
-                enabled: false, created_at: now_rfc3339() };
+                enabled: false, kind: kind.into(), created_at: now_rfc3339() };
             put_typed(&*state.store, "communities", c.id, inst.tenant_id, &c).await;
         }
     }
@@ -763,6 +807,7 @@ pub async fn mark_ws_connected(state: &AppState, instance_id: Uuid) {
             touch_source(state, &inst, Some("online")).await;
             let _ = dispatch_action(state, &inst, "get_login_info", None).await;
             let _ = dispatch_action(state, &inst, "get_group_list", None).await;
+            let _ = dispatch_action(state, &inst, "get_guild_list", None).await;
             return;
         }
     }
@@ -875,6 +920,215 @@ fn extract_text(event: &serde_json::Value) -> String {
     }
 }
 
+
+// ---------- QQ guild (频道) parsing, go-cqhttp extension shapes ----------
+// Field names vary between OneBot implementations, so every lookup is
+// tolerant: ids may be numbers or strings under several key spellings.
+fn id_field(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(n) = v[*k].as_i64() { return Some(n.to_string()); }
+        if let Some(s) = v[*k].as_str() {
+            if !s.is_empty() { return Some(s.to_string()); }
+        }
+    }
+    None
+}
+fn name_field(v: &serde_json::Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = v[*k].as_str() {
+            if !s.is_empty() { return s.to_string(); }
+        }
+    }
+    String::new()
+}
+
+/// get_guild_list response data -> [(guild_id, guild_name)].
+/// go-cqhttp: [{"guild_id":"..","guild_name":"..","guild_display_id":".."}]
+pub fn parse_guild_list(data: &serde_json::Value) -> Vec<(String, String)> {
+    let Some(arr) = data.as_array() else { return Vec::new() };
+    arr.iter().filter_map(|g| {
+        let id = id_field(g, &["guild_id", "guildId", "id"])?;
+        let name = name_field(g, &["guild_name", "guildName", "name"]);
+        Some((id, name))
+    }).collect()
+}
+
+/// get_guild_channel_list response data ->
+/// [(community external_id, "频道名 / 子频道名")].
+/// go-cqhttp: [{"owner_guild_id":"..","channel_id":"..",
+///              "channel_type":1,"channel_name":".."}]
+pub fn parse_guild_channels(data: &serde_json::Value, guild_id: &str, guild_name: &str)
+    -> Vec<(String, String)>
+{
+    let Some(arr) = data.as_array() else { return Vec::new() };
+    arr.iter().filter_map(|c| {
+        let cid = id_field(c, &["channel_id", "channelId", "id"])?;
+        let gid = id_field(c, &["owner_guild_id", "guild_id", "guildId"])
+            .unwrap_or_else(|| guild_id.to_string());
+        let cname = name_field(c, &["channel_name", "channelName", "name"]);
+        let gname = {
+            let n = name_field(c, &["guild_name", "guildName"]);
+            if !n.is_empty() { n }
+            else if !guild_name.is_empty() { guild_name.to_string() }
+            else { gid.clone() }
+        };
+        let display = if cname.is_empty() { format!("{gname} / {cid}") }
+                      else { format!("{gname} / {cname}") };
+        Some((guild_external_id(&gid, &cid), display))
+    }).collect()
+}
+
+/// A guild message event's (guild_id, channel_id), if this event is one.
+/// Recognised shapes: message_type "guild"/"channel" (go-cqhttp /
+/// OneBot guild extension), or any message carrying both guild and
+/// channel ids (some implementations label it "group"). A plain
+/// private/group message has neither and returns None.
+pub fn guild_event_ids(event: &serde_json::Value) -> Option<(String, String)> {
+    let gid = id_field(event, &["guild_id", "guildId"]);
+    let cid = id_field(event, &["channel_id", "channelId"]);
+    match (gid, cid) {
+        (Some(g), Some(c)) => Some((g, c)),
+        _ => None,
+    }
+}
+pub fn is_guild_message(event: &serde_json::Value) -> bool {
+    matches!(event["message_type"].as_str(), Some("guild") | Some("channel"))
+        || guild_event_ids(event).is_some()
+}
+
+/// Outcome of one guild sync attempt, surfaced to the UI as a note when
+/// NapCat cannot provide guild data (see module docs: v4.18.42 stubs).
+#[derive(Clone, Debug)]
+pub struct GuildSyncOutcome {
+    pub ok: bool,
+    pub guilds: usize,
+    pub channels: usize,
+    pub note: Option<String>,
+}
+impl GuildSyncOutcome {
+    fn failed(note: &str) -> Self {
+        GuildSyncOutcome { ok: false, guilds: 0, channels: 0,
+            note: Some(note.to_string()) }
+    }
+}
+
+/// Waiter for one in-flight guild sync, completed by echo handlers.
+/// `remaining` is None until the guild list arrives, then counts the
+/// channel-list responses still outstanding.
+pub struct GuildSyncWaiter {
+    remaining: Option<usize>,
+    guilds: usize,
+    channels: usize,
+    note: Option<String>,
+    tx: Option<tokio::sync::oneshot::Sender<GuildSyncOutcome>>,
+}
+
+fn complete_guild_sync(state: &AppState, token: &str, outcome: GuildSyncOutcome) {
+    if token == "auto" { return; }
+    if let Some(mut w) = state.qq_guild_sync.lock().unwrap().remove(token) {
+        if let Some(tx) = w.tx.take() { let _ = tx.send(outcome); }
+    }
+}
+
+/// One channel-list echo landed (successfully or not): count it, and
+/// complete the sync when none are outstanding.
+fn guild_channel_echo_done(state: &AppState, token: &str, channels: usize,
+                           note: Option<String>) {
+    if token == "auto" { return; }
+    let done = {
+        let mut reg = state.qq_guild_sync.lock().unwrap();
+        let Some(w) = reg.get_mut(token) else { return };
+        w.channels += channels;
+        if w.note.is_none() { w.note = note; }
+        match w.remaining {
+            Some(r) if r > 1 => { w.remaining = Some(r - 1); None }
+            _ => reg.remove(token).map(|mut w| {
+                let outcome = GuildSyncOutcome { ok: w.note.is_none(),
+                    guilds: w.guilds, channels: w.channels, note: w.note.take() };
+                (w.tx.take(), outcome)
+            }),
+        }
+    };
+    if let Some((Some(tx), outcome)) = done { let _ = tx.send(outcome); }
+}
+
+
+fn echo_failed(event: &serde_json::Value) -> bool {
+    event["status"].as_str() == Some("failed")
+        || matches!(event["retcode"].as_i64(), Some(c) if c != 0)
+}
+
+/// get_guild_list echo: remember guild names, then ask for every
+/// guild's sub-channels. NapCat v4.18.42's stub returns data=null
+/// (see module docs): that completes the sync with an explanatory
+/// note and an audit entry, never an error for group sync.
+async fn handle_guild_list_echo(state: &AppState, inst: &QqInstance,
+                                token: &str, event: &serde_json::Value) {
+    let guilds = if echo_failed(event) { Vec::new() }
+                 else { parse_guild_list(&event["data"]) };
+    if guilds.is_empty() {
+        let note = "NapCat 未返回 QQ 频道列表（当前 NapCat 版本 get_guild_list 为空实现），频道同步不可用，群聊同步不受影响";
+        eprintln!("qq guild sync: instance={} no guilds returned (status={:?} retcode={:?})",
+            inst.id, event["status"].as_str(), event["retcode"].as_i64());
+        pipeline::audit(state, inst.tenant_id, None, "qq.guild_sync_unavailable",
+            serde_json::json!({"instance_id": inst.id,
+                "status": event["status"], "retcode": event["retcode"]})).await;
+        complete_guild_sync(state, token, GuildSyncOutcome::failed(note));
+        return;
+    }
+    {
+        let mut names = state.qq_guild_names.lock().unwrap();
+        for (gid, gname) in &guilds {
+            if !gname.is_empty() {
+                names.insert((inst.id, gid.clone()), gname.clone());
+            }
+        }
+    }
+    if token != "auto" {
+        let mut reg = state.qq_guild_sync.lock().unwrap();
+        if let Some(w) = reg.get_mut(token) {
+            w.guilds = guilds.len();
+            w.remaining = Some(guilds.len());
+        }
+    }
+    for (gid, _) in &guilds {
+        let echo = format!("get_guild_channel_list:{token}:{gid}:{}",
+            Uuid::new_v4().simple());
+        let dispatched = dispatch_action_with_echo(state, inst,
+            "get_guild_channel_list", None, &echo,
+            serde_json::json!({"guild_id": gid})).await
+            .map(|v| v["dispatched"].as_bool().unwrap_or(false))
+            .unwrap_or(false);
+        if !dispatched {
+            guild_channel_echo_done(state, token, 0,
+                Some("频道子频道列表请求未送达实例".into()));
+        }
+    }
+}
+
+/// get_guild_channel_list echo: upsert sub-channels as whitelist
+/// candidates (default disabled) named "频道名 / 子频道名".
+async fn handle_guild_channel_echo(state: &AppState, inst: &QqInstance,
+                                   token: &str, guild_id: &str,
+                                   event: &serde_json::Value) {
+    if echo_failed(event) || !event["data"].is_array() {
+        eprintln!("qq guild sync: instance={} guild={} channel list unavailable (status={:?} retcode={:?})",
+            inst.id, guild_id, event["status"].as_str(), event["retcode"].as_i64());
+        pipeline::audit(state, inst.tenant_id, None, "qq.guild_sync_unavailable",
+            serde_json::json!({"instance_id": inst.id, "guild_id": guild_id,
+                "status": event["status"], "retcode": event["retcode"]})).await;
+        guild_channel_echo_done(state, token, 0,
+            Some("NapCat 未返回频道子频道列表（当前版本不支持），群聊同步不受影响".into()));
+        return;
+    }
+    let guild_name = state.qq_guild_names.lock().unwrap()
+        .get(&(inst.id, guild_id.to_string())).cloned().unwrap_or_default();
+    let channels = parse_guild_channels(&event["data"], guild_id, &guild_name);
+    let n = channels.len();
+    upsert_guild_channels(state, inst, channels).await;
+    guild_channel_echo_done(state, token, n, None);
+}
+
 /// Single gateway entry point shared by the real reverse-WS handler and the
 /// DEMO_MODE mock-event endpoint (simulator).
 pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &serde_json::Value)
@@ -902,6 +1156,14 @@ pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &se
                 inst.qq_uin = Some(uid.to_string());
                 put_typed(&*state.store, "qq_instances", inst.id, inst.tenant_id, &inst).await;
             }
+        } else if let Some(token) = echo.strip_prefix("get_guild_list:") {
+            handle_guild_list_echo(state, &inst, token, event).await;
+        } else if let Some(rest) = echo.strip_prefix("get_guild_channel_list:") {
+            // echo = get_guild_channel_list:{token}:{guild_id}:{uuid}
+            let mut parts = rest.splitn(3, ':');
+            let token = parts.next().unwrap_or("auto").to_string();
+            let guild_id = parts.next().unwrap_or("").to_string();
+            handle_guild_channel_echo(state, &inst, &token, &guild_id, event).await;
         }
         // Wake any waiter (sync_group_list) only after the response has
         // been persisted above, so its follow-up read sees the new data.
@@ -941,6 +1203,7 @@ pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &se
                 // Read-only sync only (allowed actions).
                 let _ = dispatch_action(state, &inst, "get_login_info", None).await;
                 let _ = dispatch_action(state, &inst, "get_group_list", None).await;
+                let _ = dispatch_action(state, &inst, "get_guild_list", None).await;
                 return serde_json::json!({"ok": true, "reason": "online"});
             }
         }
@@ -951,21 +1214,28 @@ pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &se
     if post_type != "message" {
         return serde_json::json!({"ok": true, "reason": "ignored"});
     }
-    if event["message_type"].as_str() != Some("group") {
+    // Guild (QQ频道) messages: message_type guild/channel, or any
+    // message carrying guild_id+channel_id. Everything else that is
+    // not a group message is private chat: dropped, never stored.
+    let guild_ids = if is_guild_message(event) { guild_event_ids(event) } else { None };
+    if guild_ids.is_none() && event["message_type"].as_str() != Some("group") {
         // private chat: dropped, counted, never stored
         inst.private_dropped += 1;
         put_typed(&*state.store, "qq_instances", inst.id, inst.tenant_id, &inst).await;
         state.pipeline.bump("qq_private_dropped");
         return serde_json::json!({"ok": true, "reason": "private_dropped"});
     }
-    let group_id = event["group_id"].as_i64().map(|n| n.to_string())
-        .or_else(|| event["group_id"].as_str().map(|s| s.to_string()))
-        .unwrap_or_default();
+    let (external_id, platform) = match &guild_ids {
+        Some((gid, cid)) => (guild_external_id(gid, cid), "qq_guild"),
+        None => (event["group_id"].as_i64().map(|n| n.to_string())
+            .or_else(|| event["group_id"].as_str().map(|s| s.to_string()))
+            .unwrap_or_default(), "qq"),
+    };
     // whitelist gate: only explicitly enabled communities enter the pipeline
     let communities: Vec<Community> =
         list_typed(&*state.store, "communities", Some(inst.tenant_id)).await;
     let community = communities.iter()
-        .find(|c| c.source_id == inst.source_id && c.external_id == group_id);
+        .find(|c| c.source_id == inst.source_id && c.external_id == external_id);
     let community = match community {
         Some(c) if c.enabled => c.clone(),
         _ => {
@@ -975,13 +1245,16 @@ pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &se
             return serde_json::json!({"ok": true, "reason": "community_not_enabled"});
         }
     };
-    let author_id = event["user_id"].as_i64().map(|n| n.to_string())
-        .or_else(|| event["user_id"].as_str().map(|s| s.to_string())).unwrap_or_default();
+    // guild senders may only carry a tiny_id; group senders a user_id
+    let author_id = id_field(event, &["user_id", "tiny_id", "sender_id"])
+        .or_else(|| id_field(&event["sender"], &["user_id", "tiny_id"]))
+        .unwrap_or_default();
     let author_name = event["sender"]["card"].as_str().filter(|s| !s.is_empty())
         .or_else(|| event["sender"]["nickname"].as_str()).unwrap_or("").to_string();
     let msg = InboundMessage {
-        tenant_id: inst.tenant_id, source_id: Some(inst.source_id), platform: "qq".into(),
-        community_external_id: group_id, community_name: community.name.clone(),
+        tenant_id: inst.tenant_id, source_id: Some(inst.source_id),
+        platform: platform.into(),
+        community_external_id: external_id, community_name: community.name.clone(),
         author_external_id: author_id, author_name,
         text: extract_text(event),
         occurred_at: event["time"].as_i64().unwrap_or_else(now_ts),
@@ -1010,24 +1283,32 @@ pub async fn dispatch_action(state: &AppState, inst: &QqInstance, action: &str,
                              actor: Option<Uuid>)
     -> Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)>
 {
-    let echo = format!("{}:{}", action, Uuid::new_v4().simple());
-    dispatch_action_with_echo(state, inst, action, actor, &echo).await
+    // guild list syncs carry a token in the echo so the echo handler
+    // can complete the right waiter; auto-syncs use token "auto".
+    let echo = if action == "get_guild_list" {
+        "get_guild_list:auto".to_string()
+    } else {
+        format!("{}:{}", action, Uuid::new_v4().simple())
+    };
+    dispatch_action_with_echo(state, inst, action, actor, &echo,
+        serde_json::json!({})).await
 }
 
 /// dispatch_action with a caller-chosen echo, so the caller can register
 /// a qq_pending waiter for that echo *before* the frame goes out.
 async fn dispatch_action_with_echo(state: &AppState, inst: &QqInstance, action: &str,
-                             actor: Option<Uuid>, echo: &str)
+                             actor: Option<Uuid>, echo: &str,
+                             params: serde_json::Value)
     -> Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)>
 {
     if !ALLOWED_ACTIONS.contains(&action) {
         pipeline::audit(state, inst.tenant_id, actor, "qq.action_forbidden",
             serde_json::json!({"instance_id": inst.id, "action": action})).await;
         return Err(forbidden("ACTION_FORBIDDEN",
-            "only get_login_info/get_group_list are allowed; send actions are hard-rejected"));
+            "only get_login_info/get_group_list/get_guild_list/get_guild_channel_list are allowed; send actions are hard-rejected"));
     }
     let echo = echo.to_string();
-    let frame = serde_json::json!({"action": action, "params": {}, "echo": echo}).to_string();
+    let frame = serde_json::json!({"action": action, "params": params, "echo": echo}).to_string();
     let sent = {
         let reg = state.qq_ws.lock().unwrap();
         reg.get(&inst.id).map(|(_, tx)| tx.send(frame).is_ok()).unwrap_or(false)
@@ -1039,10 +1320,17 @@ async fn dispatch_action_with_echo(state: &AppState, inst: &QqInstance, action: 
     match action {
         "get_login_info" => Ok(serde_json::json!({"ok": true, "dispatched": false, "mock": true,
             "data": {"user_id": inst.qq_uin, "nickname": inst.name}})),
+        "get_guild_list" => Ok(serde_json::json!({"ok": true, "dispatched": false,
+            "mock": true, "data": MOCK_GUILD_CHANNELS.iter()
+                .map(|(gid, gname, _, _)| serde_json::json!(
+                    {"guild_id": gid, "guild_name": gname})).collect::<Vec<_>>() })),
+        "get_guild_channel_list" => Ok(serde_json::json!({"ok": true,
+            "dispatched": false, "mock": true, "data": []})),
         _ => {
             let communities: Vec<Community> =
                 list_typed(&*state.store, "communities", Some(inst.tenant_id)).await;
-            let groups: Vec<_> = communities.iter().filter(|c| c.source_id == inst.source_id)
+            let groups: Vec<_> = communities.iter()
+                .filter(|c| c.source_id == inst.source_id && c.kind == "group")
                 .map(|c| serde_json::json!({"group_id": c.external_id, "group_name": c.name,
                     "enabled": c.enabled})).collect();
             Ok(serde_json::json!({"ok": true, "dispatched": false, "mock": true, "data": groups}))
@@ -1077,7 +1365,8 @@ pub async fn sync_group_list(state: &AppState, inst: &QqInstance, actor: Option<
     // Register before dispatch: the response may come back immediately.
     state.qq_pending.lock().unwrap().insert(echo.clone(), tx);
     let _guard = PendingGuard { state: state.clone(), echo: echo.clone() };
-    let dispatched = dispatch_action_with_echo(state, inst, "get_group_list", actor, &echo)
+    let dispatched = dispatch_action_with_echo(state, inst, "get_group_list", actor, &echo,
+            serde_json::json!({}))
         .await
         .map(|v| v["dispatched"].as_bool().unwrap_or(false))
         .unwrap_or(false);
@@ -1092,6 +1381,47 @@ pub async fn sync_group_list(state: &AppState, inst: &QqInstance, actor: Option<
             false
         }
     }
+}
+
+
+/// Ask a live instance for its guild list (+ every guild's channels)
+/// and wait up to `timeout` for the whole chain to land. Never fails
+/// hard: NapCat builds without guild support complete with ok=false
+/// and an explanatory note (group sync is unaffected).
+pub async fn sync_guild_list(state: &AppState, inst: &QqInstance, actor: Option<Uuid>,
+                             timeout: std::time::Duration) -> GuildSyncOutcome {
+    let token = Uuid::new_v4().simple().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel::<GuildSyncOutcome>();
+    state.qq_guild_sync.lock().unwrap().insert(token.clone(), GuildSyncWaiter {
+        remaining: None, guilds: 0, channels: 0, note: None, tx: Some(tx) });
+    let echo = format!("get_guild_list:{token}");
+    let dispatched = dispatch_action_with_echo(state, inst, "get_guild_list",
+        actor, &echo, serde_json::json!({})).await
+        .map(|v| v["dispatched"].as_bool().unwrap_or(false))
+        .unwrap_or(false);
+    if !dispatched {
+        state.qq_guild_sync.lock().unwrap().remove(&token);
+        return GuildSyncOutcome::failed(
+            "实例未连接，QQ 频道未同步（群聊列表为上次同步结果）");
+    }
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(outcome)) => outcome,
+        _ => {
+            state.qq_guild_sync.lock().unwrap().remove(&token);
+            GuildSyncOutcome::failed(
+                "QQ 频道同步超时（NapCat 可能不支持频道接口），群聊同步不受影响")
+        }
+    }
+}
+
+/// Sync groups and guild channels concurrently (same timeout each).
+pub async fn sync_communities(state: &AppState, inst: &QqInstance,
+                              actor: Option<Uuid>, timeout: std::time::Duration)
+    -> (bool, GuildSyncOutcome)
+{
+    tokio::join!(
+        sync_group_list(state, inst, actor, timeout),
+        sync_guild_list(state, inst, actor, timeout))
 }
 
 // ---------- reverse WS endpoint ----------
@@ -1205,6 +1535,46 @@ mod tests {
         // non-online-expected states are not recovery's business
         assert_eq!(recovery_decision("awaiting_qr", false, 3600, Some(true), Some(false), None), Noop);
         assert_eq!(recovery_decision("archived", false, 3600, None, None, None), Noop);
+    }
+    #[test]
+    fn guild_parse_variants() {
+        // go-cqhttp shapes
+        let guilds = parse_guild_list(&serde_json::json!([
+            {"guild_id": "90001", "guild_name": "跨境卖家频道", "guild_display_id": "123"},
+            {"guildId": 90002, "name": "物流频道"},
+            {"guild_name": "无ID跳过"},
+        ]));
+        assert_eq!(guilds, vec![("90001".into(), "跨境卖家频道".into()),
+                                ("90002".into(), "物流频道".into())]);
+        // NapCat v4.18.42 stub returns null data
+        assert!(parse_guild_list(&serde_json::Value::Null).is_empty());
+        let channels = parse_guild_channels(&serde_json::json!([
+            {"owner_guild_id": "90001", "channel_id": "91001",
+             "channel_type": 1, "channel_name": "求购专区"},
+            {"channelId": 91002, "name": "公告"},
+        ]), "90001", "跨境卖家频道");
+        assert_eq!(channels, vec![
+            ("guild:90001:91001".into(), "跨境卖家频道 / 求购专区".into()),
+            ("guild:90001:91002".into(), "跨境卖家频道 / 公告".into())]);
+        assert!(is_guild_external_id("guild:90001:91001"));
+        assert!(!is_guild_external_id("10001"));
+    }
+    #[test]
+    fn guild_message_detection() {
+        assert!(is_guild_message(&serde_json::json!(
+            {"message_type": "guild", "guild_id": "1", "channel_id": "2"})));
+        assert!(is_guild_message(&serde_json::json!(
+            {"message_type": "channel", "guildId": "1", "channelId": "2"})));
+        // some implementations label guild messages "group"
+        assert!(is_guild_message(&serde_json::json!(
+            {"message_type": "group", "guild_id": "1", "channel_id": "2"})));
+        assert!(!is_guild_message(&serde_json::json!(
+            {"message_type": "private", "user_id": 42})));
+        assert!(!is_guild_message(&serde_json::json!(
+            {"message_type": "group", "group_id": 10001})));
+        assert_eq!(guild_event_ids(&serde_json::json!(
+            {"guild_id": 90001, "channel_id": 91001})),
+            Some(("90001".into(), "91001".into())));
     }
     #[test]
     fn extract_qr_variants() {

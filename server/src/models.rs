@@ -112,6 +112,8 @@ pub fn tier_of(kind: &str) -> i64 {
     match kind { "qq" | "telegram" => 2, _ => 1 }
 }
 
+fn default_community_kind() -> String { "group".into() }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Community {
     pub id: Uuid,
@@ -121,6 +123,10 @@ pub struct Community {
     pub external_id: String,
     pub name: String,
     pub enabled: bool,
+    /// group | guild_channel (QQ频道子频道) | channel; rows written
+    /// before this field existed deserialize as "group".
+    #[serde(default = "default_community_kind")]
+    pub kind: String,
     pub created_at: String,
 }
 

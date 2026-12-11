@@ -74,7 +74,7 @@ pub async fn reddit_connect(State(state): State<AppState>, Auth(c): Auth,
     // explicitly authorized subreddit -> community enabled
     let cm = Community { id: new_id(), tenant_id: c.tid, source_id: source.id,
         platform: "reddit".into(), external_id: sub.clone(), name: format!("r/{}", sub),
-        enabled: true, created_at: now_rfc3339() };
+        enabled: true, kind: "group".into(), created_at: now_rfc3339() };
     put_typed(&*state.store, "communities", cm.id, c.tid, &cm).await;
     pipeline::audit(&state, c.tid, Some(c.sub), "source.authorized",
         json!({"source_id": source.id, "kind": "reddit", "tier": 1,

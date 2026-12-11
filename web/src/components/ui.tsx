@@ -26,7 +26,7 @@ export const STATUS_LABEL: Record<string, string> = {
 export const statusTone = (s: string) => ({ new: 'blue', viewed: 'gray', replied: 'purple', connected: 'cyan', negotiating: 'orange', won: 'green', lost: 'gray', invalid: 'gray' } as any)[s] || 'gray';
 export const StatusBadge = ({ status }: { status: string }) => <Badge tone={statusTone(status)}>{STATUS_LABEL[status] || status}</Badge>;
 
-export const PLATFORM_LABEL: Record<string, string> = { qq: 'QQ', telegram: 'Telegram', discord: 'Discord', reddit: 'Reddit', manual: '手动' };
+export const PLATFORM_LABEL: Record<string, string> = { qq: 'QQ', qq_guild: 'QQ频道', telegram: 'Telegram', discord: 'Discord', reddit: 'Reddit', manual: '手动' };
 export const PlatformBadge = ({ p }: { p: string }) => <Badge tone="outline">{PLATFORM_LABEL[p] || p}</Badge>;
 
 export const connTone = (s?: string) => {

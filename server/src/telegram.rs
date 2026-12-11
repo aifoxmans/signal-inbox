@@ -695,7 +695,7 @@ pub async fn seed_mock_chats(state: &AppState, session: &TgSession) {
         let c = Community { id: new_id(), tenant_id: session.tenant_id,
             source_id: session.source_id, platform: "telegram".into(),
             external_id: external_id.to_string(), name: name.to_string(),
-            enabled: false, created_at: now_rfc3339() };
+            enabled: false, kind: "group".into(), created_at: now_rfc3339() };
         put_typed(&*state.store, "communities", c.id, session.tenant_id, &c).await;
     }
 }
@@ -813,7 +813,7 @@ pub async fn upsert_community(state: &AppState, session: &TgSession,
     let c = Community { id: new_id(), tenant_id: session.tenant_id,
         source_id: session.source_id, platform: "telegram".into(),
         external_id: external_id.to_string(), name: name.to_string(),
-        enabled: false, created_at: now_rfc3339() };
+        enabled: false, kind: "group".into(), created_at: now_rfc3339() };
     put_typed(&*state.store, "communities", c.id, c.tenant_id, &c).await;
     true
 }
@@ -830,7 +830,7 @@ mod tests {
         pipeline::seed_keywords(&state, tenant_id).await;
         let c = Community { id: new_id(), tenant_id, source_id,
             platform: "telegram".into(), external_id: "-1001001".into(),
-            name: "跨境电商卖家群".into(), enabled, created_at: now_rfc3339() };
+            name: "跨境电商卖家群".into(), enabled, kind: "group".into(), created_at: now_rfc3339() };
         put_typed(&*state.store, "communities", c.id, tenant_id, &c).await;
         let session = TgSession { id: new_id(), tenant_id, source_id,
             phone_masked: "+861****000".into(), phone_hash: String::new(),

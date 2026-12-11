@@ -17,7 +17,8 @@ export function Whitelist({ items, onChange, noun, extraNote }: {
   const visible = useMemo(
     () => !q ? items : items.filter(g =>
       String(g.name || '').toLowerCase().includes(q) ||
-      String(g.external_id || '').toLowerCase().includes(q)),
+      String(g.external_id || '').toLowerCase().includes(q) ||
+      (g.kind === 'guild_channel' && 'qq频道 频道'.includes(q))),
     [items, q]);
   const selected = items.filter(g => g.enabled).length;
   const filtering = q.length > 0;
@@ -58,6 +59,8 @@ export function Whitelist({ items, onChange, noun, extraNote }: {
                 <Switch checked={!!g.enabled} onChange={v => toggle(g, v)} />
                 <div className="grow"><b>{g.name}</b>
                   <div className="small muted mono">{g.external_id}</div></div>
+                {g.kind === 'guild_channel' && <Badge tone="purple">QQ频道</Badge>}
+                {g.kind === 'group' && <Badge tone="outline">群</Badge>}
                 <Badge tone={g.enabled ? 'green' : 'gray'}>{g.enabled ? '监听中' : '未启用'}</Badge>
               </div>
             ))}

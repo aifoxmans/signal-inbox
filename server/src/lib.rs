@@ -43,6 +43,14 @@ pub struct AppState {
     /// waiter (qq::sync_group_list). Notified by handle_onebot_event
     /// after the response has been persisted.
     pub qq_pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
+    /// in-flight QQ guild syncs keyed by sync token (qq::sync_guild_list):
+    /// completed by the get_guild_list / get_guild_channel_list echo
+    /// handlers once every channel list has landed (or failed).
+    pub qq_guild_sync: Arc<Mutex<HashMap<String, qq::GuildSyncWaiter>>>,
+    /// guild_id -> guild_name per QQ instance, remembered from the last
+    /// get_guild_list response so channel rows can be named
+    /// "频道名 / 子频道名" when the channel list arrives separately.
+    pub qq_guild_names: Arc<Mutex<HashMap<(Uuid, String), String>>>,
     /// telegram session leases: session_id -> (owner, expires_ts)
     pub tg_leases: Arc<Mutex<HashMap<Uuid, (String, i64)>>>,
     /// in-flight real TG logins (client + login token, memory only;
@@ -70,6 +78,8 @@ impl AppState {
             qq_recover_attempts: Arc::new(Mutex::new(HashMap::new())),
             tg_destroyed: Arc::new(Mutex::new(HashSet::new())),
             qq_pending: Arc::new(Mutex::new(HashMap::new())),
+            qq_guild_sync: Arc::new(Mutex::new(HashMap::new())),
+            qq_guild_names: Arc::new(Mutex::new(HashMap::new())),
             tg_leases: Arc::new(Mutex::new(HashMap::new())),
             tg_pending: Arc::new(Mutex::new(HashMap::new())),
             tg_running: Arc::new(Mutex::new(HashSet::new())),

@@ -44,7 +44,7 @@ export default function Inbox() {
           </select></div>
         <div className="field"><label>平台</label>
           <select value={platform} onChange={e => setPlatform(e.target.value)}>
-            <option value="">全部平台</option><option value="qq">QQ</option><option value="telegram">Telegram</option>
+            <option value="">全部平台</option><option value="qq">QQ</option><option value="qq_guild">QQ频道</option><option value="telegram">Telegram</option>
             <option value="discord">Discord</option><option value="reddit">Reddit</option><option value="manual">手动</option>
           </select></div>
         <div className="field"><label>最低分</label>

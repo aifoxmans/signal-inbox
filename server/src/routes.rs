@@ -284,7 +284,8 @@ pub async fn attach_proxy(state: &AppState, mut v: Value, source_id: Uuid) -> Va
 }
 pub fn community_view(cm: &Community) -> Value {
     json!({"id": cm.id, "source_id": cm.source_id, "external_id": cm.external_id,
-        "name": cm.name, "enabled": cm.enabled, "platform": cm.platform})
+        "name": cm.name, "enabled": cm.enabled, "platform": cm.platform,
+        "kind": cm.kind})
 }
 
 pub async fn list_sources(State(state): State<AppState>, Auth(c): Auth) -> Json<Value> {
@@ -438,7 +439,7 @@ pub async fn create_community(State(state): State<AppState>, Auth(c): Auth,
         |s: &Source| s.tenant_id, "source").await?;
     let cm = Community { id: new_id(), tenant_id: c.tid, source_id,
         platform: src.kind.clone(), external_id: req.external_id, name: req.name,
-        enabled: false, created_at: now_rfc3339() };
+        enabled: false, kind: "group".into(), created_at: now_rfc3339() };
     put_typed(&*state.store, "communities", cm.id, c.tid, &cm).await;
     Ok(Json(community_view(&cm)))
 }
@@ -518,20 +519,26 @@ pub async fn qq_groups(State(state): State<AppState>, Auth(c): Auth,
 /// sync_timeout=true. sync=false (after a whitelist save) never waits.
 async fn qq_groups_view(state: &AppState, tid: Uuid, actor: Option<Uuid>,
                         inst: &QqInstance, sync: bool) -> Value {
-    let (synced, sync_timeout) = if sync && inst.state == "online" {
-        let ok = qq::sync_group_list(state, inst, actor,
+    // Groups and guild sub-channels sync together; a guild failure
+    // (NapCat without guild support) only adds guild_note, it never
+    // fails the group list.
+    let (synced, sync_timeout, guild) = if sync && inst.state == "online" {
+        let (ok, guild) = qq::sync_communities(state, inst, actor,
             std::time::Duration::from_secs(5)).await;
-        (ok, !ok)
+        (ok, !ok, Some(guild))
     } else {
-        (false, false)
+        (false, false, None)
     };
     let communities: Vec<Community> = list_typed(&*state.store, "communities", Some(tid)).await;
     json!({
         "groups": communities.iter().filter(|cm| cm.source_id == inst.source_id)
             .map(|cm| json!({"external_id": cm.external_id, "name": cm.name,
-                "enabled": cm.enabled, "id": cm.id})).collect::<Vec<_>>(),
+                "enabled": cm.enabled, "id": cm.id, "kind": cm.kind}))
+            .collect::<Vec<_>>(),
         "synced": synced,
         "sync_timeout": sync_timeout,
+        "guild_synced": guild.as_ref().map(|g| g.ok).unwrap_or(false),
+        "guild_note": guild.and_then(|g| g.note),
     })
 }
 #[derive(Deserialize)]
@@ -542,6 +549,10 @@ pub async fn qq_update_groups(State(state): State<AppState>, Auth(c): Auth,
     Path(id): Path<Uuid>, Json(req): Json<GroupsReq>) -> ApiResult<Json<Value>> {
     let inst = scoped_qq(&state, id, c.tid).await?;
     qq::upsert_groups(&state, &inst, req.groups.iter()
+        .filter(|g| !qq::is_guild_external_id(&g.external_id))
+        .map(|g| (g.external_id.clone(), g.name.clone())).collect()).await;
+    qq::upsert_guild_channels(&state, &inst, req.groups.iter()
+        .filter(|g| qq::is_guild_external_id(&g.external_id))
         .map(|g| (g.external_id.clone(), g.name.clone())).collect()).await;
     let communities: Vec<Community> = list_typed(&*state.store, "communities", Some(c.tid)).await;
     for g in &req.groups {
@@ -773,7 +784,7 @@ pub async fn tg_update_chats(State(state): State<AppState>, Auth(c): Auth,
         } else {
             let cm = Community { id: new_id(), tenant_id: c.tid, source_id: s.source_id,
                 platform: "telegram".into(), external_id: g.external_id.clone(),
-                name: g.name.clone(), enabled: g.enabled, created_at: now_rfc3339() };
+                name: g.name.clone(), enabled: g.enabled, kind: "group".into(), created_at: now_rfc3339() };
             put_typed(&*state.store, "communities", cm.id, c.tid, &cm).await;
         }
     }

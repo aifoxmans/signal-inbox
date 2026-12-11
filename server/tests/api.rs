@@ -59,8 +59,12 @@ async fn qq_setup(app: &Router, token: &str) -> String {
     assert_eq!(resp["synced"], false, "{}", resp);
     assert_eq!(resp["sync_timeout"], true, "{}", resp);
     let groups = resp["groups"].as_array().unwrap();
-    assert_eq!(groups.len(), 3);
+    // 3 mock groups + 1 mock guild sub-channel, all default disabled
+    assert_eq!(groups.len(), 4, "{}", resp);
     assert!(groups.iter().all(|g| g["enabled"] == false));
+    assert_eq!(groups.iter().filter(|g| g["kind"] == "guild_channel").count(), 1);
+    assert_eq!(resp["guild_synced"], false);
+    assert!(resp["guild_note"].as_str().is_some(), "{}", resp);
     let groups: Vec<Value> = groups.iter().map(|g| json!({
         "external_id": g["external_id"], "name": g["name"],
         "enabled": g["external_id"] == "10001"})).collect();
@@ -739,7 +743,7 @@ async fn qq_archived_instance_purge_keeps_leads() {
         Some(&token), None).await;
     assert_eq!(s, StatusCode::OK, "{}", v);
     assert_eq!(v["purged"], true);
-    assert_eq!(v["communities_deleted"], 3);
+    assert_eq!(v["communities_deleted"], 4); // 3 mock groups + 1 mock guild channel
     assert_eq!(v["leads_kept_unlinked"], 1);
 
     // instance/source/communities gone, lead kept unlinked, audit written
@@ -779,20 +783,36 @@ async fn qq_groups_waits_for_echo_and_returns_new_group() {
     let req = tokio::spawn(async move {
         call(&app2, "GET", &uri, Some(&token2), None).await
     });
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-        .await.expect("dispatch frame").expect("channel open");
-    let frame: Value = serde_json::from_str(&frame).unwrap();
-    assert_eq!(frame["action"], "get_group_list", "{}", frame);
-    let echo = frame["echo"].as_str().unwrap().to_string();
-    // waiter was registered before dispatch (no response-first race)
-    assert!(state.qq_pending.lock().unwrap().contains_key(&echo));
-
-    // NapCat answers with a brand-new group 20001
-    let out = signal_inbox::qq::handle_onebot_event(&state, inst_id, &json!({
-        "status": "ok", "retcode": 0, "echo": echo,
-        "data": [{"group_id": 20001, "group_name": "刚加入的新群"}],
-    })).await;
-    assert_eq!(out["reason"], "action_response");
+    // group + guild sync dispatch concurrently; answer both frames.
+    // Guild answer mimics NapCat v4.18.42's stub: data=null.
+    let mut answered_group = false;
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await.expect("dispatch frame").expect("channel open");
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        let echo = frame["echo"].as_str().unwrap().to_string();
+        match frame["action"].as_str().unwrap() {
+            "get_group_list" => {
+                answered_group = true;
+                // waiter registered before dispatch (no response-first race)
+                assert!(state.qq_pending.lock().unwrap().contains_key(&echo));
+                // NapCat answers with a brand-new group 20001
+                let out = signal_inbox::qq::handle_onebot_event(&state, inst_id, &json!({
+                    "status": "ok", "retcode": 0, "echo": echo,
+                    "data": [{"group_id": 20001, "group_name": "刚加入的新群"}],
+                })).await;
+                assert_eq!(out["reason"], "action_response");
+            }
+            "get_guild_list" => {
+                let out = signal_inbox::qq::handle_onebot_event(&state, inst_id, &json!({
+                    "status": "ok", "retcode": 0, "echo": echo, "data": null,
+                })).await;
+                assert_eq!(out["reason"], "action_response");
+            }
+            other => panic!("unexpected action {}", other),
+        }
+    }
+    assert!(answered_group);
 
     let (s, resp) = tokio::time::timeout(std::time::Duration::from_secs(5), req)
         .await.expect("GET must not hang").unwrap();
@@ -804,7 +824,123 @@ async fn qq_groups_waits_for_echo_and_returns_new_group() {
         .expect("new group in same response");
     assert_eq!(new["name"], "刚加入的新群");
     assert_eq!(new["enabled"], false); // new groups default to not listening
+    // guild stub -> note surfaced, group sync unaffected
+    assert_eq!(resp["guild_synced"], false, "{}", resp);
+    assert!(resp["guild_note"].as_str().unwrap().contains("频道"), "{}", resp);
     assert!(state.qq_pending.lock().unwrap().is_empty());
+    assert!(state.qq_guild_sync.lock().unwrap().is_empty());
+}
+
+/// QQ guild sync chain: get_guild_list -> get_guild_channel_list per
+/// guild -> sub-channels land as guild_channel whitelist candidates
+/// (default disabled) in the SAME GET response.
+#[tokio::test]
+async fn qq_guild_sync_echo_chain_lands_channels() {
+    let (app, state) = test_app();
+    let token = register(&app, "guildsync@test.com").await;
+    let id = qq_setup(&app, &token).await;
+    let inst_id: uuid::Uuid = id.parse().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    state.qq_ws.lock().unwrap().insert(inst_id, (1, tx));
+
+    let (app2, token2, uri) = (app.clone(), token.clone(),
+        format!("/api/qq/instances/{}/groups", id));
+    let req = tokio::spawn(async move {
+        call(&app2, "GET", &uri, Some(&token2), None).await
+    });
+    // answer frames until the channel list has been answered
+    let mut answered_channels = false;
+    for _ in 0..3 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await.expect("dispatch frame").expect("channel open");
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        let echo = frame["echo"].as_str().unwrap().to_string();
+        match frame["action"].as_str().unwrap() {
+            "get_group_list" => {
+                signal_inbox::qq::handle_onebot_event(&state, inst_id, &json!({
+                    "status": "ok", "retcode": 0, "echo": echo,
+                    "data": [{"group_id": 10001, "group_name": "跨境卖家交流群"}],
+                })).await;
+            }
+            "get_guild_list" => {
+                signal_inbox::qq::handle_onebot_event(&state, inst_id, &json!({
+                    "status": "ok", "retcode": 0, "echo": echo,
+                    "data": [{"guild_id": "70001", "guild_name": "卖家频道",
+                              "guild_display_id": "55"}],
+                })).await;
+            }
+            "get_guild_channel_list" => {
+                assert_eq!(frame["params"]["guild_id"], "70001", "{}", frame);
+                answered_channels = true;
+                signal_inbox::qq::handle_onebot_event(&state, inst_id, &json!({
+                    "status": "ok", "retcode": 0, "echo": echo,
+                    "data": [
+                        {"owner_guild_id": "70001", "channel_id": "71001",
+                         "channel_type": 1, "channel_name": "求购专区"},
+                        {"owner_guild_id": "70001", "channel_id": "71002",
+                         "channel_type": 1, "channel_name": "闲聊"}],
+                })).await;
+            }
+            other => panic!("unexpected action {}", other),
+        }
+    }
+    assert!(answered_channels);
+    let (s, resp) = tokio::time::timeout(std::time::Duration::from_secs(5), req)
+        .await.expect("GET must not hang").unwrap();
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(resp["guild_synced"], true, "{}", resp);
+    assert!(resp["guild_note"].is_null(), "{}", resp);
+    let ch = resp["groups"].as_array().unwrap().iter()
+        .find(|g| g["external_id"] == "guild:70001:71001")
+        .expect("guild channel in same response");
+    assert_eq!(ch["kind"], "guild_channel");
+    assert_eq!(ch["name"], "卖家频道 / 求购专区");
+    assert_eq!(ch["enabled"], false);
+    assert!(state.qq_guild_sync.lock().unwrap().is_empty());
+}
+
+/// Guild message gating: disabled sub-channel dropped; enabled one
+/// enters the same pipeline and the lead platform is qq_guild.
+#[tokio::test]
+async fn qq_guild_message_gating_and_lead_platform() {
+    let (app, state) = test_app();
+    let token = register(&app, "guildmsg@test.com").await;
+    let id = qq_setup(&app, &token).await;
+    let guild_event = |channel: &str, msg_id: i64| json!({
+        "post_type": "message", "message_type": "guild",
+        "guild_id": "90001", "channel_id": channel,
+        "user_id": 4242, "message_id": msg_id,
+        "raw_message": "求推荐靠谱的海外仓，多少钱？急着发货",
+        "sender": {"nickname": "频道卖家", "card": ""}, "time": 1799999999});
+
+    // mock guild channel guild:90001:91001 exists but is disabled
+    let (_, v) = call(&app, "POST", &format!("/api/qq/instances/{}/mock-event", id),
+        Some(&token), Some(json!({"event": guild_event("91001", 1)}))).await;
+    assert_eq!(v["reason"], "community_not_enabled", "{}", v);
+
+    // enable it via whitelist save (kind preserved through the save)
+    let (_, resp) = call(&app, "GET", &format!("/api/qq/instances/{}/groups", id),
+        Some(&token), None).await;
+    let groups: Vec<Value> = resp["groups"].as_array().unwrap().iter().map(|g| json!({
+        "external_id": g["external_id"], "name": g["name"],
+        "enabled": g["external_id"] == "guild:90001:91001"})).collect();
+    let (s, resp) = call(&app, "PUT", &format!("/api/qq/instances/{}/groups", id),
+        Some(&token), Some(json!({"groups": groups}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let ch = resp["groups"].as_array().unwrap().iter()
+        .find(|g| g["external_id"] == "guild:90001:91001").unwrap();
+    assert_eq!(ch["kind"], "guild_channel");
+    assert_eq!(ch["enabled"], true);
+
+    let (_, v) = call(&app, "POST", &format!("/api/qq/instances/{}/mock-event", id),
+        Some(&token), Some(json!({"event": guild_event("91001", 2)}))).await;
+    assert_eq!(v["reason"], "queued", "{}", v);
+    signal_inbox::pipeline::process_pending(&state).await;
+    let (_, leads) = call(&app, "GET", "/api/leads?platform=qq_guild",
+        Some(&token), None).await;
+    assert_eq!(leads["total"], 1, "{}", leads);
+    assert_eq!(leads["items"][0]["platform"], "qq_guild");
+    assert_eq!(leads["items"][0]["community_name"], "跨境卖家频道 / 求购专区");
 }
 
 /// sync_group_list timeout / send-failure: returns false promptly and

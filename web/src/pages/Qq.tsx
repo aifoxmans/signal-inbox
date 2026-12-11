@@ -24,10 +24,10 @@ export default function Qq() {
 
   return (
     <div>
-      <PageHead title="QQ 实例" desc="模式 B 平台托管 · 只读监听白名单群 · 不自动发消息">
+      <PageHead title="QQ 实例" desc="模式 B 平台托管 · 只读监听白名单群与 QQ 频道子频道 · 不自动发消息">
         <button className="btn" onClick={reload}>↻ 刷新</button>
       </PageHead>
-      <div className="alert warn">账号风险提示：QQ 个人账号接入存在被限制/封禁风险。系统仅只读监听你勾选的白名单群，发送类操作被服务端硬拦截。建议使用小号并控制监听群数量。</div>
+      <div className="alert warn">账号风险提示：QQ 个人账号接入存在被限制/封禁风险。系统仅只读监听你勾选的白名单群/频道子频道，发送类操作被服务端硬拦截。建议使用小号并控制监听群数量。</div>
       <div className="card mb"><h3>创建实例</h3>
         <div className="toolbar" style={{ marginBottom: 0 }}>
           <div className="field wide"><label>实例名称（可选）</label>
@@ -43,7 +43,7 @@ export default function Qq() {
 
       {loading ? <div className="card"><Loading /></div>
         : error ? <div className="card"><ErrorBox msg={error} onRetry={reload} /></div>
-        : !data?.length ? <div className="card"><Empty text="暂无 QQ 实例" hint="创建后扫码登录，再勾选要监听的群白名单" /></div>
+        : !data?.length ? <div className="card"><Empty text="暂无 QQ 实例" hint="创建后扫码登录，再勾选要监听的群/频道白名单" /></div>
         : data.map(inst => (
           <div key={inst.id} className="card mb">
             <div className="row" style={{ justifyContent: 'space-between' }}>
@@ -52,7 +52,7 @@ export default function Qq() {
                 <ProxyBadge proxy={inst.proxy} />
                 <span className="muted small">心跳 {fmtTime(inst.last_heartbeat_at)}</span></div>
               <div className="btn-row">
-                <button className="btn sm" onClick={() => setSelId(selId === inst.id ? null : inst.id)}>{selId === inst.id ? '收起' : '登录 / 群白名单'}</button>
+                <button className="btn sm" onClick={() => setSelId(selId === inst.id ? null : inst.id)}>{selId === inst.id ? '收起' : '登录 / 白名单'}</button>
                 {inst.state !== 'archived' && <>
                   <button className="btn sm" onClick={async () => {
                     try { await api.post(`/api/qq/instances/${inst.id}/restart`); toast('已请求重启', 'ok'); reload(); } catch (e) { showError(e); }
@@ -85,6 +85,7 @@ export default function Qq() {
 function InstanceDetail({ id, onStateChange }: { id: string; onStateChange: () => void }) {
   const [inst, setInst] = useState<any>(null); const [qr, setQr] = useState<any>(null);
   const [groups, setGroups] = useState<any[]>([]); const [gLoading, setGLoading] = useState(false);
+  const [guildNote, setGuildNote] = useState('');
   const [busy, setBusy] = useState(''); const timer = useRef<any>(null);
 
   const poll = async () => {
@@ -109,6 +110,7 @@ function InstanceDetail({ id, onStateChange }: { id: string; onStateChange: () =
     try {
       const r = await api.get(`/api/qq/instances/${id}/groups`);
       setGroups(Array.isArray(r) ? r : (r.groups ?? []));
+      setGuildNote(r?.guild_note ?? '');
       if (r?.sync_timeout) toast('同步超时，显示的是上次列表，可重试', 'err');
     } catch (e) { showError(e); } finally { gLoadingRef.current = false; setGLoading(false); }
   };
@@ -119,7 +121,7 @@ function InstanceDetail({ id, onStateChange }: { id: string; onStateChange: () =
     try {
       const r = await api.put(`/api/qq/instances/${id}/groups`, { groups: groups.map(g => ({ external_id: g.external_id, name: g.name, enabled: !!g.enabled })) });
       if (Array.isArray(r?.groups)) setGroups(r.groups);
-      toast(`白名单已保存（监听 ${groups.filter(g => g.enabled).length} 个群）`, 'ok');
+      toast(`白名单已保存（监听 ${groups.filter(g => g.enabled).length} 个群/子频道）`, 'ok');
     } catch (e) { showError(e); } finally { setBusy(''); }
   };
 
@@ -137,7 +139,7 @@ function InstanceDetail({ id, onStateChange }: { id: string; onStateChange: () =
           <h3 style={{ marginTop: 0 }}>扫码登录</h3>
           <div className="row mb"><span className="muted small">当前状态</span><ConnBadge s={state} />
             {inst?.qr_expires_at && <span className="muted small">二维码过期 {fmtTime(inst.qr_expires_at)}</span>}</div>
-          {state === 'online' ? <div className="alert info">已在线{inst.qq_uin ? `（QQ ${inst.qq_uin}）` : ''}，可勾选右侧群白名单开始监听。</div>
+          {state === 'online' ? <div className="alert info">已在线{inst.qq_uin ? `（QQ ${inst.qq_uin}）` : ''}，可勾选右侧群/频道白名单开始监听。</div>
             : (
               <>
                 <div className="qr-box">
@@ -163,16 +165,17 @@ function InstanceDetail({ id, onStateChange }: { id: string; onStateChange: () =
         </div>
         <div>
           <div className="row" style={{ justifyContent: 'space-between' }}>
-            <h3 style={{ marginTop: 0 }}>群白名单</h3>
-            <button className="btn sm" disabled={gLoading} onClick={loadGroups}>{gLoading ? '同步中…' : '同步群列表'}</button>
+            <h3 style={{ marginTop: 0 }}>群 / 频道白名单</h3>
+            <button className="btn sm" disabled={gLoading} onClick={loadGroups}>{gLoading ? '同步中…' : '同步群/频道列表'}</button>
           </div>
-          {gLoading && groups.length === 0 ? <Loading text="向实例请求群列表…" />
+          {gLoading && groups.length === 0 ? <Loading text="向实例请求群/频道列表…" />
             : groups.length === 0 ? <>
-                <div className="small muted mb">新群默认关闭：打开开关并保存后才监听，未启用的群消息直接丢弃。</div>
-                <Empty text="暂无群列表" hint={state === 'online' ? '点击「同步群列表」' : '登录在线后可同步群列表'} />
+                <div className="small muted mb">新群/子频道默认关闭：打开开关并保存后才监听，未启用的消息直接丢弃。</div>
+                <Empty text="暂无群/频道列表" hint={state === 'online' ? '点击「同步群/频道列表」' : '登录在线后可同步列表'} />
               </>
             : <>
-                <Whitelist items={groups} onChange={setGroups} noun="群" />
+                {guildNote && <div className="alert warn mb">{guildNote}</div>}
+                <Whitelist items={groups} onChange={setGroups} noun="群/子频道" />
                 <button className="btn primary mt" disabled={busy === 'save'} onClick={saveGroups}>
                   {busy === 'save' ? '保存中…' : `保存白名单（已选 ${groups.filter(g => g.enabled).length}/共 ${groups.length}）`}</button>
               </>}
