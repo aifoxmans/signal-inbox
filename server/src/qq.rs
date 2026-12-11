@@ -106,6 +106,63 @@ pub fn webui_config_json(token: &str) -> String {
     serde_json::json!({"host": "0.0.0.0", "port": 6099, "token": token,
         "loginRate": 3}).to_string()
 }
+
+/// o3Hook + anti-detection (bypass) config, verified against the pinned
+/// NapCat v4.18.42 bundle (napcat.mjs): at startup NapCat reads ONLY the
+/// global `napcat.json` in its config dir — `o3HookMode === 1` enables
+/// o3Hook and `bypass` is passed to `enableAllBypasses` (keys hook /
+/// window / module / process / container / js). The WebUI system-config
+/// page instead reads/writes `napcat_<uin>.json` (falling back to the
+/// global file only when the per-uin file does not exist), so writing
+/// just one of the two leaves the other showing/applying defaults —
+/// both files are always written with the same values. `packetBackend`
+/// stays "auto" (the schema default). Config is read at container
+/// start only: it takes effect on instance create / restart / recreate,
+/// never by restarting a healthy online instance just for this.
+pub const BYPASS_KEYS: &[&str] =
+    &["hook", "window", "module", "process", "container", "js"];
+
+/// Merge the anti-detection settings into an existing napcat.json body,
+/// preserving every unrelated field (including unknown bypass keys).
+/// Missing / unparseable / non-object input starts from an empty object
+/// (NapCat itself falls back to schema defaults on a bad file).
+pub fn merge_napcat_config(existing: Option<&str>) -> String {
+    let mut obj = existing
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("o3HookMode".into(), serde_json::json!(1));
+    obj.insert("packetBackend".into(), serde_json::json!("auto"));
+    let mut bypass = obj.get("bypass")
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    for key in BYPASS_KEYS {
+        bypass.insert(key.to_string(), serde_json::json!(true));
+    }
+    obj.insert("bypass".into(), serde_json::Value::Object(bypass));
+    serde_json::Value::Object(obj).to_string()
+}
+
+/// Config files that must carry the anti-detection settings: always the
+/// global file, plus the per-uin file once the QQ number is known.
+/// A non-numeric uin is ignored (never interpolated into a filename).
+pub fn napcat_config_filenames(uin: Option<&str>) -> Vec<String> {
+    let mut files = vec!["napcat.json".to_string()];
+    if let Some(u) = uin.filter(|u| !u.is_empty()
+        && u.chars().all(|c| c.is_ascii_digit())) {
+        files.push(format!("napcat_{u}.json"));
+    }
+    files
+}
+
+/// Read-only anti-detection status for API/UI display. The settings are
+/// written on every create/restart/recreate (and post-login), so a
+/// stock instance picks them up on its next restart; the UI labels it
+/// as such instead of claiming a live container already runs them.
+pub fn anti_detect_view() -> serde_json::Value {
+    serde_json::json!({"o3_hook": true, "bypass": true,
+        "packet_backend": "auto", "applies_on": "create_or_restart"})
+}
 pub fn container_name(inst: &QqInstance) -> String {
     format!("signal-qq-{}", inst.id.simple())
 }
@@ -286,23 +343,93 @@ pub async fn purge_instance(inst: &QqInstance) -> Result<(), String> {
         MockDriver.purge(inst).await
     }
 }
-/// Seed the config volume (webui.json + generic onebot11.json) using the
-/// NapCat image itself as a one-shot helper; file contents travel via env
-/// vars so no shell quoting of tokens/URLs is involved.
-async fn seed_config_volume(config: &crate::config::Config, inst: &QqInstance,
-                            onebot_token: &str) -> Result<(), String> {
-    let script = "mkdir -p /app/napcat/config && \
-        printf '%s' \"$SIGNAL_WEBUI_JSON\" > /app/napcat/config/webui.json && \
-        printf '%s' \"$SIGNAL_ONEBOT_JSON\" > /app/napcat/config/onebot11.json";
-    let args = vec![
-        "run".into(), "--rm".into(), "--entrypoint".into(), "sh".into(),
+/// Read files from the instance config volume via a one-shot helper
+/// container (the NapCat image itself; python3 is present in it).
+/// Returns filename -> contents (None = file does not exist yet).
+async fn read_config_volume_files(config: &crate::config::Config, inst: &QqInstance,
+                                  filenames: &[String])
+    -> Result<std::collections::HashMap<String, Option<String>>, String>
+{
+    let script = "import json,os,sys\n\
+        out={}\n\
+        for f in sys.argv[1:]:\n\
+        \x20   try: out[f]=open(os.path.join('/app/napcat/config',f),encoding='utf-8').read()\n\
+        \x20   except Exception: out[f]=None\n\
+        print(json.dumps(out))";
+    let mut args = vec![
+        "run".into(), "--rm".into(), "--entrypoint".into(), "python3".into(),
         "-v".into(), format!("{}:/app/napcat/config", config_volume(inst)),
-        "-e".into(), format!("SIGNAL_WEBUI_JSON={}", webui_config_json(&inst.webui_token)),
-        "-e".into(), format!("SIGNAL_ONEBOT_JSON={}",
-            onebot11_config_json(&onebot_ws_url(config, onebot_token), onebot_token)),
         config.napcat_image.clone(), "-c".into(), script.into(),
     ];
+    args.extend(filenames.iter().cloned());
+    let out = docker_cmd(&args).await?;
+    let v: serde_json::Value = serde_json::from_str(out.trim())
+        .map_err(|e| format!("config volume read: bad helper output: {e}"))?;
+    Ok(filenames.iter().map(|f| (f.clone(),
+        v.get(f).and_then(|c| c.as_str().map(|s| s.to_string())))).collect())
+}
+
+/// Write files into the instance config volume via a one-shot helper
+/// container; contents travel via env vars so no shell quoting of
+/// tokens/URLs/JSON is involved. Filenames are ours (fixed names or
+/// digits-only uin), never user input.
+async fn write_config_volume_files(config: &crate::config::Config, inst: &QqInstance,
+                                   files: &[(String, String)]) -> Result<(), String> {
+    let script = "import os,sys\n\
+        os.makedirs('/app/napcat/config',exist_ok=True)\n\
+        for i,f in enumerate(sys.argv[1:]):\n\
+        \x20   open(os.path.join('/app/napcat/config',f),'w',encoding='utf-8')\
+        .write(os.environ['SIGNAL_FILE_%d'%i])";
+    let mut args = vec![
+        "run".into(), "--rm".into(), "--entrypoint".into(), "python3".into(),
+        "-v".into(), format!("{}:/app/napcat/config", config_volume(inst)),
+    ];
+    for (i, (_, content)) in files.iter().enumerate() {
+        args.push("-e".into());
+        args.push(format!("SIGNAL_FILE_{i}={content}"));
+    }
+    args.push(config.napcat_image.clone());
+    args.push("-c".into());
+    args.push(script.into());
+    args.extend(files.iter().map(|(f, _)| f.clone()));
     docker_cmd(&args).await.map(|_| ())
+}
+
+/// Ensure o3Hook + bypass are written into BOTH napcat.json and (once
+/// known) napcat_<uin>.json in the config volume, merging with whatever
+/// is already there. Takes effect at the next container start; callers
+/// invoke this only on create / restart / recreate / post-login-restart
+/// / recovery start-or-restart paths, never against a healthy online
+/// instance on its own.
+pub async fn apply_napcat_anti_detect(config: &crate::config::Config,
+                                      inst: &QqInstance,
+                                      uin: Option<&str>) -> Result<(), String> {
+    let filenames = napcat_config_filenames(uin.or(inst.qq_uin.as_deref()));
+    let existing = read_config_volume_files(config, inst, &filenames).await?;
+    let files: Vec<(String, String)> = filenames.iter().map(|f| {
+        let cur = existing.get(f).and_then(|c| c.as_deref());
+        (f.clone(), merge_napcat_config(cur))
+    }).collect();
+    write_config_volume_files(config, inst, &files).await
+}
+
+/// Seed the config volume (webui.json + generic onebot11.json +
+/// napcat.json[/napcat_<uin>.json] with o3Hook/bypass merged in) using
+/// the NapCat image itself as a one-shot helper.
+async fn seed_config_volume(config: &crate::config::Config, inst: &QqInstance,
+                            onebot_token: &str) -> Result<(), String> {
+    let napcat_files = napcat_config_filenames(inst.qq_uin.as_deref());
+    let existing = read_config_volume_files(config, inst, &napcat_files).await?;
+    let mut files: Vec<(String, String)> = vec![
+        ("webui.json".into(), webui_config_json(&inst.webui_token)),
+        ("onebot11.json".into(), onebot11_config_json(
+            &onebot_ws_url(config, onebot_token), onebot_token)),
+    ];
+    for f in &napcat_files {
+        let cur = existing.get(f).and_then(|c| c.as_deref());
+        files.push((f.clone(), merge_napcat_config(cur)));
+    }
+    write_config_volume_files(config, inst, &files).await
 }
 #[async_trait::async_trait]
 impl InstanceDriver for DockerDriver {
@@ -457,6 +584,7 @@ pub fn instance_view(inst: &QqInstance) -> serde_json::Value {
     if let Some(o) = v.as_object_mut() {
         o.remove("onebot_token_hash");
         o.remove("webui_token");
+        o.insert("anti_detect".into(), anti_detect_view());
     }
     v
 }
@@ -649,7 +777,14 @@ async fn inject_onebot_config_and_restart(state: &AppState, inst: &QqInstance, u
          > /app/napcat/config/onebot11_{uin}.json");
     docker_cmd(&["exec".into(), "-e".into(), format!("SIGNAL_ONEBOT_JSON={cfg}"),
         container_name(inst), "sh".into(), "-c".into(), script]).await?;
-    docker_cmd(&["restart".into(), container_name(inst)]).await.map(|_| ())
+    // The uin is known now: also write napcat_<uin>.json (and refresh
+    // the global file) so WebUI system config and startup config agree
+    // on o3Hook/bypass. The restart below is already happening for the
+    // onebot config, so this costs no extra bounce; a failure here is
+    // reported but must not block the restart that picks up onebot.
+    let anti = apply_napcat_anti_detect(&state.config, inst, Some(uin)).await;
+    docker_cmd(&["restart".into(), container_name(inst)]).await?;
+    anti.map_err(|e| format!("o3Hook/反检测配置写入失败: {e}"))
 }
 
 /// One poll pass over docker instances awaiting login. Called every ~10s
@@ -869,6 +1004,21 @@ pub async fn recover_docker_instances(state: &AppState) {
                                        running, login, since_attempt);
         if action == RecoveryAction::Noop { continue; }
         state.qq_recover_attempts.lock().unwrap().insert(inst.id, now_ts());
+        // A start/restart is already happening for recovery, so this is
+        // the moment to (re)write o3Hook/bypass into both napcat config
+        // files — a stock instance created before this feature picks it
+        // up here without ever bouncing a healthy online instance.
+        // Recreate goes through provision/seed, which already merges.
+        // Failure is audited but never blocks the recovery itself.
+        if matches!(action, RecoveryAction::StartContainer
+            | RecoveryAction::RestartContainer) {
+            if let Err(e) = apply_napcat_anti_detect(
+                &state.config, &inst, None).await {
+                pipeline::audit(state, inst.tenant_id, None,
+                    "qq.anti_detect_apply_failed",
+                    serde_json::json!({"instance_id": inst.id, "error": e})).await;
+            }
+        }
         let result: Result<(), String> = match action {
             RecoveryAction::RecreateContainer => {
                 let driver = DockerDriver;
@@ -1660,6 +1810,69 @@ mod tests {
         let mut same = cfg.clone();
         same.qq_proxy_network = Some(same.qq_docker_network.clone());
         assert!(proxy_network_connect_args(&same, &inst, Some(&named)).is_none());
+    }
+    #[test]
+    fn napcat_config_merge_enables_o3hook_and_bypass() {
+        // fresh file (does not exist yet)
+        let v: serde_json::Value =
+            serde_json::from_str(&merge_napcat_config(None)).unwrap();
+        assert_eq!(v["o3HookMode"], 1);
+        assert_eq!(v["packetBackend"], "auto");
+        for k in BYPASS_KEYS {
+            assert_eq!(v["bypass"][k], true, "bypass.{k}");
+        }
+        // existing file: unrelated + unknown fields preserved, our
+        // keys forced on even if previously off
+        let existing = r#"{"consoleLog":false,"fileLogLevel":"info",
+            "packetServer":"example:1234","o3HookMode":0,
+            "packetBackend":"disable","futureField":{"x":1},
+            "bypass":{"hook":false,"futureBypass":true}}"#;
+        let v: serde_json::Value =
+            serde_json::from_str(&merge_napcat_config(Some(existing))).unwrap();
+        assert_eq!(v["consoleLog"], false);
+        assert_eq!(v["fileLogLevel"], "info");
+        assert_eq!(v["packetServer"], "example:1234");
+        assert_eq!(v["futureField"]["x"], 1);
+        assert_eq!(v["bypass"]["futureBypass"], true);
+        assert_eq!(v["o3HookMode"], 1);
+        assert_eq!(v["packetBackend"], "auto");
+        for k in BYPASS_KEYS {
+            assert_eq!(v["bypass"][k], true, "bypass.{k}");
+        }
+        // unparseable / non-object input falls back to a clean object
+        for bad in ["not json", "[1,2]", "\"str\"", ""] {
+            let v: serde_json::Value =
+                serde_json::from_str(&merge_napcat_config(Some(bad))).unwrap();
+            assert_eq!(v["o3HookMode"], 1, "input {bad:?}");
+            assert_eq!(v["bypass"]["js"], true, "input {bad:?}");
+        }
+        // idempotent
+        let once = merge_napcat_config(Some(existing));
+        assert_eq!(merge_napcat_config(Some(&once)), once);
+    }
+    #[test]
+    fn napcat_config_both_files_consistent() {
+        // global + per-uin files are merged independently (each keeps
+        // its own unrelated fields) but the anti-detection values —
+        // the part startup and WebUI must agree on — are identical.
+        let global = merge_napcat_config(Some(
+            r#"{"consoleLogLevel":"info"}"#));
+        let per_uin = merge_napcat_config(Some(
+            r#"{"consoleLogLevel":"debug","o3HookMode":0}"#));
+        let g: serde_json::Value = serde_json::from_str(&global).unwrap();
+        let p: serde_json::Value = serde_json::from_str(&per_uin).unwrap();
+        for key in ["o3HookMode", "packetBackend", "bypass"] {
+            assert_eq!(g[key], p[key], "{key} must agree across files");
+        }
+        assert_eq!(g["consoleLogLevel"], "info");
+        assert_eq!(p["consoleLogLevel"], "debug");
+        // filenames: global always, per-uin only for a numeric uin
+        assert_eq!(napcat_config_filenames(None), ["napcat.json"]);
+        assert_eq!(napcat_config_filenames(Some("10001")),
+            ["napcat.json", "napcat_10001.json"]);
+        assert_eq!(napcat_config_filenames(Some("../evil")),
+            ["napcat.json"]);
+        assert_eq!(napcat_config_filenames(Some("")), ["napcat.json"]);
     }
 
 }

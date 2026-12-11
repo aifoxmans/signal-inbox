@@ -358,6 +358,7 @@ pub async fn build_channels(state: &AppState, tid: Uuid) -> Vec<Value> {
             "last_message_at": src.and_then(|s| s.last_message_at.clone()),
             "last_error": i.last_error,
             "proxy": src.map(|s| proxy::view(&s.config)).unwrap_or(Value::Null),
+            "anti_detect": qq::anti_detect_view(),
             "communities_total": total, "communities_enabled": enabled,
             "leads_today": today, "driver": i.driver, "created_at": i.created_at}));
     }

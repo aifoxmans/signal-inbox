@@ -62,6 +62,8 @@ function ChannelCard({ c, reload, open }: { c: any; reload: () => void; open: (c
         <span>心跳 <b>{fmtTime(c.last_heartbeat_at)}</b></span>
         <span>最近消息 <b>{fmtTime(c.last_message_at)}</b></span>
         <span><ProxyBadge proxy={c.proxy} /></span>
+        {c.kind === 'qq' && c.anti_detect && <span title="o3HookMode=1、反检测 bypass 全部开启、packetBackend=auto；随实例创建/重启写入 NapCat 配置，存量实例点「重启」后生效，可在 NapCat WebUI 系统配置核对">
+          <Badge tone="green">o3Hook · 反检测 已开启</Badge></span>}
       </div>
       {c.last_error && <div className="small" style={{ color: '#b91c1c', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={c.last_error}>{c.last_error}</div>}
       <div className="channel-actions">

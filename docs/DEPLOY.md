@@ -73,6 +73,14 @@ WEBUI_TOKEN）取回展示，5 分钟未扫码实例过期归档、容器销毁�
 保留）。生产环境 docker 失败会明确报错，不回退 mock；mock 仅
 `DEMO_MODE=true`。
 
+o3Hook 与反检测默认开启：种子/重启/重建/恢复启动时把
+`o3HookMode=1`、bypass 六项（hook/window/module/process/container/js）
+全开、`packetBackend=auto` 合并写入配置卷的 `napcat.json` 与
+`napcat_<uin>.json` 两份（启动期只读全局文件，WebUI 系统配置读
+per-uin 文件，只写一份会不一致；合并保留其它字段）。配置在容器
+启动时读取，存量在线实例点「重启」后生效，不会为此无故重启在线
+实例；核对方式是 NapCat WebUI 系统配置里反检测为开。
+
 NapCat 镜像分发（服务器在国内拉不动 Docker Hub，且上游已删除
 Docker Hub 仓库 `mlikiowa/napcat-docker` 与 GitHub 仓库，pull 直接
 access denied，见部署 run #6）：镜像来源改为社区归档仓库

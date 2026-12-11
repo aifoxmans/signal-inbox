@@ -139,6 +139,10 @@ export function InstanceDetail({ id, onStateChange }: { id: string; onStateChang
           <h3 style={{ marginTop: 0 }}>扫码登录</h3>
           <div className="row mb"><span className="muted small">当前状态</span><ConnBadge s={state} />
             {inst?.qr_expires_at && <span className="muted small">二维码过期 {fmtTime(inst.qr_expires_at)}</span>}</div>
+          {inst?.anti_detect && <div className="row mb">
+            <Badge tone="green">o3Hook · 反检测 已开启</Badge>
+            <span className="muted small">o3HookMode=1、bypass 全部开启、packetBackend=auto；随创建/重启写入，存量实例重启后生效</span>
+          </div>}
           {state === 'online' ? <div className="alert info">已在线{inst.qq_uin ? `（QQ ${inst.qq_uin}）` : ''}，可勾选右侧群/频道白名单开始监听。</div>
             : (
               <>
