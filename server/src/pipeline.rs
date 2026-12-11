@@ -420,7 +420,7 @@ async fn score_and_maybe_create_lead(state: &AppState, job: &Job)
 
     // LLM scoring when configured + within daily quota; else rule fallback.
     let mut result: Option<ScoreResult> = None;
-    if state.config.llm_configured() {
+    if resolve_llm(state, msg.tenant_id).await.is_some() {
         if let Some(r) = llm_score(state, &msg, &effective_text, &context_before).await {
             result = Some(r);
         }
@@ -461,9 +461,7 @@ async fn score_and_maybe_create_lead(state: &AppState, job: &Job)
         actor_id: None, note: Some(format!("score={}", lead.score)), created_at: now_rfc3339() };
     put_typed(&*state.store, "lead_events", ev.id, lead.tenant_id, &ev).await;
 
-    if lead.score >= 70 {
-        dispatch_high_score_alert(state, &lead).await;
-    }
+    dispatch_high_score_alert(state, &lead).await; // threshold inside
     dispatch_webhooks(state, lead.tenant_id, "lead.created",
         serde_json::json!({"lead": lead_view(&lead)})).await;
 
@@ -488,23 +486,55 @@ pub fn lead_view(lead: &Lead) -> serde_json::Value {
 }
 
 // ---------- LLM ----------
-pub async fn llm_chat(state: &AppState, system: &str, user: &str) -> Option<String> {
-    let base = state.config.llm_base_url.as_ref()?;
-    let key = state.config.llm_api_key.as_ref()?;
-    let resp = state.http.post(format!("{}/chat/completions", base))
-        .bearer_auth(key)
+pub struct LlmConfig { pub base_url: String, pub api_key: String, pub model: String }
+
+/// Tenant LLM settings win over env config. Disabled tenant config =
+/// explicitly off (rule scoring), not silent env fallback.
+pub async fn resolve_llm(state: &AppState, tenant_id: Uuid) -> Option<LlmConfig> {
+    if let Some(s) = get_typed::<LlmSettings>(&*state.store, "llm_settings", tenant_id).await {
+        if !s.enabled || s.api_key_enc.is_empty() || s.base_url.is_empty() { return None; }
+        let key = crate::proxy::decrypt_password(&state.config.jwt_secret, &s.api_key_enc).ok()?;
+        return Some(LlmConfig { base_url: s.base_url.trim_end_matches('/').into(),
+            api_key: key, model: s.model });
+    }
+    if state.config.llm_configured() {
+        return Some(LlmConfig {
+            base_url: state.config.llm_base_url.clone()?.trim_end_matches('/').into(),
+            api_key: state.config.llm_api_key.clone()?,
+            model: state.config.llm_model.clone() });
+    }
+    None
+}
+
+pub async fn llm_chat_cfg(state: &AppState, cfg: &LlmConfig, system: &str, user: &str)
+    -> Result<String, String>
+{
+    let resp = state.http.post(format!("{}/chat/completions", cfg.base_url))
+        .bearer_auth(&cfg.api_key)
         .json(&serde_json::json!({
-            "model": state.config.llm_model,
-            "temperature": 0.1,
+            "model": cfg.model, "temperature": 0.1,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
         }))
-        .send().await.ok()?;
-    if !resp.status().is_success() { return None; }
-    let body: serde_json::Value = resp.json().await.ok()?;
-    body["choices"][0]["message"]["content"].as_str().map(|s| s.to_string())
+        .send().await.map_err(|e| format!("request failed: {}", e.without_url()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("HTTP {}: {}", status.as_u16(),
+            body.chars().take(200).collect::<String>()));
+    }
+    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    body["choices"][0]["message"]["content"].as_str()
+        .map(|s| s.to_string()).ok_or_else(|| "no choices in response".into())
+}
+
+pub async fn llm_chat(state: &AppState, tenant_id: Uuid, system: &str, user: &str)
+    -> Option<String>
+{
+    let cfg = resolve_llm(state, tenant_id).await?;
+    llm_chat_cfg(state, &cfg, system, user).await.ok()
 }
 
 async fn llm_score(state: &AppState, msg: &InboundMessage, text: &str, context: &[String])
@@ -534,7 +564,7 @@ async fn llm_score(state: &AppState, msg: &InboundMessage, text: &str, context: 
         context.iter().map(|c| sanitize_for_llm(c, 200)).collect::<Vec<_>>().join("\n"),
         msg.platform, sanitize_for_llm(&msg.community_name, 60),
         sanitize_for_llm(&msg.author_name, 60), sanitize_for_llm(text, 1000));
-    let content = llm_chat(state, system, &user).await?;
+    let content = llm_chat(state, msg.tenant_id, system, &user).await?;
     let start = content.find('{')?;
     let end = content.rfind('}')?;
     let parsed: serde_json::Value = serde_json::from_str(&content[start..=end]).ok()?;
@@ -557,41 +587,57 @@ async fn llm_score(state: &AppState, msg: &InboundMessage, text: &str, context: 
 }
 
 // ---------- alerts ----------
+/// Push one markdown message to the tenant WeCom robot. Returns
+/// delivered marker: wecom | wecom:failed | wecom:blocked_ssrf | none.
+pub async fn send_wecom(state: &AppState, tenant_id: Uuid, content: &str) -> Option<String> {
+    let settings: Option<AlertSettings> =
+        get_typed(&*state.store, "alert_settings", tenant_id).await;
+    let url = settings?.wecom_webhook_url?;
+    if validate_outbound_url(&url, &state.config.alert_webhook_allowlist,
+        Some(&["qyapi.weixin.qq.com"])).is_err() {
+        return Some("wecom:blocked_ssrf".into());
+    }
+    let resp = state.http.post(&url).json(&serde_json::json!({
+        "msgtype": "markdown", "markdown": {"content": content},
+    })).send().await;
+    Some(match resp {
+        Ok(r) if r.status().is_success() => "wecom".into(),
+        _ => "wecom:failed".into(),
+    })
+}
+
+pub fn alert_should_fire(score: i64, threshold: i64) -> bool { score >= threshold }
+pub fn within_cooldown(last_ts: i64, now: i64, cooldown_minutes: i64) -> bool {
+    cooldown_minutes > 0 && now - last_ts <= cooldown_minutes * 60
+}
+
 pub async fn dispatch_high_score_alert(state: &AppState, lead: &Lead) {
-    // merge: same tenant+community+author within 5 minutes
+    let settings: Option<AlertSettings> =
+        get_typed(&*state.store, "alert_settings", lead.tenant_id).await;
+    let threshold = settings.as_ref().map(|s| s.high_score_threshold).unwrap_or(70);
+    if !alert_should_fire(lead.score, threshold) { return; }
+    let cooldown = settings.as_ref().map(|s| s.cooldown_minutes).unwrap_or(30);
+    // merge within cooldown: same tenant+community+author
     let alerts: Vec<Alert> = list_typed(&*state.store, "alerts", Some(lead.tenant_id)).await;
     if let Some(mut existing) = alerts.into_iter().find(|a| a.kind == "high_score"
         && a.community_external_id == lead.community_external_id
         && a.author_external_id == lead.author_external_id
-        && now_ts() - a.created_ts <= 300) {
+        && within_cooldown(a.created_ts, now_ts(), cooldown.max(5))) {
         existing.merged_count += 1;
         existing.body = format!("{}\n[合并+1] {}", existing.body, lead.text);
         put_typed(&*state.store, "alerts", existing.id, lead.tenant_id, &existing).await;
         return;
     }
-    let settings: Option<AlertSettings> =
-        get_typed(&*state.store, "alert_settings", lead.tenant_id).await;
     let mut channels = vec![];
     let mut delivered = vec![];
     let title = format!("[{}分] {} · {}", lead.score, lead.category, lead.community_name);
     let body = format!("作者: {}\n{}\n理由: {}", lead.author_name, lead.text, lead.reason);
+    if let Some(marker) = send_wecom(state, lead.tenant_id,
+        &format!("**{}**\n{}", title, body)).await {
+        channels.push("wecom".into());
+        delivered.push(marker);
+    }
     if let Some(s) = &settings {
-        if let Some(url) = &s.wecom_webhook_url {
-            channels.push("wecom".into());
-            if validate_outbound_url(url, &state.config.alert_webhook_allowlist,
-                Some(&["qyapi.weixin.qq.com"])).is_ok() {
-                let resp = state.http.post(url).json(&serde_json::json!({
-                    "msgtype": "markdown",
-                    "markdown": {"content": format!("**{}**\n{}", title, body)},
-                })).send().await;
-                match resp {
-                    Ok(r) if r.status().is_success() => delivered.push("wecom".into()),
-                    _ => delivered.push("wecom:failed".into()),
-                }
-            } else {
-                delivered.push("wecom:blocked_ssrf".into());
-            }
-        }
         if s.web_push_enabled {
             channels.push("web_push".into());
             delivered.push("web_push:stub".into()); // placeholder record
@@ -716,18 +762,79 @@ pub async fn health_check(state: &AppState) -> usize {
                     put_typed(&*state.store, "qq_instances", inst.id, tid, &inst).await;
                 }
             }
+            let settings: Option<AlertSettings> =
+                get_typed(&*state.store, "alert_settings", tid).await;
+            let mut delivered = vec!["web_push:stub".to_string()];
+            let mut channels = vec!["web_push".to_string()];
+            if settings.as_ref().map(|s| s.alert_on_health).unwrap_or(true)
+                && new_status != "online" {
+                let cooldown = settings.as_ref().map(|s| s.cooldown_minutes).unwrap_or(30);
+                let recent: Vec<Alert> = list_typed(&*state.store, "alerts", Some(tid)).await;
+                let dup = recent.iter().any(|a| a.kind == "health"
+                    && a.community_external_id == src.id.to_string()
+                    && within_cooldown(a.created_ts, now_ts(), cooldown));
+                if !dup {
+                    if let Some(marker) = send_wecom(state, tid, &format!(
+                        "**渠道掉线告警**\n{} ({}) 状态变为 {}，请到渠道端检查/重新验证。",
+                        src.name, src.kind, new_status)).await {
+                        channels.push("wecom".into());
+                        delivered.push(marker);
+                    }
+                }
+            }
             let alert = Alert { id: new_id(), tenant_id: tid, lead_id: None,
                 kind: "health".into(),
                 title: format!("连接异常: {} ({}) -> {}", src.name, src.kind, new_status),
                 body: format!("last_heartbeat_at={:?} age_secs={}", src.last_heartbeat_at, age),
-                community_external_id: "".into(), author_external_id: "".into(),
-                channels: vec!["web_push".into()], delivered: vec!["web_push:stub".into()],
+                community_external_id: src.id.to_string(), author_external_id: "".into(),
+                channels, delivered,
                 merged_count: 1, created_at: now_rfc3339(), created_ts: now_ts() };
             put_typed(&*state.store, "alerts", alert.id, tid, &alert).await;
             transitions += 1;
         }
     }
+    transitions += notify_verify_needed(state).await;
     transitions
+}
+
+/// QQ/TG instances stuck needing re-verification -> one WeCom push per
+/// instance per cooldown window.
+async fn notify_verify_needed(state: &AppState) -> usize {
+    let mut sent = 0;
+    let mut targets: Vec<(Uuid, String, String)> = vec![]; // tenant, key, label
+    let qq: Vec<QqInstance> = list_typed(&*state.store, "qq_instances", None).await;
+    for i in qq.iter().filter(|i| i.state == "needs_verify") {
+        targets.push((i.tenant_id, format!("qq:{}", i.id),
+            format!("QQ 实例「{}」需要重新扫码验证", i.name)));
+    }
+    let tg: Vec<TgSession> = list_typed(&*state.store, "tg_sessions", None).await;
+    for s in tg.iter().filter(|s| s.state == "login_expired" || s.state == "auth_expired") {
+        targets.push((s.tenant_id, format!("tg:{}", s.id),
+            format!("Telegram 会话 {} 登录已失效，需要重新验证码登录", s.phone_masked)));
+    }
+    for (tid, key, label) in targets {
+        let settings: Option<AlertSettings> =
+            get_typed(&*state.store, "alert_settings", tid).await;
+        if !settings.as_ref().map(|s| s.alert_on_health).unwrap_or(true) { continue; }
+        let cooldown = settings.as_ref().map(|s| s.cooldown_minutes).unwrap_or(30).max(30);
+        let recent: Vec<Alert> = list_typed(&*state.store, "alerts", Some(tid)).await;
+        if recent.iter().any(|a| a.kind == "verify_needed"
+            && a.community_external_id == key
+            && within_cooldown(a.created_ts, now_ts(), cooldown)) { continue; }
+        let mut delivered = vec![];
+        if let Some(marker) = send_wecom(state, tid,
+            &format!("**渠道需重新验证**\n{}，请到渠道端处理。", label)).await {
+            delivered.push(marker);
+        }
+        let alert = Alert { id: new_id(), tenant_id: tid, lead_id: None,
+            kind: "verify_needed".into(), title: label.clone(), body: label,
+            community_external_id: key, author_external_id: "".into(),
+            channels: vec!["wecom".into()], delivered,
+            merged_count: 1, created_at: now_rfc3339(), created_ts: now_ts() };
+        put_typed(&*state.store, "alerts", alert.id, tid, &alert).await;
+        sent += 1;
+    }
+    sent
 }
 
 #[cfg(test)]
@@ -763,6 +870,10 @@ mod tests {
         assert!(!hit3.is_hit());
         // no intent -> no hit
         assert!(!prescreen_with(&kws, "海外仓今天天气不错").is_hit());
+        assert!(alert_should_fire(70, 70) && !alert_should_fire(69, 70));
+        assert!(within_cooldown(1000, 1000 + 29 * 60, 30));
+        assert!(!within_cooldown(1000, 1000 + 31 * 60, 30));
+        assert!(!within_cooldown(1000, 1000, 0));
         // english
         assert!(prescreen_with(&kws, "looking for a warehouse, how much?").is_hit());
     }

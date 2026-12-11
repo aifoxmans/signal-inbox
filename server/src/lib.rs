@@ -112,6 +112,9 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/billing/orders", get(r::billing_orders))
         .route("/api/billing/orders/:id/confirm-stub", post(r::billing_confirm_stub))
         // sources / communities
+        .route("/api/channels", get(r::list_channels))
+        .route("/api/llm-settings", get(r::get_llm_settings).put(r::put_llm_settings))
+        .route("/api/llm-settings/test", post(r::test_llm_settings))
         .route("/api/sources", get(r::list_sources).post(r::create_source))
         .route("/api/sources/:id", delete(r::delete_source))
         .route("/api/sources/:id/proxy", put(r::put_source_proxy))
@@ -186,6 +189,15 @@ pub fn build_app(state: AppState) -> Router {
 /// Background tasks: job worker, QR reaper, health check, hourly digest check.
 pub fn spawn_background(state: AppState) {
     pipeline::spawn_worker(state.clone());
+    // Startup reconcile: source.status mirrors instance truth after
+    // service/host restart; QQ recovery patrol + TG restore below
+    // bring instances themselves back.
+    let st = state.clone();
+    tokio::spawn(async move {
+        let n = routes::reconcile_source_statuses(&st).await;
+        if n > 0 { println!("reconciled {} source statuses on startup", n); }
+        qq::recover_docker_instances(&st).await;
+    });
     // Resume real Telegram sessions persisted on the data volume.
     let st = state.clone();
     tokio::spawn(async move { telegram::restore_sessions(&st).await; });

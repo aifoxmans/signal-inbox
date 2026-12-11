@@ -667,7 +667,7 @@ pub async fn restore_sessions(state: &AppState) {
         for mut s in sessions {
             if s.driver != "grammers" { continue; }
             match s.state.as_str() {
-                "online" => spawn_update_loop(state.clone(), s, None),
+                "online" | "degraded" | "offline" => spawn_update_loop(state.clone(), s, None),
                 "awaiting_code" | "awaiting_password" => {
                     s.state = "login_expired".into();
                     put_typed(&*state.store, "tg_sessions", s.id, s.tenant_id, &s).await;

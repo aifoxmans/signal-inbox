@@ -1076,3 +1076,53 @@ async fn qq_degraded_recovers_on_ws_reconnect_and_heartbeat() {
         &*state.store, "qq_instances", inst_id).await.unwrap();
     assert_eq!(inst.state, "online");
 }
+
+#[tokio::test]
+async fn channels_llm_settings_and_audit_filter() {
+    let (app, _state) = test_app();
+    let token = register(&app, "chan@example.com").await;
+    let qq_id = qq_setup(&app, &token).await;
+    // channels: QQ instance once (no duplicate source), status from instance
+    let (s, v) = call(&app, "GET", "/api/channels", Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    let chans = v.as_array().unwrap();
+    assert_eq!(chans.iter().filter(|c| c["kind"] == "qq").count(), 1, "{}", v);
+    let qq = chans.iter().find(|c| c["kind"] == "qq").unwrap();
+    assert_eq!(qq["channel_id"], qq_id);
+    assert_eq!(qq["status"], "online");
+    assert_eq!(qq["communities_enabled"], 1);
+    // health agrees with channel status
+    let (_, h) = call(&app, "GET", "/api/health/connections", Some(&token), None).await;
+    assert!(h.as_array().unwrap().iter()
+        .any(|c| c["kind"] == "qq" && c["status"] == "online"), "{}", h);
+    // LLM settings: key encrypted + masked, blank keeps old, clear works
+    let (s, v) = call(&app, "PUT", "/api/llm-settings", Some(&token), Some(json!({
+        "base_url": "https://api.example.com/v1", "model": "m1",
+        "api_key": "sk-secret9999", "enabled": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["configured"], true);
+    assert_eq!(v["api_key_masked"], "sk-…9999");
+    assert!(!v.to_string().contains("secret9999"));
+    let (_, v) = call(&app, "PUT", "/api/llm-settings", Some(&token), Some(json!({
+        "base_url": "https://api.example.com/v1", "model": "m2", "enabled": true }))).await;
+    assert_eq!(v["api_key_masked"], "sk-…9999", "blank key keeps old: {}", v);
+    let (_, v) = call(&app, "PUT", "/api/llm-settings", Some(&token), Some(json!({
+        "clear_api_key": true }))).await;
+    assert_eq!(v["configured"], false);
+    // SSRF base_url rejected
+    let (s, _) = call(&app, "PUT", "/api/llm-settings", Some(&token), Some(json!({
+        "base_url": "https://169.254.169.254/v1" }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // audit filter by action
+    let (_, v) = call(&app, "GET", "/api/audit-logs?action=llm.", Some(&token), None).await;
+    assert!(v.as_array().unwrap().iter()
+        .all(|l| l["action"].as_str().unwrap().contains("llm.")), "{}", v);
+    assert!(!v.as_array().unwrap().is_empty());
+    // alert settings threshold/cooldown roundtrip
+    let (_, v) = call(&app, "PUT", "/api/alert-settings", Some(&token), Some(json!({
+        "web_push_enabled": true, "high_score_threshold": 80,
+        "cooldown_minutes": 15, "alert_on_health": false }))).await;
+    assert_eq!(v["high_score_threshold"], 80);
+    assert_eq!(v["cooldown_minutes"], 15);
+    assert_eq!(v["alert_on_health"], false);
+}

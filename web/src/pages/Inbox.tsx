@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api, copyText, fmtTime, qs, showError, toast } from '../api';
-import { Badge, Empty, ErrorBox, Loading, PageHead, PlatformBadge, ScoreBadge, STATUS_LABEL, StatusBadge } from '../components/ui';
+import { Badge, Empty, ErrorBox, Loading, Modal, PageHead, PlatformBadge, ScoreBadge, STATUS_LABEL, StatusBadge } from '../components/ui';
+import { Icon } from '../components/icons';
 
 const NEXT: Record<string, string[]> = {
   new: ['viewed', 'replied', 'connected', 'negotiating', 'won', 'lost', 'invalid'],
@@ -19,6 +20,7 @@ export default function Inbox() {
   const [loading, setLoading] = useState(true); const [error, setError] = useState('');
   const [offset, setOffset] = useState(0); const LIMIT = 30;
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [manualOpen, setManualOpen] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
@@ -34,7 +36,8 @@ export default function Inbox() {
   return (
     <div>
       <PageHead title="线索收件箱" desc="来自已授权群/社区的购买意向线索，按分数优先处理" >
-        <button className="btn" onClick={load}>↻ 刷新</button>
+        <button className="btn primary" onClick={() => setManualOpen(true)}><Icon name="manual" size={15}/> 手动提交</button>
+        <button className="btn" onClick={load}><Icon name="refresh" size={15}/> 刷新</button>
       </PageHead>
       <div className="toolbar card" style={{ padding: 14 }}>
         <div className="field"><label>状态</label>
@@ -58,7 +61,7 @@ export default function Inbox() {
 
       {loading ? <div className="card"><Loading /></div>
         : error ? <div className="card"><ErrorBox msg={error} onRetry={load} /></div>
-        : items.length === 0 ? <div className="card"><Empty text="暂无线索" hint="接入数据源并启用群白名单后，命中的购买意向会出现在这里；也可先到「手动提交」试一条" /></div>
+        : items.length === 0 ? <div className="card"><Empty text="暂无线索" hint="接入渠道并启用群白名单后，命中的购买意向会出现在这里；也可点上方「手动提交」试一条" /></div>
         : (
           <>
             <div className="table-wrap"><table>
@@ -91,8 +94,53 @@ export default function Inbox() {
             </div>
           </>
         )}
+      {manualOpen && <ManualModal onClose={() => setManualOpen(false)} onDone={load} />}
       {detailId && <LeadDrawer id={detailId} onClose={() => setDetailId(null)} onChanged={load} />}
     </div>
+  );
+}
+
+
+function ManualModal({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+  const [text, setText] = useState(''); const [source, setSource] = useState('');
+  const [author, setAuthor] = useState(''); const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<any>(null);
+  const submit = async () => {
+    if (!text.trim()) return;
+    setBusy(true); setResult(null);
+    try {
+      const r = await api.post('/api/manual/submit', {
+        text: text.trim(),
+        ...(source.trim() ? { source_label: source.trim() } : {}),
+        ...(author.trim() ? { author_label: author.trim() } : {}),
+      });
+      setResult(r);
+      if (r.is_lead) { toast('判定为线索，已进入收件箱', 'ok'); onDone(); }
+    } catch (e) { showError(e); } finally { setBusy(false); }
+  };
+  return (
+    <Modal title="手动提交线索" onClose={onClose} wide>
+      <div className="small muted mb">粘贴任意群聊/私信文本，立即走预筛 + 评分管线；判定为线索自动进入收件箱。也适合验证关键词包效果。</div>
+      <label>文本内容</label>
+      <textarea rows={6} placeholder="例如：求推荐一款适合小户型的扫地机器人，预算 2000 左右，这周就要下单"
+        value={text} onChange={e => setText(e.target.value)} />
+      <div className="grid2 mt">
+        <div><label>来源标签（可选）</label><input placeholder="如：XX 行业交流群" value={source} onChange={e => setSource(e.target.value)} /></div>
+        <div><label>作者标签（可选）</label><input placeholder="如：群友小王" value={author} onChange={e => setAuthor(e.target.value)} /></div>
+      </div>
+      {result && <div className="mt" style={{ borderTop: '1px solid #eef2f7', paddingTop: 14 }}>
+        <div className="row mb"><ScoreBadge score={result.score} />
+          <Badge tone={result.is_lead ? 'green' : 'gray'}>{result.is_lead ? '判定为线索' : '非线索'}</Badge>
+          {result.degraded && <Badge tone="orange">规则降级评分（LLM 未配置/不可用）</Badge>}</div>
+        <div className="quote">{result.reason || '—'}</div>
+      </div>}
+      <div className="btn-row mt">
+        <button className="btn primary" disabled={busy || !text.trim()} onClick={submit}>
+          {busy ? '评分中…' : '提交并评分'}</button>
+        {result && <button className="btn" onClick={() => { setText(''); setResult(null); }}>继续提交下一条</button>}
+        <button className="btn" onClick={onClose}>关闭</button>
+      </div>
+    </Modal>
   );
 }
 
@@ -127,7 +175,7 @@ function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
       <aside className="drawer">
         <div className="drawer-head">
           <div><h2>线索详情</h2><div className="muted small mono">{id}</div></div>
-          <button className="btn sm" onClick={onClose}>✕ 关闭</button>
+          <button className="btn sm" onClick={onClose}>关闭</button>
         </div>
         {loading ? <Loading /> : error ? <ErrorBox msg={error} onRetry={load} /> : lead && (
           <>
@@ -140,7 +188,7 @@ function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
 
             {lc && (
               <div className="locate">
-                <h4>⚡ QQ 3 秒定位卡 — 在 QQ 里快速找到这条发言</h4>
+                <h4>QQ 3 秒定位卡 — 在 QQ 里快速找到这条发言</h4>
                 <dl className="kv">
                   <dt>群名</dt><dd>{lc.group_name || '—'}</dd>
                   <dt>群号</dt><dd className="row"><span className="mono">{lc.group_id || '—'}</span>
@@ -192,7 +240,7 @@ function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
 
             <div className="section"><h4>快速标注（校准评分）</h4>
               <div className="btn-row">
-                {([['is_customer', '✓ 是客户'], ['not_customer', '✗ 不是客户'], ['vendor_pitch', '同行广告']] as const).map(([v, label]) => (
+                {([['is_customer', '是客户'], ['not_customer', '不是客户'], ['vendor_pitch', '同行广告']] as const).map(([v, label]) => (
                   <button key={v} className={`btn sm ${lead.feedback === v ? 'primary' : ''}`} disabled={!!busy}
                     onClick={() => act('fb' + v, () => api.post(`/api/leads/${id}/feedback`, { feedback: v }), '已标注')}>{label}</button>
                 ))}

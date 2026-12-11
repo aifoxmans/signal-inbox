@@ -39,7 +39,7 @@ export default function Telegram() {
   return (
     <div>
       <PageHead title="Telegram 会话" desc="用户账号 MTProto 接入（非 Bot API）· 只读监听白名单群/频道">
-        <button className="btn" onClick={reload}>↻ 刷新</button>
+        <button className="btn" onClick={reload}>刷新</button>
       </PageHead>
       <div className="alert warn">账号风险提示：Telegram 个人账号接入存在被限制风险。系统仅只读监听你勾选的白名单会话，不自动发送消息。验证码与 2FA 密码仅用于本次登录，不落库。</div>
       <div className="card mb"><h3>新增会话</h3>
@@ -88,14 +88,14 @@ export default function Telegram() {
               </div>
             </div>
             <ProxyEditor sourceId={s.source_id} kind="telegram" proxy={s.proxy} onChanged={reload} />
-            {selId === s.id && <Chats id={s.id} />}
+            {selId === s.id && <TgChats id={s.id} />}
           </div>
         ))}
     </div>
   );
 }
 
-function Chats({ id }: { id: string }) {
+export function TgChats({ id }: { id: string }) {
   const { data, setData, loading, error, reload } = useLoad<any[]>(() => api.get(`/api/telegram/sessions/${id}/chats`), [id]);
   const [busy, setBusy] = useState(false);
   const note = '新加入的群/频道需重连会话后才会同步到这里（点上方「重连」，稍等片刻再点「刷新」）。';
@@ -103,7 +103,7 @@ function Chats({ id }: { id: string }) {
     <div className="mt" style={{ borderTop: '1px solid #e2e8f0', paddingTop: 14 }}>
       <div className="row mb" style={{ justifyContent: 'space-between' }}>
         <h3 style={{ margin: 0 }}>群/频道白名单</h3>
-        <button className="btn sm" disabled={loading} onClick={reload}>{loading ? '刷新中…' : '↻ 刷新'}</button>
+        <button className="btn sm" disabled={loading} onClick={reload}>{loading ? '刷新中…' : '刷新'}</button>
       </div>
       {loading && !data?.length ? <Loading text="加载会话列表…" />
         : error ? <ErrorBox msg={error} onRetry={reload} />

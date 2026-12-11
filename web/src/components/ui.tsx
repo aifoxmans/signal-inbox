@@ -1,13 +1,14 @@
 import React, { useEffect, useState } from 'react';
+import { Icon } from './icons';
 
 export const Loading = ({ text = '加载中…' }: { text?: string }) => (
   <div className="state"><div className="spinner" />{text}</div>
 );
 export const Empty = ({ text = '暂无数据', hint }: { text?: string; hint?: string }) => (
-  <div className="state empty"><div className="empty-icon">○</div><div>{text}</div>{hint && <div className="muted small">{hint}</div>}</div>
+  <div className="state empty"><div className="empty-icon"><Icon name="inbox" size={34}/></div><div>{text}</div>{hint && <div className="muted small">{hint}</div>}</div>
 );
 export const ErrorBox = ({ msg, onRetry }: { msg: string; onRetry?: () => void }) => (
-  <div className="state error-box"><div>⚠ {msg}</div>{onRetry && <button className="btn sm" onClick={onRetry}>重试</button>}</div>
+  <div className="state error-box"><div><Icon name="alert"/> {msg}</div>{onRetry && <button className="btn sm" onClick={onRetry}>重试</button>}</div>
 );
 
 export const Badge = ({ children, tone = 'gray' }: { children: React.ReactNode; tone?: string }) => (
@@ -32,13 +33,13 @@ export const PlatformBadge = ({ p }: { p: string }) => <Badge tone="outline">{PL
 export const connTone = (s?: string) => {
   if (!s) return 'gray';
   if (['online', 'active', 'connected', 'ok', 'healthy'].includes(s)) return 'green';
-  if (['degraded', 'awaiting_qr', 'qr_scanned', 'needs_verify', 'awaiting_code', 'provisioning', 'pending'].includes(s)) return 'orange';
+  if (['degraded', 'awaiting_verify', 'awaiting_qr', 'qr_scanned', 'needs_verify', 'awaiting_code', 'provisioning', 'pending'].includes(s)) return 'orange';
   if (['offline', 'error', 'disconnected', 'archived'].includes(s)) return 'red';
   return 'gray';
 };
 export const CONN_LABEL: Record<string, string> = {
   online: '在线', offline: '离线', degraded: '降级', provisioning: '开通中', awaiting_qr: '等待扫码',
-  qr_scanned: '已扫码', needs_verify: '需验证', archived: '已归档', awaiting_code: '等待验证码',
+  qr_scanned: '已扫码', needs_verify: '需验证', archived: '已归档', awaiting_code: '等待验证码', awaiting_verify: '需重新验证', awaiting_password: '等待2FA',
   active: '活跃', connected: '已连接', disconnected: '已断开', error: '异常', pending: '待处理',
 };
 export const ConnBadge = ({ s }: { s?: string }) => <Badge tone={connTone(s)}>{CONN_LABEL[s || ''] || s || '未知'}</Badge>;
@@ -68,3 +69,21 @@ export const Switch = ({ checked, onChange, disabled }: { checked: boolean; onCh
 export const PageHead = ({ title, desc, children }: { title: string; desc?: string; children?: React.ReactNode }) => (
   <div className="page-head"><div><h1>{title}</h1>{desc && <p>{desc}</p>}</div><div className="head-actions">{children}</div></div>
 );
+
+export const Modal = ({ title, onClose, children, wide }: {
+  title: string; onClose: () => void; children: React.ReactNode; wide?: boolean;
+}) => {
+  useEffect(() => {
+    const fn = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', fn);
+    return () => window.removeEventListener('keydown', fn);
+  }, [onClose]);
+  return (<>
+    <div className="modal-mask" onClick={onClose} />
+    <div className={`modal ${wide ? 'wide' : ''}`} role="dialog" aria-label={title}>
+      <div className="modal-head"><h2>{title}</h2>
+        <button className="btn sm ghost" onClick={onClose}><Icon name="x" size={16}/> 关闭</button></div>
+      <div className="modal-body">{children}</div>
+    </div>
+  </>);
+};

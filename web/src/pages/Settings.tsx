@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { api, fmtTime, showError, toast } from '../api';
-import { Badge, Empty, ErrorBox, Loading, PageHead, Switch, useLoad } from '../components/ui';
+import { Badge, Empty, ErrorBox, Loading, Modal, PageHead, Switch, useLoad } from '../components/ui';
+import { Icon } from '../components/icons';
 
 export default function Settings() {
   return (
     <div>
-      <PageHead title="设置" desc="提醒、开放 Webhook、数据导出与审计" />
+      <PageHead title="设置" desc="LLM 评分、企业微信告警、开放 Webhook、数据与审计" />
+      <LlmSettings />
       <AlertSettings />
       <Webhooks />
       <Suppressions />
@@ -15,26 +17,83 @@ export default function Settings() {
   );
 }
 
+function LlmSettings() {
+  const { data, loading, error, reload } = useLoad<any>(() => api.get('/api/llm-settings'));
+  const [baseUrl, setBaseUrl] = useState(''); const [model, setModel] = useState('');
+  const [apiKey, setApiKey] = useState(''); const [enabled, setEnabled] = useState(true);
+  const [busy, setBusy] = useState(''); const [testResult, setTestResult] = useState('');
+  useEffect(() => {
+    if (data) { setBaseUrl(data.base_url || ''); setModel(data.model || ''); setEnabled(data.enabled !== false); }
+  }, [data]);
+  const payload = () => ({ base_url: baseUrl.trim(), model: model.trim(), enabled,
+    ...(apiKey ? { api_key: apiKey } : {}) });
+  return (
+    <div className="card mb"><h3><Icon name="spark" size={17}/> LLM 评分配置（OpenAI 兼容）</h3>
+      {loading ? <Loading /> : error ? <ErrorBox msg={error} onRetry={reload} /> : <>
+        {!data?.configured && <div className="alert warn">当前未配置 LLM，线索使用规则评分（降级）。配置后评分与回复草稿走 LLM，调用失败自动降级规则并标注。</div>}
+        {data?.configured && <div className="alert info">LLM 已配置{data.enabled === false ? '（已停用，当前规则评分）' : ''}，API Key：{data.api_key_masked || '已配置'}（加密存储，不回显）。</div>}
+        <div className="grid2">
+          <div><label>Base URL</label><input placeholder="https://api.openai.com/v1" value={baseUrl} onChange={e => setBaseUrl(e.target.value)} /></div>
+          <div><label>Model</label><input placeholder="如 gpt-4o-mini / deepseek-chat" value={model} onChange={e => setModel(e.target.value)} /></div>
+          <div><label>API Key{data?.configured ? '（留空保留原 Key）' : ''}</label>
+            <input type="password" placeholder="sk-…" value={apiKey} onChange={e => setApiKey(e.target.value)} /></div>
+          <div className="row" style={{ alignItems: 'flex-end', paddingBottom: 8 }}>
+            <Switch checked={enabled} onChange={setEnabled} /><span>启用 LLM 评分</span></div>
+        </div>
+        {testResult && <div className="small mt">{testResult}</div>}
+        <div className="btn-row mt">
+          <button className="btn primary" disabled={!!busy} onClick={async () => {
+            setBusy('save');
+            try { await api.put('/api/llm-settings', payload()); setApiKey(''); toast('LLM 配置已保存', 'ok'); reload(); }
+            catch (e) { showError(e); } finally { setBusy(''); }
+          }}>{busy === 'save' ? '保存中…' : '保存'}</button>
+          <button className="btn" disabled={!!busy} onClick={async () => {
+            setBusy('test'); setTestResult('');
+            try {
+              const r = await api.post('/api/llm-settings/test', payload());
+              setTestResult(r.ok ? `连接成功 · ${r.model || model} · ${r.latency_ms}ms` : `连接失败：${r.error || '未知错误'}`);
+              toast(r.ok ? 'LLM 连接成功' : 'LLM 连接失败', r.ok ? 'ok' : 'err');
+            } catch (e) { showError(e); } finally { setBusy(''); }
+          }}>{busy === 'test' ? '测试中…' : '测试连接'}</button>
+          {data?.configured && <button className="btn" disabled={!!busy} onClick={async () => {
+            if (!confirm('清除已保存的 API Key？之后将使用规则评分。')) return;
+            try { await api.put('/api/llm-settings', { ...payload(), clear_api_key: true }); toast('API Key 已清除', 'ok'); reload(); }
+            catch (e) { showError(e); }
+          }}>清除 Key</button>}
+        </div>
+      </>}
+    </div>
+  );
+}
+
 function AlertSettings() {
   const { data, loading, error, reload } = useLoad<any>(() => api.get('/api/alert-settings'));
   const [url, setUrl] = useState(''); const [email, setEmail] = useState('');
   const [webPush, setWebPush] = useState(false); const [busy, setBusy] = useState('');
+  const [threshold, setThreshold] = useState(70); const [cooldown, setCooldown] = useState(30); const [onHealth, setOnHealth] = useState(true);
   useEffect(() => {
-    if (data) { setUrl(data.wecom_webhook_url || ''); setEmail(data.email || ''); setWebPush(!!data.web_push_enabled); }
+    if (data) { setUrl(data.wecom_webhook_url || ''); setEmail(data.email || ''); setWebPush(!!data.web_push_enabled); setThreshold(data.high_score_threshold ?? 70); setCooldown(data.cooldown_minutes ?? 30); setOnHealth(data.alert_on_health !== false); }
   }, [data]);
   return (
-    <div className="card mb"><h3>提醒设置（企业微信 / 邮件）</h3>
+    <div className="card mb"><h3><Icon name="bell" size={17}/> 企业微信告警</h3>
       {loading ? <Loading /> : error ? <ErrorBox msg={error} onRetry={reload} /> : <>
         <div className="grid2">
           <div><label>企业微信机器人 Webhook（仅 https://qyapi.weixin.qq.com）</label>
             <input placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…" value={url} onChange={e => setUrl(e.target.value)} /></div>
           <div><label>提醒邮箱</label><input placeholder="you@example.com" value={email} onChange={e => setEmail(e.target.value)} /></div>
         </div>
+        <div className="grid2 mt">
+          <div><label>高分线索告警阈值（≥ 分推送）</label>
+            <input type="number" min={0} max={100} value={threshold} onChange={e => setThreshold(Number(e.target.value))} /></div>
+          <div><label>同类告警冷却（分钟，防刷屏合并）</label>
+            <input type="number" min={0} max={1440} value={cooldown} onChange={e => setCooldown(Number(e.target.value))} /></div>
+        </div>
+        <div className="row mt"><Switch checked={onHealth} onChange={setOnHealth} /><span>渠道掉线 / 需重新验证时推送</span></div>
         <div className="row mt"><Switch checked={webPush} onChange={setWebPush} /><span>浏览器 Web Push</span></div>
         <div className="btn-row mt">
           <button className="btn primary" disabled={!!busy} onClick={async () => {
             setBusy('save');
-            try { await api.put('/api/alert-settings', { wecom_webhook_url: url || undefined, email: email || undefined, web_push_enabled: webPush });
+            try { await api.put('/api/alert-settings', { wecom_webhook_url: url || undefined, email: email || undefined, web_push_enabled: webPush, high_score_threshold: threshold, cooldown_minutes: cooldown, alert_on_health: onHealth });
               toast('提醒设置已保存', 'ok'); } catch (e) { showError(e); } finally { setBusy(''); }
           }}>{busy === 'save' ? '保存中…' : '保存'}</button>
           <button className="btn" disabled={!!busy} onClick={async () => {
@@ -135,7 +194,7 @@ function DataSection() {
     } catch (e) { showError(e); } finally { setBusy(''); }
   };
   const wipe = async () => {
-    if (!confirm('确定删除本租户全部业务数据（线索/数据源/关键词等）？账号保留，此操作不可恢复！')) return;
+    if (!confirm('确定删除本租户全部业务数据（线索/渠道/关键词等）？账号保留，此操作不可恢复！')) return;
     if (!confirm('再次确认：真的要删除全部业务数据吗？')) return;
     setBusy('wipe');
     try { await api.del('/api/tenant/data'); toast('租户业务数据已删除', 'ok'); }
@@ -147,29 +206,50 @@ function DataSection() {
         <button className="btn" disabled={!!busy} onClick={exportData}>{busy === 'export' ? '导出中…' : '导出租户数据（JSON）'}</button>
         <button className="btn danger" disabled={!!busy} onClick={wipe}>{busy === 'wipe' ? '删除中…' : '删除租户业务数据'}</button>
       </div>
-      <div className="small muted mt">导出包含线索、数据源、关键词与反馈标注；删除保留账号与审计记录。</div>
+      <div className="small muted mt">导出包含线索、渠道、关键词与反馈标注；删除保留账号与审计记录。</div>
     </div>
   );
 }
 
 function AuditLogs() {
-  const { data, loading, error, reload } = useLoad<any[]>(() => api.get('/api/audit-logs?limit=50'));
+  const [action, setAction] = useState(''); const [from, setFrom] = useState(''); const [to, setTo] = useState('');
+  const [applied, setApplied] = useState({ action: '', from: '', to: '' });
+  const [detail, setDetail] = useState<any>(null);
+  const qs = new URLSearchParams({ limit: '200',
+    ...(applied.action ? { action: applied.action } : {}),
+    ...(applied.from ? { from: applied.from } : {}),
+    ...(applied.to ? { to: applied.to } : {}) }).toString();
+  const { data, loading, error, reload } = useLoad<any[]>(() => api.get(`/api/audit-logs?${qs}`),
+    [applied.action, applied.from, applied.to]);
   return (
     <div className="card"><div className="row" style={{ justifyContent: 'space-between' }}>
-        <h3 style={{ margin: 0 }}>审计日志</h3><button className="btn sm" onClick={reload}>↻ 刷新</button></div>
-      <div className="mt">
-        {loading ? <Loading /> : error ? <ErrorBox msg={error} onRetry={reload} />
-          : !data?.length ? <Empty text="暂无审计日志" />
-          : <div className="table-wrap" style={{ border: 'none' }}><table>
-              <thead><tr><th>时间</th><th>动作</th><th>操作者</th><th>详情</th></tr></thead>
-              <tbody>{data.map((l: any) => (
-                <tr key={l.id}><td className="small" style={{ whiteSpace: 'nowrap' }}>{fmtTime(l.created_at)}</td>
-                  <td className="mono small">{l.action || l.event || l.event_type || '—'}</td>
-                  <td className="small">{l.actor_id || l.user_id || '—'}</td>
-                  <td className="small muted">{typeof (l.detail ?? l.details ?? l.meta) === 'object'
-                    ? JSON.stringify(l.detail ?? l.details ?? l.meta) : (l.detail ?? l.details ?? l.note ?? '')}</td></tr>
-              ))}</tbody></table></div>}
+        <h3 style={{ margin: 0 }}><Icon name="list" size={17}/> 审计日志</h3>
+        <button className="btn sm" onClick={reload}><Icon name="refresh" size={14}/> 刷新</button></div>
+      <div className="toolbar mt">
+        <div className="field wide"><label>动作类型（包含）</label>
+          <input placeholder="如 qq. / lead. / telegram." value={action} onChange={e => setAction(e.target.value)} /></div>
+        <div className="field"><label>起始日期</label><input type="date" value={from} onChange={e => setFrom(e.target.value)} /></div>
+        <div className="field"><label>结束日期</label><input type="date" value={to} onChange={e => setTo(e.target.value)} /></div>
+        <button className="btn primary" onClick={() => setApplied({ action: action.trim(), from, to })}>筛选</button>
+        <button className="btn" onClick={() => { setAction(''); setFrom(''); setTo(''); setApplied({ action: '', from: '', to: '' }); }}>重置</button>
       </div>
+      {loading ? <Loading /> : error ? <ErrorBox msg={error} onRetry={reload} />
+        : !data?.length ? <Empty text="暂无审计日志" />
+        : <div>{data.map((l: any) => (
+            <div key={l.id} className="audit-row" onClick={() => setDetail(l)} title="点击查看详情">
+              <span className="a-time">{fmtTime(l.created_at)}</span>
+              <span className="a-action">{l.action}</span>
+              <span className="a-detail">{JSON.stringify(l.detail ?? {})}</span>
+            </div>))}</div>}
+      {detail && <Modal title="审计详情" onClose={() => setDetail(null)} wide>
+        <dl className="kv mb">
+          <dt>时间</dt><dd>{fmtTime(detail.created_at)}</dd>
+          <dt>动作</dt><dd className="mono">{detail.action}</dd>
+          <dt>操作者</dt><dd className="mono">{detail.actor_id || '系统'}</dd>
+          <dt>记录 ID</dt><dd className="mono">{detail.id}</dd>
+        </dl>
+        <pre className="json">{JSON.stringify(detail.detail ?? {}, null, 2)}</pre>
+      </Modal>}
     </div>
   );
 }

@@ -9,13 +9,13 @@ export default function Health() {
   const down = (data || []).filter(c => isDown(c.status));
   return (
     <div>
-      <PageHead title="连接健康" desc="各数据源连接状态与心跳；掉线请尽快重新登录，避免漏线索">
-        <button className="btn" onClick={reload}>↻ 刷新</button>
+      <PageHead title="连接健康" desc="各渠道连接状态与心跳（与渠道端状态一致）；掉线请尽快重新登录">
+        <button className="btn" onClick={reload}>刷新</button>
       </PageHead>
-      {down.length > 0 && <div className="alert err">⚠ {down.length} 个连接已掉线/异常：{down.map(c => c.name).join('、')}。请到 QQ 实例 / Telegram 页重新登录。</div>}
+      {down.length > 0 && <div className="alert err">{down.length} 个连接已掉线/异常：{down.map(c => c.name).join('、')}。请到渠道端重新验证登录。</div>}
       {loading ? <div className="card"><Loading /></div>
         : error ? <div className="card"><ErrorBox msg={error} onRetry={reload} /></div>
-        : !data?.length ? <div className="card"><Empty text="暂无连接" hint="创建数据源并登录后，这里会显示心跳与最近消息时间" /></div>
+        : !data?.length ? <div className="card"><Empty text="暂无连接" hint="创建渠道并登录后，这里会显示心跳与最近消息时间" /></div>
         : <div className="table-wrap"><table>
             <thead><tr><th>状态</th><th>名称</th><th>平台</th><th>最近心跳</th><th>最近消息</th><th>错误码</th></tr></thead>
             <tbody>{data.map(c => (

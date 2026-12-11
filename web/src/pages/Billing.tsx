@@ -31,7 +31,7 @@ export default function Billing() {
   return (
     <div>
       <PageHead title="套餐计费" desc="权益按套餐限制 QQ/TG 账号数、白名单群数与 LLM 每日额度">
-        <button className="btn" onClick={() => { plans.reload(); ent.reload(); orders.reload(); }}>↻ 刷新</button>
+        <button className="btn" onClick={() => { plans.reload(); ent.reload(); orders.reload(); }}>刷新</button>
       </PageHead>
 
       <div className="card mb"><h3>当前权益</h3>

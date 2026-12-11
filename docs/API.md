@@ -17,6 +17,9 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 - GET /api/billing/orders -> [order]
 
 ## Sources / Communities
+- GET /api/channels -> [channel] 统一渠道实例（QQ/TG 以实例为状态真相源，source 不重复；status 归一 online|degraded|offline|awaiting_verify|pending|archived|error，含 communities_enabled/total、leads_today、proxy 掩码）
+- GET/PUT /api/llm-settings {base_url,model,api_key?(空=保留),clear_api_key?,enabled} -> {base_url,model,enabled,configured,api_key_masked}（key AES-GCM 加密存储永不回显；租户配置优先于 env，停用=规则评分）
+- POST /api/llm-settings/test -> {ok,model,latency_ms,error?}
 - GET /api/sources -> [source]  source={id,kind:qq|telegram|discord|reddit|manual,tier:1|2,name,status,authorized_by,authorized_at,risk_ack_version,last_heartbeat_at,created_at}
 - POST /api/sources {kind,name,risk_ack:boolean,proxy?} -> source （Tier2 必须 risk_ack=true 否则 400 RISK_ACK_REQUIRED；自动登记授权与审计）
 - DELETE /api/sources/{id} -> {ok:true}
@@ -98,11 +101,11 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 - POST /api/leads/{id}/suppress-author -> {ok:true}
 
 ## 提醒 / 抑制 / 审计 / 健康 / ROI
-- GET /api/alerts -> [alert]  PUT /api/alert-settings {wecom_webhook_url?,email?,web_push_enabled}（企微 URL 做 SSRF 校验：仅 https 且域名在白名单 qyapi.weixin.qq.com，demo 允许配置 ALERT_WEBHOOK_ALLOWLIST 追加本地 mock 域名）
+- GET /api/alerts -> [alert]  PUT /api/alert-settings {wecom_webhook_url?,email?,web_push_enabled,high_score_threshold=70,cooldown_minutes=30,alert_on_health=true}（高分/掉线/需重新验证推企业微信，同类冷却合并防刷屏）（企微 URL 做 SSRF 校验：仅 https 且域名在白名单 qyapi.weixin.qq.com，demo 允许配置 ALERT_WEBHOOK_ALLOWLIST 追加本地 mock 域名）
 - GET /api/alert-settings
 - POST /api/alerts/test -> {ok,delivered:[..]}
 - GET/POST/DELETE /api/suppressions （{platform,external_id,kind:author|community,note}）
-- GET /api/audit-logs?limit= -> [log]
+- GET /api/audit-logs?limit=&action=&from=YYYY-MM-DD&to=YYYY-MM-DD -> [log]
 - GET /api/health/connections -> [{source_id,kind,name,status,last_heartbeat_at,last_message_at,error_code}]
 - GET /api/stats/roi?days=30 -> {funnel:{leads,replied,connected,negotiating,won,lost,invalid},deal_amount_cny,by_platform:[],by_category:[],median_first_response_minutes,feedback_marked_ratio}
 - GET /api/stats/weekly-report -> {text,metrics:{...}}

@@ -25,7 +25,7 @@ export default function Qq() {
   return (
     <div>
       <PageHead title="QQ 实例" desc="模式 B 平台托管 · 只读监听白名单群与 QQ 频道子频道 · 不自动发消息">
-        <button className="btn" onClick={reload}>↻ 刷新</button>
+        <button className="btn" onClick={reload}>刷新</button>
       </PageHead>
       <div className="alert warn">账号风险提示：QQ 个人账号接入存在被限制/封禁风险。系统仅只读监听你勾选的白名单群/频道子频道，发送类操作被服务端硬拦截。建议使用小号并控制监听群数量。</div>
       <div className="card mb"><h3>创建实例</h3>
@@ -82,7 +82,7 @@ export default function Qq() {
   );
 }
 
-function InstanceDetail({ id, onStateChange }: { id: string; onStateChange: () => void }) {
+export function InstanceDetail({ id, onStateChange }: { id: string; onStateChange: () => void }) {
   const [inst, setInst] = useState<any>(null); const [qr, setQr] = useState<any>(null);
   const [groups, setGroups] = useState<any[]>([]); const [gLoading, setGLoading] = useState(false);
   const [guildNote, setGuildNote] = useState('');

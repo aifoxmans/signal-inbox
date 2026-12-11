@@ -269,6 +269,9 @@ pub struct Alert {
     pub created_ts: i64,
 }
 
+fn default_threshold() -> i64 { 70 }
+fn default_cooldown() -> i64 { 30 }
+fn default_true() -> bool { true }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AlertSettings {
     pub id: Uuid, // == tenant_id
@@ -276,6 +279,27 @@ pub struct AlertSettings {
     pub wecom_webhook_url: Option<String>,
     pub email: Option<String>,
     pub web_push_enabled: bool,
+    #[serde(default = "default_threshold")]
+    pub high_score_threshold: i64,
+    #[serde(default = "default_cooldown")]
+    pub cooldown_minutes: i64,
+    #[serde(default = "default_true")]
+    pub alert_on_health: bool,
+    pub updated_at: String,
+}
+
+/// Tenant LLM config (OpenAI-compatible). api_key stored AES-GCM
+/// encrypted (same mechanism as proxy passwords), never returned.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LlmSettings {
+    pub id: Uuid, // == tenant_id
+    pub tenant_id: Uuid,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key_enc: String,
+    pub model: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub updated_at: String,
 }
 

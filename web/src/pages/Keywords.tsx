@@ -29,7 +29,7 @@ export default function Keywords() {
   return (
     <div>
       <PageHead title="关键词包" desc="预筛规则：品类词决定看什么，意图词决定是不是想买，排除词过滤噪声">
-        <button className="btn" onClick={reload}>↻ 刷新</button>
+        <button className="btn" onClick={reload}>刷新</button>
       </PageHead>
       <div className="card mb"><h3>新增关键词</h3>
         <div className="toolbar" style={{ marginBottom: 0 }}>

@@ -2,10 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { api, getToken, registerToast, registerUnauthorized, setToken, showError, toast } from './api';
 import { Badge, Loading } from './components/ui';
 import Inbox from './pages/Inbox';
-import Sources from './pages/Sources';
-import Qq from './pages/Qq';
-import Telegram from './pages/Telegram';
-import Manual from './pages/Manual';
+import Channels from './pages/Channels';
+import { Icon } from './components/icons';
 import Keywords from './pages/Keywords';
 import Offer from './pages/Offer';
 import Health from './pages/Health';
@@ -15,27 +13,26 @@ import Settings from './pages/Settings';
 
 const NAV: { group: string; items: { path: string; label: string; icon: string }[] }[] = [
   { group: '线索', items: [
-    { path: 'inbox', label: '线索收件箱', icon: '◎' },
-    { path: 'manual', label: '手动提交', icon: '✎' },
-    { path: 'roi', label: 'ROI 看板', icon: '▦' },
+    { path: 'inbox', label: '线索收件箱', icon: 'inbox' },
+    { path: 'roi', label: 'ROI 看板', icon: 'chart' },
   ]},
-  { group: '数据源', items: [
-    { path: 'sources', label: '数据源', icon: '⬢' },
-    { path: 'qq', label: 'QQ 实例', icon: '◉' },
-    { path: 'telegram', label: 'Telegram', icon: '✈' },
-    { path: 'health', label: '连接健康', icon: '♥' },
+  { group: '渠道', items: [
+    { path: 'channels', label: '渠道端', icon: 'channels' },
+    { path: 'health', label: '连接健康', icon: 'heart' },
   ]},
   { group: '配置', items: [
-    { path: 'keywords', label: '关键词包', icon: '⚿' },
-    { path: 'offer', label: 'Offer Profile', icon: '▤' },
-    { path: 'billing', label: '套餐计费', icon: '¥' },
-    { path: 'settings', label: '设置', icon: '⚙' },
+    { path: 'keywords', label: '关键词包', icon: 'key' },
+    { path: 'offer', label: 'Offer Profile', icon: 'offer' },
+    { path: 'billing', label: '套餐计费', icon: 'wallet' },
+    { path: 'settings', label: '设置', icon: 'gear' },
   ]},
 ];
 const PAGES: Record<string, React.ComponentType> = {
-  inbox: Inbox, manual: Manual, roi: Roi, sources: Sources, qq: Qq,
-  telegram: Telegram, health: Health, keywords: Keywords, offer: Offer,
+  inbox: Inbox, roi: Roi, channels: Channels,
+  health: Health, keywords: Keywords, offer: Offer,
   billing: Billing, settings: Settings,
+  // legacy hashes land on the unified channel wall
+  manual: Inbox, sources: Channels, qq: Channels, telegram: Channels,
 };
 
 const params = new URLSearchParams(window.location.search);
@@ -122,7 +119,7 @@ export default function App() {
               <div className="nav-group">{g.group}</div>
               {g.items.map(it => (
                 <a key={it.path} href={`#/${it.path}`} className={route === it.path ? 'active' : ''}
-                  onClick={() => setMenuOpen(false)}><span>{it.icon}</span>{it.label}</a>
+                  onClick={() => setMenuOpen(false)}><Icon name={it.icon} size={17}/>{it.label}</a>
               ))}
             </React.Fragment>
           ))}
@@ -133,12 +130,12 @@ export default function App() {
       </aside>
       <div className="main">
         <header className="topbar">
-          <button className="menu-btn" onClick={() => setMenuOpen(!menuOpen)}>☰</button>
+          <button className="menu-btn" onClick={() => setMenuOpen(!menuOpen)}><Icon name="menu" size={22}/></button>
           <span className="tenant">{tenant.name || '我的租户'}</span>
           {plan && <Badge tone="blue">{plan}</Badge>}
           {EMBED && <Badge tone="cyan">ERP 内嵌</Badge>}
           <span className="grow" />
-          {sys?.llm_degraded && <Badge tone="orange">⚠ LLM 降级中（规则评分）</Badge>}
+          {sys?.llm_degraded && <Badge tone="orange">LLM 降级中（规则评分）</Badge>}
           {sys && !sys.llm_configured && !sys.llm_degraded && <Badge tone="orange">LLM 未配置</Badge>}
           <span className="muted small hide-m">{user.email}</span>
           <button className="btn sm" onClick={logout}>退出</button>

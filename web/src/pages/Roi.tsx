@@ -35,7 +35,7 @@ export default function Roi() {
         <select style={{ width: 130 }} value={days} onChange={e => setDays(Number(e.target.value))}>
           <option value={7}>近 7 天</option><option value={30}>近 30 天</option><option value={90}>近 90 天</option>
         </select>
-        <button className="btn" onClick={() => { roi.reload(); weekly.reload(); }}>↻ 刷新</button>
+        <button className="btn" onClick={() => { roi.reload(); weekly.reload(); }}>刷新</button>
       </PageHead>
       {roi.loading ? <div className="card"><Loading /></div>
         : roi.error ? <div className="card"><ErrorBox msg={roi.error} onRetry={roi.reload} /></div>

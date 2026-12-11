@@ -1,0 +1,236 @@
+import React, { useEffect, useState } from 'react';
+import { api, fmtTime, showError, toast } from '../api';
+import { Badge, ConnBadge, Empty, ErrorBox, Loading, Modal, PageHead, Switch, useLoad } from '../components/ui';
+import { Icon, channelIcon } from '../components/icons';
+import { emptyProxy, ProxyBadge, ProxyEditor, ProxyFields, proxyPayload, ProxyForm } from '../components/ProxyFields';
+import { InstanceDetail } from './Qq';
+import { TgChats } from './Telegram';
+
+const KIND_LABEL: Record<string, string> = {
+  qq: 'QQ · NTQQ 实例', telegram: 'Telegram · MTProto', discord: 'Discord Bot',
+  reddit: 'Reddit', manual: '手动提交',
+};
+const needsVerify = (c: any) =>
+  c.status === 'awaiting_verify' || ['awaiting_qr', 'needs_verify', 'awaiting_code', 'awaiting_password', 'qr_scanned'].includes(c.raw_state);
+
+export default function Channels() {
+  const { data, loading, error, reload } = useLoad<any[]>(() => api.get('/api/channels'));
+  const [createOpen, setCreateOpen] = useState(false);
+  const [drawer, setDrawer] = useState<any>(null);
+  useEffect(() => { const t = setInterval(reload, 15000); return () => clearInterval(t); }, []); // eslint-disable-line
+  const verifyCount = (data || []).filter(needsVerify).length;
+  return (
+    <div>
+      <PageHead title="渠道端" desc="所有渠道实例统一管理 · 只读监听白名单群 · 不自动发消息 · 状态以实例为准">
+        <button className="btn" onClick={reload}><Icon name="refresh" size={15}/> 刷新</button>
+        <button className="btn primary" onClick={() => setCreateOpen(true)}><Icon name="plus" size={15}/> 新增渠道</button>
+      </PageHead>
+      {verifyCount > 0 && <div className="alert warn"><Icon name="alert"/> {verifyCount} 个渠道需要重新扫码/验证码验证，点卡片上的「去验证」处理，避免漏线索。</div>}
+      {loading ? <div className="card"><Loading /></div>
+        : error ? <div className="card"><ErrorBox msg={error} onRetry={reload} /></div>
+        : !data?.length ? <div className="card"><Empty text="暂无渠道实例" hint="点「新增渠道」接入 QQ / Telegram / Discord / Reddit" /></div>
+        : <div className="channel-grid">
+            {data.map(c => <ChannelCard key={c.channel_id} c={c} reload={reload} open={setDrawer} />)}
+          </div>}
+      {createOpen && <CreateModal onClose={() => setCreateOpen(false)} reload={reload} open={setDrawer} />}
+      {drawer && <ChannelDrawer c={drawer} onClose={() => setDrawer(null)} reload={reload} />}
+    </div>
+  );
+}
+
+function ChannelCard({ c, reload, open }: { c: any; reload: () => void; open: (c: any) => void }) {
+  const act = async (fn: () => Promise<any>, ok: string) => {
+    try { const r = await fn(); toast(r?.message || ok, 'ok'); reload(); } catch (e) { showError(e); }
+  };
+  return (
+    <div className={`channel-card st-${c.status}`}>
+      <div className="channel-head">
+        <div className={`channel-ico ${c.kind in KIND_LABEL ? c.kind : 'other'}`}><Icon name={channelIcon(c.kind)} size={22}/></div>
+        <div className="grow" style={{ minWidth: 0 }}>
+          <div className="channel-name">{c.name}</div>
+          <div className="channel-sub">{KIND_LABEL[c.kind] || c.kind} · Tier {c.tier}</div>
+        </div>
+        <ConnBadge s={c.raw_state || c.status} />
+      </div>
+      {needsVerify(c) && <div className="verify-banner"><Icon name="alert" size={15}/>
+        <span className="grow">需重新验证登录</span>
+        <button className="btn sm primary" onClick={() => open(c)}>去验证</button></div>}
+      <div className="channel-meta">
+        <span>账号 <b>{c.account_label || '—'}</b></span>
+        <span>今日线索 <b>{c.leads_today ?? 0}</b></span>
+        <span>监听群 <b>{c.communities_enabled ?? 0}/{c.communities_total ?? 0}</b></span>
+        <span>心跳 <b>{fmtTime(c.last_heartbeat_at)}</b></span>
+        <span>最近消息 <b>{fmtTime(c.last_message_at)}</b></span>
+        <span><ProxyBadge proxy={c.proxy} /></span>
+      </div>
+      {c.last_error && <div className="small" style={{ color: '#b91c1c', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={c.last_error}>{c.last_error}</div>}
+      <div className="channel-actions">
+        <button className="btn sm primary" onClick={() => open(c)}>
+          {c.kind === 'qq' ? '登录 / 白名单' : c.kind === 'telegram' ? '验证 / 白名单' : '配置 / 白名单'}</button>
+        {c.kind === 'qq' && c.raw_state !== 'archived' && <>
+          <button className="btn sm" onClick={() => act(() => api.post(`/api/qq/instances/${c.channel_id}/restart`), '已请求重启')}>重启</button>
+          <button className="btn sm" onClick={() => confirm('归档该实例？停止容器，登录卷保留；归档后可彻底删除。') &&
+            act(() => api.del(`/api/qq/instances/${c.channel_id}`), '已归档')}>归档</button>
+        </>}
+        {c.kind === 'qq' && c.raw_state === 'archived' &&
+          <button className="btn sm danger" onClick={() => confirm('彻底删除该已归档实例？容器、登录卷、实例与白名单记录将删除，线索保留。此操作不可恢复。') &&
+            act(() => api.del(`/api/qq/instances/${c.channel_id}/purge`), '已彻底删除')}>彻底删除</button>}
+        {c.kind === 'telegram' && <>
+          <button className="btn sm" onClick={() => act(() => api.post(`/api/telegram/sessions/${c.channel_id}/reconnect`), '已请求重连')}>重连</button>
+          <button className="btn sm" onClick={() => confirm('销毁该 Telegram 会话？记录与登录态彻底删除，线索保留。') &&
+            act(() => api.del(`/api/telegram/sessions/${c.channel_id}`), '会话已销毁')}>销毁</button>
+        </>}
+        {!['qq', 'telegram'].includes(c.kind) && c.source_id &&
+          <button className="btn sm" onClick={() => confirm(`删除渠道「${c.name}」？`) &&
+            act(() => api.del(`/api/sources/${c.source_id}`), '已删除')}>删除</button>}
+      </div>
+    </div>
+  );
+}
+
+function ChannelDrawer({ c, onClose, reload }: { c: any; onClose: () => void; reload: () => void }) {
+  useEffect(() => {
+    const fn = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', fn);
+    return () => window.removeEventListener('keydown', fn);
+  }, [onClose]);
+  return (<>
+    <div className="drawer-mask" onClick={onClose} />
+    <aside className="drawer">
+      <div className="drawer-head">
+        <div className="row">
+          <div className={`channel-ico ${c.kind in KIND_LABEL ? c.kind : 'other'}`}><Icon name={channelIcon(c.kind)} size={22}/></div>
+          <div><h2>{c.name}</h2><div className="muted small">{KIND_LABEL[c.kind] || c.kind} · <ConnBadge s={c.raw_state || c.status} /></div></div>
+        </div>
+        <button className="btn sm" onClick={onClose}><Icon name="x" size={15}/> 关闭</button>
+      </div>
+      {c.source_id && c.kind !== 'manual' &&
+        <div className="section"><ProxyEditor sourceId={c.source_id} kind={c.kind} proxy={c.proxy} onChanged={reload} /></div>}
+      {c.kind === 'qq' && <div className="section"><InstanceDetail id={c.channel_id} onStateChange={reload} /></div>}
+      {c.kind === 'telegram' && <>
+        <TgVerify c={c} reload={reload} />
+        <div className="section"><TgChats id={c.channel_id} /></div>
+      </>}
+      {!['qq', 'telegram'].includes(c.kind) && c.source_id && <SourceCommunities sourceId={c.source_id} />}
+    </aside>
+  </>);
+}
+
+function TgVerify({ c, reload }: { c: any; reload: () => void }) {
+  const [code, setCode] = useState(''); const [password, setPassword] = useState(''); const [busy, setBusy] = useState(false);
+  if (!['awaiting_code', 'awaiting_password'].includes(c.raw_state)) return null;
+  return (
+    <div className="section"><h4>验证码登录</h4>
+      <div className="alert info">{c.raw_state === 'awaiting_password'
+        ? '验证码已通过，请输入两步验证（2FA）密码。' : '请输入 Telegram 收到的验证码；开启两步验证的账号再填 2FA 密码。验证码与密码不落库。'}</div>
+      <div className="toolbar" style={{ marginBottom: 0 }}>
+        <div className="field"><label>验证码</label><input value={code} onChange={e => setCode(e.target.value)} /></div>
+        <div className="field wide"><label>2FA 密码（可选）</label>
+          <input type="password" value={password} onChange={e => setPassword(e.target.value)} /></div>
+        <button className="btn primary" disabled={busy} onClick={async () => {
+          setBusy(true);
+          try {
+            const r = await api.post(`/api/telegram/sessions/${c.channel_id}/verify`,
+              { code: code.trim(), ...(password ? { password } : {}) });
+            toast(r.state === 'awaiting_password' ? '请填写 2FA 密码' : 'Telegram 会话已上线', 'ok'); reload();
+          } catch (e) { showError(e); } finally { setBusy(false); }
+        }}>{busy ? '验证中…' : '验证并上线'}</button>
+      </div>
+    </div>
+  );
+}
+
+function SourceCommunities({ sourceId }: { sourceId: string }) {
+  const { data, loading, error, reload } = useLoad<any[]>(() => api.get(`/api/sources/${sourceId}/communities`), [sourceId]);
+  const [extId, setExtId] = useState(''); const [name, setName] = useState('');
+  return (
+    <div className="section"><h4>群 / 社区白名单</h4>
+      <div className="small muted mb">只有开启开关的群才会被监听（默认关闭）。</div>
+      {loading ? <Loading /> : error ? <ErrorBox msg={error} onRetry={reload} />
+        : !data?.length ? <Empty text="暂无群/社区" hint="在下方手动登记" />
+        : data.map(cm => (
+          <div key={cm.id} className="row" style={{ padding: '8px 0', borderBottom: '1px solid #e2e8f0' }}>
+            <Switch checked={!!cm.enabled} onChange={async v => {
+              try { await api.put(`/api/communities/${cm.id}`, { enabled: v }); reload(); } catch (e) { showError(e); }
+            }} />
+            <div className="grow"><b>{cm.name}</b> <span className="muted small mono">{cm.external_id}</span></div>
+            <Badge tone={cm.enabled ? 'green' : 'gray'}>{cm.enabled ? '监听中' : '未启用'}</Badge>
+          </div>))}
+      <div className="toolbar mt" style={{ marginBottom: 0 }}>
+        <div className="field"><label>外部 ID</label><input value={extId} onChange={e => setExtId(e.target.value)} /></div>
+        <div className="field wide"><label>名称</label><input value={name} onChange={e => setName(e.target.value)} /></div>
+        <button className="btn" disabled={!extId.trim()} onClick={async () => {
+          try {
+            await api.post(`/api/sources/${sourceId}/communities`,
+              { external_id: extId.trim(), name: name.trim() || extId.trim() });
+            toast('已登记（默认未启用）', 'ok'); setExtId(''); setName(''); reload();
+          } catch (e) { showError(e); }
+        }}>登记群</button>
+      </div>
+    </div>
+  );
+}
+
+function CreateModal({ onClose, reload, open }: { onClose: () => void; reload: () => void; open: (c: any) => void }) {
+  const [kind, setKind] = useState('qq'); const [name, setName] = useState('');
+  const [phone, setPhone] = useState(''); const [riskAck, setRiskAck] = useState(false);
+  const [guildId, setGuildId] = useState(''); const [botToken, setBotToken] = useState('');
+  const [subreddit, setSubreddit] = useState(''); const [busy, setBusy] = useState(false);
+  const [proxy, setProxy] = useState<ProxyForm>(emptyProxy());
+  const tier2 = kind === 'qq' || kind === 'telegram';
+  const create = async () => {
+    if (tier2 && !riskAck) return toast('个人账号接入必须勾选风险确认', 'err');
+    setBusy(true);
+    try {
+      const p = kind === 'manual' ? undefined : proxyPayload(proxy);
+      let r: any;
+      if (kind === 'qq') r = await api.post('/api/qq/instances', { ...(name.trim() ? { name: name.trim() } : {}), ...(p ? { proxy: p } : {}) });
+      else if (kind === 'telegram') {
+        if (!phone.trim()) return toast('请填写手机号（含国家码）', 'err');
+        r = await api.post('/api/telegram/sessions', { phone: phone.trim(), risk_ack: true, ...(p ? { proxy: p } : {}) });
+      } else if (kind === 'discord') r = await api.post('/api/discord/connect',
+        { guild_id: guildId.trim() || undefined, bot_token: botToken || undefined, ...(p ? { proxy: p } : {}) });
+      else if (kind === 'reddit') r = await api.post('/api/reddit/connect',
+        { subreddit: subreddit.trim(), ...(p ? { proxy: p } : {}) });
+      else r = await api.post('/api/sources', { kind, name: name.trim() || '手动提交', risk_ack: false });
+      toast('渠道已创建', 'ok'); onClose(); reload();
+      if (kind === 'qq' || kind === 'telegram') {
+        const list = await api.get('/api/channels');
+        const c = (list || []).find((x: any) => x.channel_id === r.id);
+        if (c) open(c);
+      }
+    } catch (e) { showError(e); } finally { setBusy(false); }
+  };
+  return (
+    <Modal title="新增渠道" onClose={onClose} wide>
+      <div className="row mb">
+        {Object.entries(KIND_LABEL).map(([k, label]) => (
+          <button key={k} className={`btn ${kind === k ? 'primary' : ''}`} onClick={() => { setKind(k); setRiskAck(false); }}>
+            <Icon name={channelIcon(k)} size={16}/> {label.split(' ·')[0]}</button>
+        ))}
+      </div>
+      {kind === 'qq' && <div className="field"><label>实例名称（可选）</label>
+        <input placeholder="如：QQ 小号 1" value={name} onChange={e => setName(e.target.value)} /></div>}
+      {kind === 'telegram' && <div className="field"><label>手机号（含国家码）</label>
+        <input placeholder="+8613800000000" value={phone} onChange={e => setPhone(e.target.value)} /></div>}
+      {kind === 'discord' && <div className="grid2">
+        <div><label>Guild ID</label><input value={guildId} onChange={e => setGuildId(e.target.value)} /></div>
+        <div><label>Bot Token（不回显）</label><input type="password" value={botToken} onChange={e => setBotToken(e.target.value)} /></div>
+      </div>}
+      {kind === 'reddit' && <div className="field"><label>Subreddit</label>
+        <input placeholder="如 crossborder" value={subreddit} onChange={e => setSubreddit(e.target.value)} /></div>}
+      {kind === 'manual' && <div className="alert info">手动提交渠道：在线索收件箱点「手动提交」粘贴文本评分入库，无需登录。</div>}
+      {kind !== 'manual' && <ProxyFields value={proxy} onChange={setProxy} kind={kind} />}
+      {tier2 && <div className="alert warn mt">
+        个人账号接入存在违反平台服务条款、账号被限制或封禁的风险。系统仅只读监听你显式启用的白名单群，不自动发送、不抓取成员名单。
+        <label className="check-line mt"><input type="checkbox" checked={riskAck} onChange={e => setRiskAck(e.target.checked)} />
+          <span>我已知晓风险并确认已获授权</span></label>
+      </div>}
+      <div className="btn-row mt">
+        <button className="btn primary" disabled={busy} onClick={create}>
+          {busy ? '创建中…' : kind === 'qq' ? '创建并扫码登录' : kind === 'telegram' ? '发送验证码' : '创建'}</button>
+        <button className="btn" onClick={onClose}>取消</button>
+      </div>
+    </Modal>
+  );
+}
