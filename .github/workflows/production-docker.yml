@@ -23,6 +23,11 @@ env:
   GHCR_REGISTRY: ghcr.io
   GHCR_IMAGE: ghcr.io/aifoxmans/signal-inbox
   APP_TAG_PREFIX: signal-inbox
+  # NapCat pinned version: single source for the TCR mirror tag and the
+  # server-side pre-pull/re-tag. Keep docker-compose.prod.yml's
+  # NAPCAT_IMAGE default in sync when bumping (see docs/DEPLOY.md).
+  NAPCAT_VERSION: v4.18.28
+  NAPCAT_IMAGE: mlikiowa/napcat-docker
 
 jobs:
   build-and-deploy:
@@ -105,6 +110,23 @@ jobs:
           timeout 40m docker push "${TCR_IMAGE}:${APP_TAG_PREFIX}-${{ github.sha }}"
           timeout 40m docker push "${TCR_IMAGE}:${APP_TAG_PREFIX}-latest"
 
+      # Mirror the pinned NapCat image Docker Hub -> TCR: the production
+      # server (mainland) cannot pull Docker Hub, so QQ instance creation
+      # would fail with QQ_PROVISION_FAILED. The deploy step pre-pulls it
+      # from TCR on the server and re-tags it to the upstream name, so the
+      # in-container docker CLI (no TCR credentials) hits the local image.
+      - name: Mirror NapCat image to TCR
+        if: ${{ inputs.deploy_existing_sha == '' }}
+        shell: bash
+        env:
+          TCR_IMAGE: ${{ secrets.TCR_REGISTRY }}/${{ secrets.TCR_NAMESPACE }}/${{ secrets.TCR_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          docker pull "${NAPCAT_IMAGE}:${NAPCAT_VERSION}"
+          docker tag "${NAPCAT_IMAGE}:${NAPCAT_VERSION}" \
+            "${TCR_IMAGE}:${APP_TAG_PREFIX}-napcat-${NAPCAT_VERSION}"
+          timeout 40m docker push "${TCR_IMAGE}:${APP_TAG_PREFIX}-napcat-${NAPCAT_VERSION}"
+
       - name: Configure SSH
         shell: bash
         env:
@@ -158,6 +180,7 @@ jobs:
             printf '%s\n' "$IMAGE_NAMESPACE"
             printf '%s\n' "$IMAGE_NAME"
             printf '%s\n' "$IMAGE_TAG"
+            printf '%s\n' "$NAPCAT_VERSION"
             printf '%s\n' "$TCR_USERNAME"
             printf '%s' "$TCR_PASSWORD"
             printf '\n'
@@ -168,7 +191,8 @@ jobs:
             IMAGE_NAMESPACE=$3
             IMAGE_NAME=$4
             IMAGE_TAG=$5
-            # The wrapper has already used stdin lines 6-7 (TCR credentials)
+            NAPCAT_VERSION=$6
+            # The wrapper has already used stdin lines 7-8 (TCR credentials)
             # for `docker login` on the server before exec'ing this script.
             cd "$DEPLOY_PATH"
             test -f docker-compose.yml
@@ -186,6 +210,20 @@ jobs:
               fi
               sleep $((attempt * 20))
             done
+
+            # Pre-pull NapCat from TCR (server cannot reach Docker Hub) and
+            # re-tag to the upstream name the QQ instance driver expects.
+            # The server container's docker CLI has no TCR credentials, so
+            # this must happen here as the deploy user. Failure only warns:
+            # the main service still deploys, QQ creation will error until
+            # the image is present.
+            NAPCAT_TCR_IMAGE="$IMAGE_REGISTRY/$IMAGE_NAMESPACE/$IMAGE_NAME:signal-inbox-napcat-$NAPCAT_VERSION"
+            if docker pull "$NAPCAT_TCR_IMAGE"; then
+              docker tag "$NAPCAT_TCR_IMAGE" "mlikiowa/napcat-docker:$NAPCAT_VERSION"
+              echo "NapCat image ready: mlikiowa/napcat-docker:$NAPCAT_VERSION"
+            else
+              echo "WARNING: NapCat pre-pull from TCR failed ($NAPCAT_TCR_IMAGE); QQ instance creation will fail until it succeeds" >&2
+            fi
 
             docker compose up -d --remove-orphans
 
@@ -212,4 +250,4 @@ jobs:
             -o ServerAliveInterval=30 \
             -o ServerAliveCountMax=4 \
             "$DEPLOY_USER@$DEPLOY_HOST" \
-            'IFS= read -r deploy_path && IFS= read -r image_registry && IFS= read -r image_namespace && IFS= read -r image_name && IFS= read -r image_tag && IFS= read -r tcr_user && IFS= read -r tcr_password && printf "%s" "$tcr_password" | docker login "$image_registry" -u "$tcr_user" --password-stdin >/dev/null && exec sh -s -- "$deploy_path" "$image_registry" "$image_namespace" "$image_name" "$image_tag"'
+            'IFS= read -r deploy_path && IFS= read -r image_registry && IFS= read -r image_namespace && IFS= read -r image_name && IFS= read -r image_tag && IFS= read -r napcat_version && IFS= read -r tcr_user && IFS= read -r tcr_password && printf "%s" "$tcr_password" | docker login "$image_registry" -u "$tcr_user" --password-stdin >/dev/null && exec sh -s -- "$deploy_path" "$image_registry" "$image_namespace" "$image_name" "$image_tag" "$napcat_version"'

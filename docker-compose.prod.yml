@@ -52,6 +52,10 @@ services:
       ERP_BASE_URL: ${ERP_BASE_URL:-}
       ERP_SHARED_SECRET: ${ERP_SHARED_SECRET:-}
       ALERT_WEBHOOK_ALLOWLIST: ${ALERT_WEBHOOK_ALLOWLIST:-}
+      # Pinned NapCat version: keep in sync with NAPCAT_VERSION in
+      # .github/workflows/production-docker.yml. The server cannot pull
+      # Docker Hub; the deploy workflow mirrors this image to TCR and
+      # pre-pulls/re-tags it on the server under this upstream name.
       NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
       DOCKER_ENABLED: ${DOCKER_ENABLED:-true}
       QQ_DOCKER_NETWORK: ${QQ_DOCKER_NETWORK:-signal-inbox_default}

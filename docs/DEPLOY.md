@@ -73,12 +73,26 @@ WEBUI_TOKEN）取回展示，5 分钟未扫码实例过期归档、容器销毁�
 保留）。生产环境 docker 失败会明确报错，不回退 mock；mock 仅
 `DEMO_MODE=true`。
 
+NapCat 镜像分发（服务器在国内拉不动 Docker Hub）：workflow 的
+`Mirror NapCat image to TCR` 步骤在 runner 上 pull 钉版镜像、tag 为
+`signal-inbox-napcat-<版本>` 推到同一 TCR 仓库；部署脚本在
+`compose up` 前以 `signaldeploy` 从 TCR 预拉并回 tag 为
+`mlikiowa/napcat-docker:<版本>`，这样 server 容器内的 docker CLI
+（无 TCR 凭据）建实例时直接命中本地镜像、不再触发 Docker Hub 拉取。
+预拉失败只打印 WARNING 不阻断主服务部署，但 QQ 建实例会报错
+（`QQ_PROVISION_FAILED`），直至镜像就位。版本号集中在 workflow 的
+`NAPCAT_VERSION` env；升级 NapCat 时同步改 workflow 的
+`NAPCAT_VERSION` 与 `docker-compose.prod.yml` 的 `NAPCAT_IMAGE`
+默认值（及 `.env.example`），push 后新版镜像自动镜像+预拉；
+服务器 `.env` 若显式设了 `NAPCAT_IMAGE` 也要同步。验证：
+`sudo -u signaldeploy docker images | grep napcat` 应有钉版镜像。
+
 ⚠️ 安全边界：docker.sock 等价宿主机 root——`server` 容器被攻破即宿主机
 被攻破。TODO（租户量上来前）：拆独立 instance-agent 服务或独立节点，
 仅由它持有 sock，主服务改走内部 API；届时 QQ 实例也可与主站 IP 分离。
 
 真测步骤：部署后登录后台 → QQ 实例 → 创建并扫码登录 → 等二维码出现
-（容器首次拉镜像可能需几分钟）→ 手机 QQ 小号扫码确认 → 状态变
+（镜像已由部署预拉，二维码应较快出现）→ 手机 QQ 小号扫码确认 → 状态变
 online 后同步群列表、勾选白名单 → 群里发一条带关键词消息验证线索
 入箱。服务器排查：`docker ps | grep signal-qq`、
 `docker logs signal-qq-<id>`。
