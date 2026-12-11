@@ -1,4 +1,4 @@
-# 多阶段构建：前端 + Rust 后端（postgres feature）
+# 多阶段构建：前端 + Rust 后端（postgres + telegram-mtproto features）
 FROM node:24-alpine AS web
 WORKDIR /build/web
 COPY web/package*.json ./
@@ -9,7 +9,7 @@ RUN npm run build
 FROM rust:1-bookworm AS server
 WORKDIR /build
 COPY server/ ./server/
-RUN cd server && cargo build --release -j2 --features postgres && cp target/release/signal-inbox-server /usr/local/bin/signal-inbox-server
+RUN cd server && cargo build --release -j2 --features postgres,telegram-mtproto && cp target/release/signal-inbox-server /usr/local/bin/signal-inbox-server
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl postgresql-client && rm -rf /var/lib/apt/lists/*

@@ -57,8 +57,17 @@ services:
       HEALTH_CHECK_SECS: ${HEALTH_CHECK_SECS:-60}
       PLATFORM_ADMIN_EMAIL: ${PLATFORM_ADMIN_EMAIL:-}
       PLATFORM_ADMIN_PASSWORD: ${PLATFORM_ADMIN_PASSWORD:-}
+      # Telegram MTProto (user account, not Bot API). Both set + DEMO_MODE
+      # off => real login; unset => TG login refused in production.
+      TG_API_ID: ${TG_API_ID:-}
+      TG_API_HASH: ${TG_API_HASH:-}
+      TG_SESSION_DIR: /data/tg-sessions
     ports:
       - "127.0.0.1:18080:8080"
+    volumes:
+      # Persisted grammers session files (per tenant/account); login
+      # state survives container rebuilds, restored on startup.
+      - signal_data:/data
     # QQ Mode-B instances are created dynamically by the instance manager
     # (one container per account), not declared statically here. Enabling
     # real Docker-driven instances requires mounting docker.sock or a
@@ -84,5 +93,6 @@ services:
 
 volumes:
   pgdata:
+  signal_data:
   napcat-config:
   napcat-qq:

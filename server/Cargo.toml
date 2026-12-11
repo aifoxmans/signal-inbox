@@ -18,7 +18,7 @@ default = []
 postgres = ["dep:sqlx"]
 # Telegram MTProto adapter (grammers). Off by default; the mock driver is
 # used unless this is enabled AND a real session is configured.
-telegram-mtproto = ["dep:grammers-client"]
+telegram-mtproto = ["dep:grammers-client", "dep:grammers-mtsender"]
 
 [dependencies]
 axum = { version = "0.7", features = ["ws", "macros"] }
@@ -38,6 +38,9 @@ tower-http = { version = "0.5", features = ["cors"] }
 url = "2"
 sqlx = { version = "0.8", optional = true, default-features = false, features = ["runtime-tokio-rustls", "postgres", "uuid", "json"] }
 grammers-client = { version = "0.7", optional = true }
+# Same version as grammers-client's transitive dep; needed because
+# grammers-client does not re-export AuthorizationError.
+grammers-mtsender = { version = "0.7", optional = true }
 
 [dev-dependencies]
 tokio-tungstenite = "0.21"

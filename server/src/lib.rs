@@ -13,7 +13,7 @@ pub mod util;
 use axum::{routing::{delete, get, post, put}, Router};
 use config::Config;
 use pipeline::PipelineState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use store::Store;
 use tower_http::cors::CorsLayer;
@@ -29,6 +29,11 @@ pub struct AppState {
     pub qq_ws: Arc<Mutex<HashMap<Uuid, tokio::sync::mpsc::UnboundedSender<String>>>>,
     /// telegram session leases: session_id -> (owner, expires_ts)
     pub tg_leases: Arc<Mutex<HashMap<Uuid, (String, i64)>>>,
+    /// in-flight real TG logins (client + login token, memory only;
+    /// codes/2FA passwords are never stored here or anywhere)
+    pub tg_pending: Arc<Mutex<HashMap<Uuid, telegram::PendingLogin>>>,
+    /// session ids with a live update-loop task (duplicate-loop guard)
+    pub tg_running: Arc<Mutex<HashSet<Uuid>>>,
     pub started_ts: i64,
 }
 
@@ -43,6 +48,8 @@ impl AppState {
                 .build().expect("http client"),
             qq_ws: Arc::new(Mutex::new(HashMap::new())),
             tg_leases: Arc::new(Mutex::new(HashMap::new())),
+            tg_pending: Arc::new(Mutex::new(HashMap::new())),
+            tg_running: Arc::new(Mutex::new(HashSet::new())),
             started_ts: util::now_ts(),
         }
     }
@@ -140,6 +147,9 @@ pub fn build_app(state: AppState) -> Router {
 /// Background tasks: job worker, QR reaper, health check, hourly digest check.
 pub fn spawn_background(state: AppState) {
     pipeline::spawn_worker(state.clone());
+    // Resume real Telegram sessions persisted on the data volume.
+    let st = state.clone();
+    tokio::spawn(async move { telegram::restore_sessions(&st).await; });
     let health_secs = state.config.health_check_secs;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(health_secs));

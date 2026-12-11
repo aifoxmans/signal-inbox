@@ -282,6 +282,8 @@ pub async fn system_status(State(state): State<AppState>) -> Json<Value> {
         "store": state.store.kind(),
         "demo_mode": state.config.demo_mode,
         "llm_configured": state.config.llm_configured(),
+        "tg_configured": state.config.tg_configured(),
+        "tg_real_mode": crate::telegram::real_mode(&state),
         "llm_degraded": !state.config.llm_configured(),
         "uptime_seconds": now_ts() - state.started_ts,
         "counts": {"tenants": tenants.len(), "leads": leads.len(),

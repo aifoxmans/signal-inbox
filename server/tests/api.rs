@@ -472,3 +472,27 @@ async fn platform_admin_seed_idempotent_login_and_forbidden() {
     let (s, _) = call(&app, "GET", "/api/platform/tenants", None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
+
+/// Production (DEMO_MODE off) without TG_API_ID/TG_API_HASH must refuse TG
+/// login explicitly instead of silently mocking it; config Debug must
+/// never leak the api_hash.
+#[tokio::test]
+async fn telegram_prod_unconfigured_refused_and_hash_redacted() {
+    let mut config = Config::default();
+    config.demo_mode = false;
+    config.spawn_background = false;
+    config.tg_api_hash = Some("test-hash-must-not-leak".into());
+    assert!(!format!("{:?}", config).contains("test-hash-must-not-leak"));
+    config.tg_api_hash = None;
+    let state = AppState::memory(config);
+    let app = build_app(state);
+    let token = register(&app, "tgprod@test.com").await;
+    let (s, v) = call(&app, "POST", "/api/telegram/sessions", Some(&token),
+        Some(json!({"phone": "+8613800000000", "risk_ack": true}))).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{}", v);
+    assert_eq!(v["error"]["code"], "TG_NOT_CONFIGURED");
+    let (s, v) = call(&app, "GET", "/api/system/status", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["tg_configured"], false);
+    assert_eq!(v["tg_real_mode"], false);
+}

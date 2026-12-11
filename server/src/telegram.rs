@@ -19,6 +19,70 @@ pub const MOCK_CHATS: &[(&str, &str)] = &[
 ];
 pub const LEASE_TTL_SECS: i64 = 90;
 
+/// In-flight real login, memory only. Holds the MTProto client and the
+/// opaque login/password tokens between create and verify calls. The
+/// verification code and 2FA password themselves are never stored.
+pub struct PendingLogin {
+    #[cfg(feature = "telegram-mtproto")]
+    client: grammers_client::Client,
+    #[cfg(feature = "telegram-mtproto")]
+    token: grammers_client::types::LoginToken,
+    #[cfg(feature = "telegram-mtproto")]
+    password_token: Option<grammers_client::types::PasswordToken>,
+    pub created_ts: i64,
+}
+
+/// Real MTProto login is used only when credentials are configured, demo
+/// mode is off, and the binary was built with the telegram-mtproto
+/// feature. Anything else is mock (demo) or an explicit refusal — never
+/// a fake "real" login.
+pub fn real_mode(state: &AppState) -> bool {
+    !state.config.demo_mode && state.config.tg_configured()
+        && cfg!(feature = "telegram-mtproto")
+}
+
+/// Per-tenant/account session file on the data volume:
+/// <TG_SESSION_DIR>/<tenant_id>/<session_id>.session
+pub fn session_file(state: &AppState, tenant_id: Uuid, session_id: Uuid)
+    -> std::path::PathBuf
+{
+    state.config.tg_session_dir.join(tenant_id.to_string())
+        .join(format!("{}.session", session_id))
+}
+
+#[cfg_attr(not(feature = "telegram-mtproto"), allow(dead_code))]
+fn ensure_session_parent(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent,
+                std::fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "telegram-mtproto"), allow(dead_code))]
+fn restrict_file(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path,
+            std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Drop any in-flight login and delete the persisted session file.
+/// Called when a session is destroyed (logout); the update loop notices
+/// the destroyed row and stops on its own.
+pub fn destroy_session_files(state: &AppState, session: &TgSession) {
+    state.tg_pending.lock().unwrap().remove(&session.id);
+    let _ = std::fs::remove_file(session_file(state, session.tenant_id, session.id));
+}
+
 pub fn mask_phone(phone: &str) -> String {
     let digits: String = phone.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
     if digits.len() > 7 {
@@ -69,22 +133,68 @@ pub async fn create_session(state: &AppState, tenant_id: Uuid, actor: Uuid,
         return Err(conflict("QUOTA_EXCEEDED",
             &format!("max_tg_accounts={} reached", ent.max_tg_accounts)));
     }
-    let source = Source { id: new_id(), tenant_id, kind: "telegram".into(), tier: 2,
+    let real = real_mode(state);
+    if !state.config.demo_mode && !real {
+        // Production without credentials/feature: refuse explicitly
+        // instead of silently mocking a login.
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "TG_NOT_CONFIGURED",
+            if state.config.tg_configured() {
+                "TG_API_ID/TG_API_HASH set but binary built without telegram-mtproto feature"
+            } else {
+                "TG_API_ID/TG_API_HASH not configured on the server"
+            }));
+    }
+    let source_id = new_id();
+    let session_id = new_id();
+    // Real mode: connect + request the login code BEFORE persisting rows,
+    // so a Telegram-side failure leaves no half-created session behind.
+    #[allow(unused_mut)]
+    let mut pending: Option<PendingLogin> = None;
+    #[cfg(feature = "telegram-mtproto")]
+    if real {
+        let path = session_file(state, tenant_id, session_id);
+        ensure_session_parent(&path);
+        let cfg = mtproto::MtprotoConfig {
+            api_id: state.config.tg_api_id.unwrap(),
+            api_hash: state.config.tg_api_hash.clone().unwrap(),
+            session_path: path.to_string_lossy().into_owned(),
+        };
+        let client = mtproto::connect(&cfg).await.map_err(|e| {
+            let _ = std::fs::remove_file(&path);
+            err(StatusCode::BAD_GATEWAY, "TG_CONNECT_FAILED",
+                &format!("cannot connect to Telegram: {}", e))
+        })?;
+        match mtproto::request_login_code(&client, phone).await {
+            Ok(token) => {
+                restrict_file(&path);
+                pending = Some(PendingLogin { client, token,
+                    password_token: None, created_ts: now_ts() });
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(map_login_request_error(&e));
+            }
+        }
+    }
+    let source = Source { id: source_id, tenant_id, kind: "telegram".into(), tier: 2,
         name: format!("Telegram {}", mask_phone(phone)), status: "pending".into(),
         authorized_by: Some(actor), authorized_at: Some(now_rfc3339()),
         risk_ack_version: Some("v1".into()), last_heartbeat_at: None,
         last_message_at: None, error_code: None, config: serde_json::json!({}),
         created_at: now_rfc3339() };
     put_typed(&*state.store, "sources", source.id, tenant_id, &source).await;
-    let session = TgSession { id: new_id(), tenant_id, source_id: source.id,
+    let session = TgSession { id: session_id, tenant_id, source_id: source.id,
         phone_masked: mask_phone(phone), phone_hash, state: "awaiting_code".into(),
         flood_wait_until: None, flood_wait_ts: 0, verify_attempts: 0,
         last_heartbeat_at: None, last_heartbeat_ts: 0,
-        driver: if cfg!(feature = "telegram-mtproto") { "grammers".into() } else { "mock".into() },
+        driver: if real { "grammers".into() } else { "mock".into() },
         created_at: now_rfc3339() };
     put_typed(&*state.store, "tg_sessions", session.id, tenant_id, &session).await;
     acquire_lease(state, session.id, "main-worker")
         .map_err(|e| conflict("LEASE_HELD", &e))?;
+    if let Some(p) = pending {
+        state.tg_pending.lock().unwrap().insert(session.id, p);
+    }
     pipeline::audit(state, tenant_id, Some(actor), "telegram.session_created",
         serde_json::json!({"session_id": session.id, "phone_masked": session.phone_masked})).await;
     Ok(session)
@@ -104,6 +214,13 @@ pub async fn verify_session(state: &AppState, session: &mut TgSession,
     if session.state == "destroyed" {
         return Err(bad_request("SESSION_DESTROYED", "session destroyed"));
     }
+    if session.driver == "grammers" {
+        return verify_real(state, session, code, _password).await;
+    }
+    if !state.config.demo_mode {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "TG_NOT_CONFIGURED",
+            "mock Telegram login is disabled outside DEMO_MODE; configure TG_API_ID/TG_API_HASH"));
+    }
     if code == "99999" {
         set_flood_wait(state, session, 60).await;
         return Err(err(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
@@ -119,19 +236,295 @@ pub async fn verify_session(state: &AppState, session: &mut TgSession,
         put_typed(&*state.store, "tg_sessions", session.id, session.tenant_id, session).await;
         return Err(bad_request("INVALID_CODE", "invalid verification code"));
     }
+    mark_online(state, session).await;
+    seed_mock_chats(state, session).await;
+    Ok(())
+}
+
+async fn mark_online(state: &AppState, session: &mut TgSession) {
     session.state = "online".into();
     session.verify_attempts = 0;
     session.last_heartbeat_ts = now_ts();
     session.last_heartbeat_at = Some(now_rfc3339());
     put_typed(&*state.store, "tg_sessions", session.id, session.tenant_id, session).await;
-    seed_mock_chats(state, session).await;
     if let Some(mut src) = get_typed::<Source>(&*state.store, "sources", session.source_id).await {
         src.status = "online".into();
         src.last_heartbeat_at = Some(now_rfc3339());
         put_typed(&*state.store, "sources", src.id, src.tenant_id, &src).await;
     }
-    Ok(())
 }
+
+#[cfg(feature = "telegram-mtproto")]
+fn map_login_request_error(e: &grammers_mtsender::AuthorizationError)
+    -> (StatusCode, Json<serde_json::Value>)
+{
+    use grammers_client::InvocationError;
+    use grammers_mtsender::AuthorizationError;
+    if let AuthorizationError::Invoke(inv) = e {
+        if let Some(secs) = mtproto::flood_wait_secs(inv) {
+            return err(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
+                &format!("Telegram flood wait {}s; retry later", secs));
+        }
+        if let InvocationError::Rpc(rpc) = inv {
+            return match rpc.name.as_str() {
+                "PHONE_NUMBER_INVALID" | "PHONE_NUMBER_BANNED" =>
+                    bad_request(&rpc.name, "Telegram rejected this phone number"),
+                "API_ID_INVALID" | "API_ID_PUBLISHED_FLOOD" =>
+                    err(StatusCode::INTERNAL_SERVER_ERROR, "TG_API_ID_INVALID",
+                        "server TG_API_ID/TG_API_HASH rejected by Telegram"),
+                _ => err(StatusCode::BAD_GATEWAY, "TG_LOGIN_FAILED",
+                    &format!("Telegram error {}", rpc.name)),
+            };
+        }
+    }
+    err(StatusCode::BAD_GATEWAY, "TG_LOGIN_FAILED",
+        "failed to request Telegram login code")
+}
+
+/// Real sign-in: code (+ optional 2FA password) are used transiently and
+/// never persisted or logged. On success the grammers session file is
+/// saved to the data volume, dialogs are synced as disabled communities,
+/// and the read-only update loop starts in the background.
+#[cfg(feature = "telegram-mtproto")]
+async fn verify_real(state: &AppState, session: &mut TgSession,
+                     code: &str, password: Option<&str>)
+    -> Result<(), (StatusCode, Json<serde_json::Value>)>
+{
+    use grammers_client::SignInError;
+    let mut pending = state.tg_pending.lock().unwrap().remove(&session.id)
+        .ok_or_else(|| bad_request("LOGIN_EXPIRED",
+            "login attempt expired (server restarted?); start a new session"))?;
+    // Stage 2: a previous verify already passed the code and Telegram
+    // asked for the 2FA password.
+    let result = if let Some(ptok) = pending.password_token.take() {
+        match password {
+            Some(pw) if !pw.is_empty() =>
+                pending.client.check_password(ptok, pw.as_bytes().to_vec()).await,
+            _ => {
+                pending.password_token = Some(ptok);
+                state.tg_pending.lock().unwrap().insert(session.id, pending);
+                session.state = "awaiting_password".into();
+                put_typed(&*state.store, "tg_sessions", session.id,
+                    session.tenant_id, session).await;
+                return Ok(());
+            }
+        }
+    } else {
+        match pending.client.sign_in(&pending.token, code).await {
+            Err(SignInError::PasswordRequired(ptok)) => {
+                match password {
+                    Some(pw) if !pw.is_empty() =>
+                        pending.client.check_password(ptok, pw.as_bytes().to_vec()).await,
+                    _ => {
+                        pending.password_token = Some(ptok);
+                        state.tg_pending.lock().unwrap().insert(session.id, pending);
+                        session.state = "awaiting_password".into();
+                        put_typed(&*state.store, "tg_sessions", session.id,
+                            session.tenant_id, session).await;
+                        return Ok(());
+                    }
+                }
+            }
+            other => other,
+        }
+    };
+    match result {
+        Ok(_user) => {
+            let path = session_file(state, session.tenant_id, session.id);
+            ensure_session_parent(&path);
+            if let Err(e) = pending.client.session().save_to_file(&path) {
+                eprintln!("tg session save failed session={} err={}", session.id, e);
+            }
+            restrict_file(&path);
+            mark_online(state, session).await;
+            match mtproto::sync_dialogs(&pending.client, state, session).await {
+                Ok(n) => pipeline::audit(state, session.tenant_id, None,
+                    "telegram.dialogs_synced",
+                    serde_json::json!({"session_id": session.id, "new_communities": n})).await,
+                Err(e) => eprintln!("tg dialog sync failed session={} err={}",
+                    session.id, e),
+            }
+            spawn_update_loop(state.clone(), session.clone(), Some(pending.client));
+            Ok(())
+        }
+        Err(SignInError::InvalidCode) => {
+            session.verify_attempts += 1;
+            if session.verify_attempts >= 3 {
+                set_flood_wait(state, session, 60).await;
+            } else {
+                put_typed(&*state.store, "tg_sessions", session.id,
+                    session.tenant_id, session).await;
+            }
+            state.tg_pending.lock().unwrap().insert(session.id, pending);
+            Err(bad_request("INVALID_CODE", "invalid verification code"))
+        }
+        Err(SignInError::InvalidPassword) => {
+            // Password token was consumed; keep the login token so the
+            // user can retry code+password together.
+            session.state = "awaiting_code".into();
+            put_typed(&*state.store, "tg_sessions", session.id,
+                session.tenant_id, session).await;
+            state.tg_pending.lock().unwrap().insert(session.id, pending);
+            Err(bad_request("INVALID_PASSWORD",
+                "invalid 2FA password; retry with code and password"))
+        }
+        Err(SignInError::SignUpRequired { .. }) => {
+            Err(bad_request("SIGNUP_REQUIRED",
+                "this phone number has no Telegram account"))
+        }
+        Err(SignInError::PasswordRequired(ptok)) => {
+            pending.password_token = Some(ptok);
+            state.tg_pending.lock().unwrap().insert(session.id, pending);
+            session.state = "awaiting_password".into();
+            put_typed(&*state.store, "tg_sessions", session.id,
+                session.tenant_id, session).await;
+            Ok(())
+        }
+        Err(SignInError::Other(inv)) => {
+            state.tg_pending.lock().unwrap().insert(session.id, pending);
+            if let Some(secs) = mtproto::flood_wait_secs(&inv) {
+                set_flood_wait(state, session, secs).await;
+                return Err(err(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
+                    &format!("Telegram flood wait {}s", secs)));
+            }
+            Err(err(StatusCode::BAD_GATEWAY, "TG_LOGIN_FAILED",
+                &format!("Telegram sign-in failed: {}",
+                    mtproto::rpc_name(&inv).unwrap_or_else(|| "network".into()))))
+        }
+    }
+}
+
+#[cfg(not(feature = "telegram-mtproto"))]
+async fn verify_real(_state: &AppState, _session: &mut TgSession,
+                     _code: &str, _password: Option<&str>)
+    -> Result<(), (StatusCode, Json<serde_json::Value>)>
+{
+    Err(err(StatusCode::SERVICE_UNAVAILABLE, "TG_MTPROTO_NOT_BUILT",
+        "binary built without telegram-mtproto feature"))
+}
+
+/// Start (once) the background read-only update loop for an online real
+/// session. Reconnects with backoff; stops when the session row is
+/// destroyed or Telegram says the authorization is gone.
+#[cfg(feature = "telegram-mtproto")]
+pub fn spawn_update_loop(state: AppState, session: TgSession,
+                         first_client: Option<grammers_client::Client>) {
+    {
+        let mut running = state.tg_running.lock().unwrap();
+        if !running.insert(session.id) { return; }
+    }
+    tokio::spawn(async move {
+        let mut client = first_client;
+        let mut backoff_secs = 5u64;
+        loop {
+            let row: Option<TgSession> =
+                get_typed(&*state.store, "tg_sessions", session.id).await;
+            match row {
+                Some(r) if r.state != "destroyed" => {}
+                _ => break,
+            }
+            let c = match client.take() {
+                Some(c) => c,
+                None => {
+                    let path = session_file(&state, session.tenant_id, session.id);
+                    ensure_session_parent(&path);
+                    let cfg = mtproto::MtprotoConfig {
+                        api_id: state.config.tg_api_id.unwrap_or(0),
+                        api_hash: state.config.tg_api_hash.clone().unwrap_or_default(),
+                        session_path: path.to_string_lossy().into_owned(),
+                    };
+                    match mtproto::connect(&cfg).await {
+                        Ok(c) => match c.is_authorized().await {
+                            Ok(true) => c,
+                            Ok(false) => {
+                                mark_auth_expired(&state, &session).await;
+                                break;
+                            }
+                            Err(e) => {
+                                eprintln!("tg auth check failed session={} err={}",
+                                    session.id, e);
+                                tokio::time::sleep(
+                                    std::time::Duration::from_secs(backoff_secs)).await;
+                                backoff_secs = (backoff_secs * 2).min(300);
+                                continue;
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("tg reconnect failed session={} err={}",
+                                session.id, e);
+                            tokio::time::sleep(
+                                std::time::Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(300);
+                            continue;
+                        }
+                    }
+                }
+            };
+            backoff_secs = 5;
+            let path = session_file(&state, session.tenant_id, session.id);
+            match mtproto::run_update_loop(c, state.clone(), session.clone(),
+                                           "main-worker", path).await
+                .map_err(|e| e.to_string()) {
+                Ok(()) => break, // destroyed
+                Err(e) => {
+                    eprintln!("tg update loop ended session={} err={}", session.id, e);
+                    tokio::time::sleep(
+                        std::time::Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(300);
+                }
+            }
+        }
+        state.tg_running.lock().unwrap().remove(&session.id);
+        release_lease(&state, session.id);
+        let row: Option<TgSession> =
+            get_typed(&*state.store, "tg_sessions", session.id).await;
+        if row.map(|r| r.state == "destroyed").unwrap_or(true) {
+            destroy_session_files(&state, &session);
+        }
+    });
+}
+
+#[cfg(feature = "telegram-mtproto")]
+async fn mark_auth_expired(state: &AppState, session: &TgSession) {
+    if let Some(mut s) = get_typed::<TgSession>(&*state.store, "tg_sessions", session.id).await {
+        s.state = "auth_expired".into();
+        put_typed(&*state.store, "tg_sessions", s.id, s.tenant_id, &s).await;
+    }
+    if let Some(mut src) = get_typed::<Source>(&*state.store, "sources", session.source_id).await {
+        src.status = "offline".into();
+        src.error_code = Some("TG_AUTH_EXPIRED".into());
+        put_typed(&*state.store, "sources", src.id, src.tenant_id, &src).await;
+    }
+}
+
+/// On startup: resume update loops for online real sessions persisted on
+/// the data volume; half-finished logins cannot survive a restart (the
+/// login token is memory-only) and are marked login_expired.
+pub async fn restore_sessions(state: &AppState) {
+    if !real_mode(state) {
+        if !state.config.demo_mode && state.config.tg_configured() {
+            eprintln!("TG_API_ID/TG_API_HASH configured but telegram-mtproto                        feature not built; real TG login unavailable");
+        }
+        return;
+    }
+    #[cfg(feature = "telegram-mtproto")]
+    {
+        let sessions: Vec<TgSession> =
+            list_typed(&*state.store, "tg_sessions", None).await;
+        for mut s in sessions {
+            if s.driver != "grammers" { continue; }
+            match s.state.as_str() {
+                "online" => spawn_update_loop(state.clone(), s, None),
+                "awaiting_code" | "awaiting_password" => {
+                    s.state = "login_expired".into();
+                    put_typed(&*state.store, "tg_sessions", s.id, s.tenant_id, &s).await;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 
 async fn set_flood_wait(state: &AppState, session: &mut TgSession, secs: i64) {
     session.flood_wait_ts = now_ts() + secs;
@@ -348,31 +741,41 @@ pub mod mtproto {
         pub session_path: String,
     }
 
-    pub async fn connect(cfg: &MtprotoConfig) -> Result<Client, Box<dyn std::error::Error>> {
-        let session = Session::load_file_or_create(&cfg.session_path)?;
+    pub async fn connect(cfg: &MtprotoConfig) -> Result<Client, String> {
+        let session = Session::load_file_or_create(&cfg.session_path)
+            .map_err(|e| e.to_string())?;
         let client = Client::connect(Config {
             session,
             api_id: cfg.api_id,
             api_hash: cfg.api_hash.clone(),
             params: InitParams::default(),
-        }).await?;
+        }).await.map_err(|e| e.to_string())?;
         Ok(client)
     }
 
     /// Request a login code (returns the opaque token to pass to sign_in).
     pub async fn request_login_code(client: &Client, phone: &str)
-        -> Result<grammers_client::types::LoginToken, Box<dyn std::error::Error>>
+        -> Result<grammers_client::types::LoginToken,
+                  grammers_mtsender::AuthorizationError>
     {
-        Ok(client.request_login_code(phone).await?)
+        client.request_login_code(phone).await
     }
 
-    /// Complete sign-in. Code is transient; 2FA handled by caller via
-    /// client.check_password when sign_in returns PasswordRequired.
-    pub async fn sign_in(client: &Client,
-                         token: &grammers_client::types::LoginToken, code: &str)
-        -> Result<grammers_client::types::User, Box<dyn std::error::Error>>
-    {
-        Ok(client.sign_in(token, code).await?)
+    /// Seconds to wait when Telegram answers FLOOD_WAIT, if that is the error.
+    pub fn flood_wait_secs(e: &grammers_client::InvocationError) -> Option<i64> {
+        if let grammers_client::InvocationError::Rpc(rpc) = e {
+            if rpc.name == "FLOOD_WAIT" {
+                return Some(rpc.value.map(|v| v as i64).unwrap_or(60));
+            }
+        }
+        None
+    }
+
+    pub fn rpc_name(e: &grammers_client::InvocationError) -> Option<String> {
+        if let grammers_client::InvocationError::Rpc(rpc) = e {
+            return Some(rpc.name.clone());
+        }
+        None
     }
 
     fn chat_kind(chat: &grammers_client::types::Chat) -> &'static str {
@@ -389,11 +792,11 @@ pub mod mtproto {
     /// are stored). Returns how many communities were newly created.
     pub async fn sync_dialogs(client: &Client, state: &super::AppState,
                               session: &super::TgSession)
-        -> Result<usize, Box<dyn std::error::Error>>
+        -> Result<usize, String>
     {
         let mut created = 0;
         let mut dialogs = client.iter_dialogs();
-        while let Some(dialog) = dialogs.next().await? {
+        while let Some(dialog) = dialogs.next().await.map_err(|e| e.to_string())? {
             let chat = dialog.chat();
             if chat_kind(chat) == "user" { continue; }
             if super::upsert_community(state, session,
@@ -411,8 +814,9 @@ pub mod mtproto {
     /// destroyed or the connection errors (caller applies backoff, and
     /// FLOOD_WAIT surfaces as an invocation error to back off on).
     pub async fn run_update_loop(client: Client, state: super::AppState,
-                                 session: super::TgSession, owner: &str)
-        -> Result<(), Box<dyn std::error::Error>>
+                                 session: super::TgSession, owner: &str,
+                                 session_path: std::path::PathBuf)
+        -> Result<(), String>
     {
         use grammers_client::Update;
         super::acquire_lease(&state, session.id, owner)?;
@@ -421,14 +825,22 @@ pub mod mtproto {
                 let update = match tokio::time::timeout(
                     std::time::Duration::from_secs(30), client.next_update()).await
                 {
-                    Ok(u) => u?,
+                    Ok(u) => u.map_err(|e| e.to_string())?,
                     Err(_) => {
-                        // idle tick: heartbeat lease, stop if destroyed
+                        // idle tick: heartbeat lease + session row, persist
+                        // MTProto state, stop if destroyed
                         super::heartbeat_lease(&state, session.id, owner)?;
-                        if let Some(s) = super::get_typed::<super::TgSession>(
+                        if let Some(mut s) = super::get_typed::<super::TgSession>(
                             &*state.store, "tg_sessions", session.id).await
                         {
                             if s.state == "destroyed" { return Ok(()); }
+                            s.last_heartbeat_ts = super::now_ts();
+                            s.last_heartbeat_at = Some(super::now_rfc3339());
+                            super::put_typed(&*state.store, "tg_sessions",
+                                s.id, s.tenant_id, &s).await;
+                        }
+                        if client.session().save_to_file(&session_path).is_ok() {
+                            super::restrict_file(&session_path);
                         }
                         continue;
                     }

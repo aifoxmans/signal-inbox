@@ -28,10 +28,24 @@ cat /home/signaldeploy/.ssh/github_actions   # 私钥全文粘贴到 DEPLOY_SSH_
 必填：`POSTGRES_PASSWORD`、`JWT_SECRET`（均用强随机串）。
 可选：`POSTGRES_USER/DB`、`DEMO_MODE=false`、`LLM_BASE_URL/LLM_API_KEY/LLM_MODEL`、
 `ERP_BASE_URL/ERP_SHARED_SECRET`、`ALERT_WEBHOOK_ALLOWLIST`、`NAPCAT_IMAGE`（钉版，勿用 latest）、
-`DOCKER_ENABLED`、`HEALTH_CHECK_SECS`、`PLATFORM_ADMIN_EMAIL`/`PLATFORM_ADMIN_PASSWORD`
+`DOCKER_ENABLED`、`HEALTH_CHECK_SECS`、`TG_API_ID`/`TG_API_HASH`（见下）、
+`PLATFORM_ADMIN_EMAIL`/`PLATFORM_ADMIN_PASSWORD`
 （两者都填则启动时幂等种子平台管理员：不存在则创建、存在则更新密码并确保
 `platform_admin` 角色；可用该账号登录并调用只读端点 `GET /api/platform/tenants`、
 `GET /api/platform/health`，普通租户用户访问返回 403。改密码只需改 .env 后重启容器。）
+
+## Telegram 真实登录（MTProto 用户账号，非 Bot API）
+镜像已带 `telegram-mtproto` feature。服务器 `.env` 填 `TG_API_ID`、`TG_API_HASH`
+（my.telegram.org 申请的应用凭据）且 `DEMO_MODE=false` 后，TG 登录走真实流程：
+填手机号 → Telegram 发验证码 → 填验证码（开启两步验证的账号再填 2FA 密码）→
+同步已加入的群/频道为默认关闭的白名单候选 → 只读监听勾选的会话。
+未配置凭据时生产环境直接拒绝 TG 登录（不走 mock）；mock 仅 `DEMO_MODE=true` 可用。
+验证码与 2FA 密码仅用于本次登录，不落库、不打日志；`TG_API_HASH` 同样不打日志。
+登录态 session 文件按租户/账号隔离存放在 `signal_data` 数据卷
+（容器内 `/data/tg-sessions/<tenant_id>/<session_id>.session`，权限 600），
+容器重建后保留、启动自动恢复监听；销毁会话会删除对应 session 文件。
+半途中断的登录（已发验证码未验证）不跨重启，重启后需重新发起。
+真测需账号持有人配合收验证码/2FA；账号被 Telegram 限制的风险由租户 risk_ack 承担。
 
 ## 首次部署与验证
 1. 建仓并配置上述 Secrets；服务器写好 `.env`。

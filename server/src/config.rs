@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub port: u16,
     pub jwt_secret: String,
@@ -27,6 +27,44 @@ pub struct Config {
     /// Seed platform admin (both must be set; password only ever hashed).
     pub platform_admin_email: Option<String>,
     pub platform_admin_password: Option<String>,
+    /// Telegram MTProto app credentials (my.telegram.org). Both must be
+    /// set (and DEMO_MODE off, telegram-mtproto feature built) for real
+    /// user-account login; otherwise TG login is mock (demo) or refused.
+    pub tg_api_id: Option<i32>,
+    pub tg_api_hash: Option<String>,
+    /// Directory holding per-tenant/account grammers session files.
+    pub tg_session_dir: PathBuf,
+}
+
+/// Manual Debug: secrets (jwt, api keys, tg_api_hash, passwords) are
+/// redacted so a stray `{:?}` can never leak them into logs.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("port", &self.port)
+            .field("jwt_secret", &"<redacted>")
+            .field("demo_mode", &self.demo_mode)
+            .field("store_kind", &self.store_kind)
+            .field("database_url", &self.database_url.as_ref().map(|_| "<redacted>"))
+            .field("llm_base_url", &self.llm_base_url)
+            .field("llm_api_key", &self.llm_api_key.as_ref().map(|_| "<redacted>"))
+            .field("llm_model", &self.llm_model)
+            .field("erp_base_url", &self.erp_base_url)
+            .field("erp_shared_secret", &self.erp_shared_secret.as_ref().map(|_| "<redacted>"))
+            .field("alert_webhook_allowlist", &self.alert_webhook_allowlist)
+            .field("web_dist", &self.web_dist)
+            .field("napcat_image", &self.napcat_image)
+            .field("docker_enabled", &self.docker_enabled)
+            .field("health_check_secs", &self.health_check_secs)
+            .field("spawn_background", &self.spawn_background)
+            .field("platform_admin_email", &self.platform_admin_email)
+            .field("platform_admin_password",
+                   &self.platform_admin_password.as_ref().map(|_| "<redacted>"))
+            .field("tg_api_id", &self.tg_api_id)
+            .field("tg_api_hash", &self.tg_api_hash.as_ref().map(|_| "<redacted>"))
+            .field("tg_session_dir", &self.tg_session_dir)
+            .finish()
+    }
 }
 
 fn env(key: &str) -> Option<String> {
@@ -54,6 +92,9 @@ impl Default for Config {
             spawn_background: true,
             platform_admin_email: None,
             platform_admin_password: None,
+            tg_api_id: None,
+            tg_api_hash: None,
+            tg_session_dir: PathBuf::from("data/tg-sessions"),
         }
     }
 }
@@ -79,9 +120,16 @@ impl Config {
         if let Some(v) = env("DOCKER_ENABLED") { c.docker_enabled = v.to_lowercase(); }
         c.platform_admin_email = env("PLATFORM_ADMIN_EMAIL").map(|v| v.trim().to_lowercase());
         c.platform_admin_password = env("PLATFORM_ADMIN_PASSWORD");
+        c.tg_api_id = env("TG_API_ID").and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|id| *id > 0);
+        c.tg_api_hash = env("TG_API_HASH").map(|v| v.trim().to_string());
+        if let Some(v) = env("TG_SESSION_DIR") { c.tg_session_dir = PathBuf::from(v); }
         if let Some(v) = env("HEALTH_CHECK_SECS") { c.health_check_secs = v.parse().unwrap_or(60).max(1); }
         c.web_dist = detect_web_dist(env("WEB_DIST"));
         c
+    }
+    pub fn tg_configured(&self) -> bool {
+        self.tg_api_id.is_some() && self.tg_api_hash.is_some()
     }
     pub fn llm_configured(&self) -> bool {
         self.llm_base_url.is_some() && self.llm_api_key.is_some()

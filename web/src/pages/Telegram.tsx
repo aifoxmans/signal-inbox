@@ -15,14 +15,18 @@ export default function Telegram() {
     setBusy(true);
     try {
       const r = await api.post('/api/telegram/sessions', { phone: phone.trim(), risk_ack: true });
-      setPending(r); toast('验证码已发送（mock 环境验证码为 12345）', 'ok'); reload();
+      setPending(r); toast(r.driver === 'grammers' ? '验证码已发送到 Telegram' : '验证码已发送（mock 环境验证码为 12345）', 'ok'); reload();
     } catch (e) { showError(e); } finally { setBusy(false); }
   };
   const verify = async () => {
     if (!pending) return;
     setBusy(true);
     try {
-      await api.post(`/api/telegram/sessions/${pending.id}/verify`, { code: code.trim(), ...(password ? { password } : {}) });
+      const r = await api.post(`/api/telegram/sessions/${pending.id}/verify`, { code: code.trim(), ...(password ? { password } : {}) });
+      if (r.state === 'awaiting_password') {
+        setPending({ ...pending, state: 'awaiting_password' });
+        toast('该账号开启了两步验证，请填写 2FA 密码', 'ok'); return;
+      }
       toast('Telegram 会话已上线', 'ok'); setPending(null); setCode(''); setPassword(''); setSelId(pending.id); reload();
     } catch (e) { showError(e); } finally { setBusy(false); }
   };
@@ -43,13 +47,15 @@ export default function Telegram() {
           <label className="check-line mt"><input type="checkbox" checked={riskAck} onChange={e => setRiskAck(e.target.checked)} />
             <span>我已知晓个人账号接入的风险并确认已获授权（risk_ack）</span></label>
         </> : <>
-          <div className="alert info">验证码已发送到 {phone}。Mock 环境请输入 <b>12345</b>；如账号开启两步验证，再填 2FA 密码。</div>
+          <div className="alert info">{pending.state === 'awaiting_password'
+            ? '验证码已通过，请输入该账号的两步验证（2FA）密码完成登录。'
+            : <>验证码已发送到 {phone}。{pending.driver === 'grammers' ? '请填 Telegram 收到的验证码；如账号开启两步验证，再填 2FA 密码。' : <>Mock 环境请输入 <b>12345</b>。</>}</>}</div>
           <div className="toolbar" style={{ marginBottom: 0 }}>
             <div className="field"><label>验证码</label>
               <input placeholder="12345" value={code} onChange={e => setCode(e.target.value)} /></div>
             <div className="field wide"><label>2FA 密码（可选）</label>
               <input type="password" placeholder="未开启两步验证可留空" value={password} onChange={e => setPassword(e.target.value)} /></div>
-            <button className="btn primary" disabled={busy || !code.trim()} onClick={verify}>{busy ? '验证中…' : '验证并上线'}</button>
+            <button className="btn primary" disabled={busy || (pending.state === 'awaiting_password' ? !password : !code.trim())} onClick={verify}>{busy ? '验证中…' : '验证并上线'}</button>
             <button className="btn" onClick={() => setPending(null)}>取消</button>
           </div>
         </>}
@@ -61,7 +67,7 @@ export default function Telegram() {
         : data.map(s => (
           <div key={s.id} className="card mb">
             <div className="row" style={{ justifyContent: 'space-between' }}>
-              <div className="row"><b>{s.phone || s.name || 'Telegram 会话'}</b><ConnBadge s={s.state || s.status} />
+              <div className="row"><b>{s.phone_masked || s.phone || s.name || 'Telegram 会话'}</b><ConnBadge s={s.state || s.status} />
                 <span className="muted small mono">{s.id}</span></div>
               <div className="btn-row">
                 <button className="btn sm" onClick={() => setSelId(selId === s.id ? null : s.id)}>{selId === s.id ? '收起' : '白名单'}</button>
@@ -83,7 +89,7 @@ function Chats({ id }: { id: string }) {
   const [busy, setBusy] = useState(false);
   if (loading) return <Loading text="同步会话列表…" />;
   if (error) return <ErrorBox msg={error} onRetry={reload} />;
-  if (!data?.length) return <Empty text="暂无群/频道" hint="会话上线后同步；mock 环境会返回模拟会话" />;
+  if (!data?.length) return <Empty text="暂无群/频道" hint="会话上线后同步已加入的群/频道" />;
   return (
     <div className="mt" style={{ borderTop: '1px solid #e2e8f0', paddingTop: 14 }}>
       <div className="small muted mb">仅勾选的群/频道会被监听。</div>

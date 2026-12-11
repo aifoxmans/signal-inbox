@@ -512,7 +512,7 @@ pub async fn create_tg_session(State(state): State<AppState>, Auth(c): Auth,
         "phone_masked": s.phone_masked, "driver": s.driver})))
 }
 #[derive(Deserialize)]
-pub struct VerifyTgReq { pub code: String, pub password: Option<String> }
+pub struct VerifyTgReq { #[serde(default)] pub code: String, pub password: Option<String> }
 pub async fn verify_tg_session(State(state): State<AppState>, Auth(c): Auth,
     Path(id): Path<Uuid>, Json(req): Json<VerifyTgReq>) -> ApiResult<Json<Value>> {
     let mut s: TgSession = scoped(&state, "tg_sessions", id, c.tid,
@@ -564,6 +564,7 @@ pub async fn tg_delete(State(state): State<AppState>, Auth(c): Auth,
     s.state = "destroyed".into();
     put_typed(&*state.store, "tg_sessions", s.id, c.tid, &s).await;
     telegram::release_lease(&state, id);
+    telegram::destroy_session_files(&state, &s);
     if let Some(mut src) = get_typed::<Source>(&*state.store, "sources", s.source_id).await {
         src.status = "offline".into();
         put_typed(&*state.store, "sources", src.id, c.tid, &src).await;
