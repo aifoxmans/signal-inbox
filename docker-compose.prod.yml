@@ -56,7 +56,7 @@ services:
       # .github/workflows/production-docker.yml. The server cannot pull
       # Docker Hub; the deploy workflow mirrors this image to TCR and
       # pre-pulls/re-tags it on the server under this upstream name.
-      NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
+      NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.42}
       DOCKER_ENABLED: ${DOCKER_ENABLED:-true}
       QQ_DOCKER_NETWORK: ${QQ_DOCKER_NETWORK:-signal-inbox_default}
       QQ_SERVER_HOST: ${QQ_SERVER_HOST:-server}
@@ -83,7 +83,7 @@ services:
 
   # NapCat single-instance template only; never enable directly.
   napcat-template:
-    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
+    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.42}
     profiles: ["template"]
     environment:
       ACCOUNT: ""

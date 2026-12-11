@@ -33,7 +33,7 @@ services:
       ERP_BASE_URL: ${ERP_BASE_URL:-}
       ERP_SHARED_SECRET: ${ERP_SHARED_SECRET:-}
       ALERT_WEBHOOK_ALLOWLIST: ${ALERT_WEBHOOK_ALLOWLIST:-}
-      NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
+      NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.42}
     ports:
       - "${SERVER_PORT:-8080}:8080"
     depends_on:
@@ -45,7 +45,7 @@ services:
 
   # NapCat 实例模板（仅示意单实例形态；实际由实例管理器按租户动态创建，勿直接启用）
   napcat-template:
-    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
+    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.42}
     profiles: ["template"]
     environment:
       ACCOUNT: ""

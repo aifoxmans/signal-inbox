@@ -95,7 +95,7 @@ impl Default for Config {
             erp_shared_secret: None,
             alert_webhook_allowlist: vec![],
             web_dist: None,
-            napcat_image: "mlikiowa/napcat-docker:v4.18.28".into(),
+            napcat_image: "mlikiowa/napcat-docker:v4.18.42".into(),
             docker_enabled: "auto".into(),
             qq_docker_network: "signal-inbox_default".into(),
             qq_server_host: "server".into(),

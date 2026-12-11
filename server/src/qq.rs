@@ -795,7 +795,7 @@ mod tests {
                        "ws://server:8080/onebot/v11/ws?token=tok",
                        "NAPCAT_REVERSE_WS_POST=", "WEBUI_TOKEN=wtok",
                        "/app/napcat/config", "/app/.config/QQ",
-                       "mlikiowa/napcat-docker:v4.18.28"] {
+                       "mlikiowa/napcat-docker:v4.18.42"] {
             assert!(args.contains(needle), "missing {needle} in {args}");
         }
     }

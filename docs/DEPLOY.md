@@ -57,7 +57,7 @@ cat /home/signaldeploy/.ssh/github_actions   # 私钥全文粘贴到 DEPLOY_SSH_
 Elon 2026-12-11 决定先采用最简单方案：`server` 容器挂载宿主机
 `/var/run/docker.sock`，镜像内带 docker CLI，实例管理器为每个 QQ 账号
 创建一个 NapCat 容器（`signal-qq-<id>`，镜像钉版
-`mlikiowa/napcat-docker:v4.18.28`，勿用 latest——上游已停止维护）。
+`mlikiowa/napcat-docker:v4.18.42`，勿用 latest——上游已停止维护）。
 实例加入 compose 默认网络 `signal-inbox_default`（项目名取自部署目录名
 `signal-inbox`；目录改名时须同步 `.env` 的 `QQ_DOCKER_NETWORK=<目录名>_default`。
 切勿给 default 网络显式改名——改名会把 migrate/server 重建到新网络而
@@ -73,16 +73,26 @@ WEBUI_TOKEN）取回展示，5 分钟未扫码实例过期归档、容器销毁�
 保留）。生产环境 docker 失败会明确报错，不回退 mock；mock 仅
 `DEMO_MODE=true`。
 
-NapCat 镜像分发（服务器在国内拉不动 Docker Hub）：workflow 的
-`Mirror NapCat image to TCR` 步骤在 runner 上 pull 钉版镜像、tag 为
-`signal-inbox-napcat-<版本>` 推到同一 TCR 仓库；部署脚本在
+NapCat 镜像分发（服务器在国内拉不动 Docker Hub，且上游已删除
+Docker Hub 仓库 `mlikiowa/napcat-docker` 与 GitHub 仓库，pull 直接
+access denied，见部署 run #6）：镜像来源改为社区归档仓库
+`XingYunStar/NapCatQQ` 的 release 资产
+`napcat-docker-<版本>-amd64.tar`（上游停更后保留的 v4.15.0–v4.18.42
+历史版本与镜像，`docker load` 导入）。workflow 的
+`Mirror NapCat image to TCR` 步骤在 runner 上下载该 tar、以 workflow
+env 中钉死的 sha256 校验、`docker load` 后 tag 为
+`signal-inbox-napcat-<版本>` 推到同一 TCR 仓库（TCR 已有该 tag 时
+跳过）；本地镜像名仍回 tag 为 `mlikiowa/napcat-docker:<版本>`，
+driver/compose 默认值不变。信任说明：归档为第三方社区保存，非上游
+官方分发；靠版本+sha256 钉死保证可复现，升级时须重新查证资产与
+校验和。部署脚本在
 `compose up` 前以 `signaldeploy` 从 TCR 预拉并回 tag 为
 `mlikiowa/napcat-docker:<版本>`，这样 server 容器内的 docker CLI
 （无 TCR 凭据）建实例时直接命中本地镜像、不再触发 Docker Hub 拉取。
 预拉失败只打印 WARNING 不阻断主服务部署，但 QQ 建实例会报错
 （`QQ_PROVISION_FAILED`），直至镜像就位。版本号集中在 workflow 的
 `NAPCAT_VERSION` env；升级 NapCat 时同步改 workflow 的
-`NAPCAT_VERSION` 与 `docker-compose.prod.yml` 的 `NAPCAT_IMAGE`
+`NAPCAT_VERSION`、`NAPCAT_TAR_SHA256` 与 `docker-compose.prod.yml` 的 `NAPCAT_IMAGE`
 默认值（及 `.env.example`），push 后新版镜像自动镜像+预拉；
 服务器 `.env` 若显式设了 `NAPCAT_IMAGE` 也要同步。验证：
 `sudo -u signaldeploy docker images | grep napcat` 应有钉版镜像。
