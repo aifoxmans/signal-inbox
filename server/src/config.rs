@@ -27,6 +27,16 @@ pub struct Config {
     /// Hostname NapCat uses to reach this server on that network
     /// (QQ_SERVER_HOST, default compose service name "server").
     pub qq_server_host: String,
+    /// External docker network hosting a shared proxy container (e.g.
+    /// xray on "my-shared-net"). The server joins it in prod compose so
+    /// proxy test / TG can resolve the proxy by container service name.
+    /// PROXY_SHARED_NETWORK, default "my-shared-net"; "none"/"off"
+    /// disables (compose must then drop the network too).
+    pub proxy_shared_network: Option<String>,
+    /// Network NapCat containers additionally join when their proxy host
+    /// is a container service name. QQ_PROXY_NETWORK; defaults to
+    /// proxy_shared_network; "none"/"off" disables the extra join.
+    pub qq_proxy_network: Option<String>,
     pub health_check_secs: u64,
     /// Spawn background worker/reaper/health tasks (tests may disable and
     /// drive processing manually; default true).
@@ -64,6 +74,8 @@ impl std::fmt::Debug for Config {
             .field("docker_enabled", &self.docker_enabled)
             .field("qq_docker_network", &self.qq_docker_network)
             .field("qq_server_host", &self.qq_server_host)
+            .field("proxy_shared_network", &self.proxy_shared_network)
+            .field("qq_proxy_network", &self.qq_proxy_network)
             .field("health_check_secs", &self.health_check_secs)
             .field("spawn_background", &self.spawn_background)
             .field("platform_admin_email", &self.platform_admin_email)
@@ -73,6 +85,16 @@ impl std::fmt::Debug for Config {
             .field("tg_api_hash", &self.tg_api_hash.as_ref().map(|_| "<redacted>"))
             .field("tg_session_dir", &self.tg_session_dir)
             .finish()
+    }
+}
+
+/// Network env value: "none"/"off" (any case) disables, else the name.
+fn network_setting(v: &str) -> Option<String> {
+    let v = v.trim();
+    if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off") {
+        None
+    } else {
+        Some(v.to_string())
     }
 }
 
@@ -99,6 +121,8 @@ impl Default for Config {
             docker_enabled: "auto".into(),
             qq_docker_network: "signal-inbox_default".into(),
             qq_server_host: "server".into(),
+            proxy_shared_network: Some("my-shared-net".into()),
+            qq_proxy_network: Some("my-shared-net".into()),
             health_check_secs: 60,
             spawn_background: true,
             platform_admin_email: None,
@@ -131,6 +155,14 @@ impl Config {
         if let Some(v) = env("DOCKER_ENABLED") { c.docker_enabled = v.to_lowercase(); }
         if let Some(v) = env("QQ_DOCKER_NETWORK") { c.qq_docker_network = v; }
         if let Some(v) = env("QQ_SERVER_HOST") { c.qq_server_host = v; }
+        if let Some(v) = env("PROXY_SHARED_NETWORK") {
+            c.proxy_shared_network = network_setting(&v);
+            // QQ follows the shared network unless explicitly overridden.
+            c.qq_proxy_network = c.proxy_shared_network.clone();
+        }
+        if let Some(v) = env("QQ_PROXY_NETWORK") {
+            c.qq_proxy_network = network_setting(&v);
+        }
         c.platform_admin_email = env("PLATFORM_ADMIN_EMAIL").map(|v| v.trim().to_lowercase());
         c.platform_admin_password = env("PLATFORM_ADMIN_PASSWORD");
         c.tg_api_id = env("TG_API_ID").and_then(|v| v.trim().parse::<i32>().ok())

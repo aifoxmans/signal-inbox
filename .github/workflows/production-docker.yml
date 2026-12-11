@@ -204,6 +204,17 @@ jobs:
             test -f .env
 
             export IMAGE_REGISTRY IMAGE_NAMESPACE IMAGE_NAME IMAGE_TAG
+            # External shared proxy network (server joins it in compose
+            # to resolve a proxy container by service name, e.g. xray
+            # on my-shared-net). Create if missing so compose up does
+            # not fail on hosts without it; reuse as-is when present.
+            PROXY_SHARED_NETWORK=$(sed -n 's/^PROXY_SHARED_NETWORK=//p' .env | tail -n 1)
+            PROXY_SHARED_NETWORK=${PROXY_SHARED_NETWORK:-my-shared-net}
+            case "$PROXY_SHARED_NETWORK" in
+              none|off|NONE|OFF) ;;
+              *) docker network inspect "$PROXY_SHARED_NETWORK" >/dev/null 2>&1 \
+                   || docker network create "$PROXY_SHARED_NETWORK" ;;
+            esac
             docker compose config --quiet
 
             for attempt in 1 2 3; do

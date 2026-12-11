@@ -60,6 +60,12 @@ services:
       DOCKER_ENABLED: ${DOCKER_ENABLED:-true}
       QQ_DOCKER_NETWORK: ${QQ_DOCKER_NETWORK:-signal-inbox_default}
       QQ_SERVER_HOST: ${QQ_SERVER_HOST:-server}
+      # External shared network hosting a proxy container (e.g. xray):
+      # server joins it (below) so proxy test / TG resolve the proxy by
+      # service name; NapCat containers join it too when their proxy
+      # host is a service name. Deploy script creates it if missing.
+      PROXY_SHARED_NETWORK: ${PROXY_SHARED_NETWORK:-my-shared-net}
+      QQ_PROXY_NETWORK: ${QQ_PROXY_NETWORK:-}
       HEALTH_CHECK_SECS: ${HEALTH_CHECK_SECS:-60}
       PLATFORM_ADMIN_EMAIL: ${PLATFORM_ADMIN_EMAIL:-}
       PLATFORM_ADMIN_PASSWORD: ${PLATFORM_ADMIN_PASSWORD:-}
@@ -70,6 +76,9 @@ services:
       TG_SESSION_DIR: /data/tg-sessions
     ports:
       - "127.0.0.1:18080:8080"
+    networks:
+      - default
+      - proxy-shared
     volumes:
       # Persisted grammers session files (per tenant/account); login
       # state survives container rebuilds, restored on startup.
@@ -105,6 +114,19 @@ services:
 # NapCat instances join the compose default network
 # (signal-inbox_default; project name comes from the deploy directory
 # name) and dial ws://server:8080/onebot/v11/ws.
+#
+# proxy-shared is an EXTERNAL network (default my-shared-net, override
+# with PROXY_SHARED_NETWORK in .env) where a shared proxy container
+# (e.g. xray) lives; server joins it in addition to default so a
+# service-name proxy host resolves for proxy test / TG, and the QQ
+# driver network-connects NapCat containers to it when needed. The
+# deploy workflow creates the network if it does not exist yet, so a
+# fresh host does not fail compose up; on a host where the proxy
+# already runs there, it is reused as-is.
+networks:
+  proxy-shared:
+    external: true
+    name: ${PROXY_SHARED_NETWORK:-my-shared-net}
 
 volumes:
   pgdata:

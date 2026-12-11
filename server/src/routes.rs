@@ -556,7 +556,7 @@ pub async fn restart_qq_instance(state: &AppState, tid: Uuid, mut inst: QqInstan
     let driver = qq::pick_driver(&state.config);
     inst.driver = driver.name().into();
     match driver.restart(&state, &inst).await {
-        Ok(qr) => { inst.qr_payload = qr; inst.last_error = None; }
+        Ok((qr, warning)) => { inst.qr_payload = qr; inst.last_error = warning; }
         Err(e) => {
             inst.last_error = Some(e.clone());
             put_typed(&*state.store, "qq_instances", inst.id, tid, &inst).await;

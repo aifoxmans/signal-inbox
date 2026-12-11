@@ -95,17 +95,19 @@ fn qq_volume(inst: &QqInstance) -> String { format!("signal-qq-data-{}", inst.id
 #[async_trait::async_trait]
 pub trait InstanceDriver: Send + Sync {
     fn name(&self) -> &'static str;
-    /// Provision; returns QR payload if immediately known (mock), else
-    /// None and the background poller fills qr_payload from NapCat.
+    /// Provision; returns (QR payload if immediately known (mock), else
+    /// None and the background poller fills qr_payload from NapCat,
+    /// non-fatal warning for last_error, e.g. proxy-network join failed).
     async fn provision(&self, state: &AppState, inst: &QqInstance, onebot_token: &str)
-        -> Result<Option<String>, String>;
+        -> Result<(Option<String>, Option<String>), String>;
     async fn destroy(&self, inst: &QqInstance) -> Result<(), String>;
     /// Irreversible purge of an archived instance: container AND named
     /// volumes (NapCat config + QQ login state). Missing container/volume
     /// is success (already gone); any other docker failure is an error so
     /// the caller keeps the record and can retry.
     async fn purge(&self, inst: &QqInstance) -> Result<(), String>;
-    async fn restart(&self, state: &AppState, inst: &QqInstance) -> Result<Option<String>, String>;
+    async fn restart(&self, state: &AppState, inst: &QqInstance)
+        -> Result<(Option<String>, Option<String>), String>;
 }
 
 pub struct MockDriver;
@@ -113,13 +115,14 @@ pub struct MockDriver;
 impl InstanceDriver for MockDriver {
     fn name(&self) -> &'static str { "mock" }
     async fn provision(&self, _s: &AppState, inst: &QqInstance, _t: &str)
-        -> Result<Option<String>, String> {
+        -> Result<(Option<String>, Option<String>), String> {
         // Mock QR payload (scannable text; NOT a real QQ login code).
-        Ok(Some(format!("napcat://login/{}?mock=1", inst.id)))
+        Ok((Some(format!("napcat://login/{}?mock=1", inst.id)), None))
     }
     async fn destroy(&self, _inst: &QqInstance) -> Result<(), String> { Ok(()) }
     async fn purge(&self, _inst: &QqInstance) -> Result<(), String> { Ok(()) }
-    async fn restart(&self, s: &AppState, inst: &QqInstance) -> Result<Option<String>, String> {
+    async fn restart(&self, s: &AppState, inst: &QqInstance)
+        -> Result<(Option<String>, Option<String>), String> {
         self.provision(s, inst, "").await
     }
 }
@@ -164,6 +167,29 @@ pub fn proxy_env_args(config: &crate::config::Config, proxy: &ProxyConfig) -> Ve
     args.push("-e".into());
     args.push(format!("no_proxy={no_proxy}"));
     args
+}
+
+/// Extra `docker network connect` needed so a NapCat container can
+/// resolve a proxy hosted as a container service name (e.g. xray on the
+/// external shared network my-shared-net) while its primary network
+/// stays the compose default for the reverse-WS to this server.
+/// Only when: a proxy is configured, its host is a hostname (an IP
+/// needs no DNS / extra network), a proxy network is configured, and
+/// it differs from the primary network (already joined via --network).
+pub fn proxy_network_connect_args(config: &crate::config::Config, inst: &QqInstance,
+                                  proxy: Option<&ProxyConfig>)
+    -> Option<Vec<String>>
+{
+    let proxy = proxy?;
+    if proxy.host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let net = config.qq_proxy_network.as_ref()?;
+    if net == &config.qq_docker_network {
+        return None;
+    }
+    Some(vec!["network".into(), "connect".into(), net.clone(),
+              container_name(inst)])
 }
 
 pub fn docker_run_args(config: &crate::config::Config, inst: &QqInstance, onebot_token: &str,
@@ -262,7 +288,7 @@ async fn seed_config_volume(config: &crate::config::Config, inst: &QqInstance,
 impl InstanceDriver for DockerDriver {
     fn name(&self) -> &'static str { "docker" }
     async fn provision(&self, state: &AppState, inst: &QqInstance, onebot_token: &str)
-        -> Result<Option<String>, String>
+        -> Result<(Option<String>, Option<String>), String>
     {
         if !std::path::Path::new("/var/run/docker.sock").exists() {
             return Err("docker.sock not mounted into server container \
@@ -275,8 +301,26 @@ impl InstanceDriver for DockerDriver {
         seed_config_volume(&state.config, inst, onebot_token).await?;
         docker_cmd(&docker_run_args(&state.config, inst, onebot_token,
             proxy_cfg.as_ref())).await?;
+        // Join the shared proxy network so a service-name proxy host
+        // (e.g. xray) resolves inside the container. Failure is a
+        // warning, not fatal: the instance still runs (direct / proxy
+        // unreachable until the network exists), surfaced via
+        // last_error + audit instead of failing creation.
+        let mut warning = None;
+        if let Some(args) = proxy_network_connect_args(
+            &state.config, inst, proxy_cfg.as_ref()) {
+            if let Err(e) = docker_cmd(&args).await {
+                let msg = format!(
+                    "代理共享网络连接失败（{}）：{e}；代理 host 为容器服务名时将无法解析",
+                    state.config.qq_proxy_network.as_deref().unwrap_or(""));
+                pipeline::audit(state, inst.tenant_id, None,
+                    "qq.proxy_network_connect_failed",
+                    serde_json::json!({"instance_id": inst.id, "error": msg})).await;
+                warning = Some(msg);
+            }
+        }
         // QR arrives asynchronously; poller fills qr_payload.
-        Ok(None)
+        Ok((None, warning))
     }
     async fn destroy(&self, inst: &QqInstance) -> Result<(), String> {
         let _ = docker_cmd(&["rm".into(), "-f".into(), container_name(inst)]).await;
@@ -298,7 +342,8 @@ impl InstanceDriver for DockerDriver {
         }
         Ok(())
     }
-    async fn restart(&self, state: &AppState, inst: &QqInstance) -> Result<Option<String>, String> {
+    async fn restart(&self, state: &AppState, inst: &QqInstance)
+        -> Result<(Option<String>, Option<String>), String> {
         // Recreate (not `docker restart`) so a changed proxy config is
         // applied via fresh env; volumes (QQ session) are retained, so
         // NapCat quick-login is expected without a new QR scan.
@@ -361,8 +406,9 @@ pub async fn create_instance(state: &AppState, tenant_id: Uuid, actor: Uuid, nam
         private_dropped: 0, unlisted_dropped: 0, created_at: now_rfc3339() };
     put_typed(&*state.store, "qq_instances", inst.id, tenant_id, &inst).await;
     match driver.provision(state, &inst, &token).await {
-        Ok(qr) => {
+        Ok((qr, warning)) => {
             inst.qr_payload = qr; // docker: None until poller fetches real QR
+            inst.last_error = warning;
             inst.qr_expires_ts = now_ts() + 300; // 5-minute QR window
             inst.qr_expires_at = Some(rfc3339_of(inst.qr_expires_ts));
             set_state(state, &mut inst, "awaiting_qr").await
@@ -922,4 +968,37 @@ mod tests {
             assert!(args.contains(needle), "missing {needle} in {args}");
         }
     }
+    #[test]
+    fn proxy_network_connect_only_for_service_name_host() {
+        let inst = QqInstance { id: Uuid::new_v4(), tenant_id: Uuid::new_v4(),
+            source_id: Uuid::new_v4(), name: "x".into(), state: "provisioning".into(),
+            onebot_token_hash: "".into(), qq_uin: None, qr_payload: None,
+            qr_expires_at: None, qr_expires_ts: 0, last_heartbeat_at: None,
+            last_heartbeat_ts: 0, driver: "docker".into(), container_name: None,
+            webui_token: "wtok".into(), last_error: None,
+            private_dropped: 0, unlisted_dropped: 0, created_at: "".into() };
+        let cfg = crate::config::Config::default();
+        let named = ProxyConfig { scheme: "socks5".into(), host: "xray".into(),
+            port: 1080, username: None, password: None };
+        // service-name host on shared network => connect args
+        let args = proxy_network_connect_args(&cfg, &inst, Some(&named)).unwrap();
+        assert_eq!(args[..3], ["network", "connect", "my-shared-net"]);
+        assert_eq!(args[3], container_name(&inst));
+        // no proxy => no join
+        assert!(proxy_network_connect_args(&cfg, &inst, None).is_none());
+        // IP host needs no DNS => no join
+        let ip = ProxyConfig { host: "10.0.0.8".into(), ..named.clone() };
+        assert!(proxy_network_connect_args(&cfg, &inst, Some(&ip)).is_none());
+        let ip6 = ProxyConfig { host: "::1".into(), ..named.clone() };
+        assert!(proxy_network_connect_args(&cfg, &inst, Some(&ip6)).is_none());
+        // disabled network => no join
+        let mut off = cfg.clone();
+        off.qq_proxy_network = None;
+        assert!(proxy_network_connect_args(&off, &inst, Some(&named)).is_none());
+        // same as primary network => already joined
+        let mut same = cfg.clone();
+        same.qq_proxy_network = Some(same.qq_docker_network.clone());
+        assert!(proxy_network_connect_args(&same, &inst, Some(&named)).is_none());
+    }
+
 }

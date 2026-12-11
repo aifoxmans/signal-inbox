@@ -111,6 +111,23 @@ repository 以仓库 Secrets 实际值为准）。版本号集中在 workflow �
 服务器 `.env` 若显式设了 `NAPCAT_IMAGE` 也要同步。验证：
 `sudo -u signaldeploy docker images | grep napcat` 应有钉版镜像。
 
+代理容器在外部共享网络（如 xray 在 external 网络 `my-shared-net`）：
+prod compose 让 `server` 同时加入默认网络与 external 网络
+`proxy-shared`（实际名由 `.env` 的 `PROXY_SHARED_NETWORK` 决定，
+默认 `my-shared-net`），这样代理测试与 TG 在 server 容器内能按
+服务名（如 `xray`）解析代理；QQ driver 在实例配了代理且 host 为
+非 IP 主机名时，建容器后额外 `docker network connect` 到该网络
+（`QQ_PROXY_NETWORK` 可单独覆盖，默认同 `PROXY_SHARED_NETWORK`；
+填 `none` 关闭额外加入），连接失败只记 `last_error`+审计、不阻断
+实例创建。部署脚本在 `compose up` 前检查该网络、不存在则创建，
+所以新机器不会因缺网络部署失败；已有 xray 在该网络时直接复用，
+Elon 无需手工建网（xray 的 compose 保持
+`networks: [my-shared-net]` external 声明即可）。取舍：默认启用
+意味着 server 多挂一个外部网络（与代理容器互通）；完全不用共享
+代理时把 `PROXY_SHARED_NETWORK=none` 并从 prod compose 移除
+`proxy-shared` 网络声明。存量 QQ 容器不会自动补连，改代理后
+重启实例（重建容器）即生效。
+
 ⚠️ 安全边界：docker.sock 等价宿主机 root——`server` 容器被攻破即宿主机
 被攻破。TODO（租户量上来前）：拆独立 instance-agent 服务或独立节点，
 仅由它持有 sock，主服务改走内部 API；届时 QQ 实例也可与主站 IP 分离。
