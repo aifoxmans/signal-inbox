@@ -273,6 +273,8 @@ fn map_login_request_error(e: &grammers_mtsender::AuthorizationError)
 {
     use grammers_client::InvocationError;
     use grammers_mtsender::AuthorizationError;
+    let detail = mtproto::describe_authorization_error(e);
+    eprintln!("tg request_login_code failed err={}", detail);
     if let AuthorizationError::Invoke(inv) = e {
         if let Some(secs) = mtproto::flood_wait_secs(inv) {
             return err(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
@@ -286,12 +288,12 @@ fn map_login_request_error(e: &grammers_mtsender::AuthorizationError)
                     err(StatusCode::INTERNAL_SERVER_ERROR, "TG_API_ID_INVALID",
                         "server TG_API_ID/TG_API_HASH rejected by Telegram"),
                 _ => err(StatusCode::BAD_GATEWAY, "TG_LOGIN_FAILED",
-                    &format!("Telegram error {}", rpc.name)),
+                    &format!("Telegram error {}", detail)),
             };
         }
     }
     err(StatusCode::BAD_GATEWAY, "TG_LOGIN_FAILED",
-        "failed to request Telegram login code")
+        &format!("failed to request Telegram login code: {}", detail))
 }
 
 /// Real sign-in: code (+ optional 2FA password) are used transiently and
@@ -307,6 +309,15 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
     let mut pending = state.tg_pending.lock().unwrap().remove(&session.id)
         .ok_or_else(|| bad_request("LOGIN_EXPIRED",
             "login attempt expired (server restarted?); start a new session"))?;
+    // One automatic retry on network-class errors: the pending client
+    // may have been dropped by DC/proxy while waiting for the code.
+    // FixedReconnect re-dials inside grammers; this second attempt
+    // covers reconnect exhaustion / half-open sockets. The login
+    // token (phone + phone_code_hash) is connection-independent, so
+    // it stays valid across reconnects until Telegram expires it.
+    let mut attempt = 0;
+    loop {
+    attempt += 1;
     // Stage 2: a previous verify already passed the code and Telegram
     // asked for the 2FA password.
     let result = if let Some(ptok) = pending.password_token.take() {
@@ -358,7 +369,7 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                     session.id, e),
             }
             spawn_update_loop(state.clone(), session.clone(), Some(pending.client));
-            Ok(())
+            return Ok(());
         }
         Err(SignInError::InvalidCode) => {
             session.verify_attempts += 1;
@@ -369,7 +380,7 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                     session.tenant_id, session).await;
             }
             state.tg_pending.lock().unwrap().insert(session.id, pending);
-            Err(bad_request("INVALID_CODE", "invalid verification code"))
+            return Err(bad_request("INVALID_CODE", "invalid verification code"));
         }
         Err(SignInError::InvalidPassword) => {
             // Password token was consumed; keep the login token so the
@@ -378,12 +389,12 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
             put_typed(&*state.store, "tg_sessions", session.id,
                 session.tenant_id, session).await;
             state.tg_pending.lock().unwrap().insert(session.id, pending);
-            Err(bad_request("INVALID_PASSWORD",
-                "invalid 2FA password; retry with code and password"))
+            return Err(bad_request("INVALID_PASSWORD",
+                "invalid 2FA password; retry with code and password"));
         }
         Err(SignInError::SignUpRequired { .. }) => {
-            Err(bad_request("SIGNUP_REQUIRED",
-                "this phone number has no Telegram account"))
+            return Err(bad_request("SIGNUP_REQUIRED",
+                "this phone number has no Telegram account"));
         }
         Err(SignInError::PasswordRequired(ptok)) => {
             pending.password_token = Some(ptok);
@@ -391,19 +402,44 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
             session.state = "awaiting_password".into();
             put_typed(&*state.store, "tg_sessions", session.id,
                 session.tenant_id, session).await;
-            Ok(())
+            return Ok(());
         }
         Err(SignInError::Other(inv)) => {
-            state.tg_pending.lock().unwrap().insert(session.id, pending);
+            let detail = mtproto::describe_invocation_error(&inv);
+            eprintln!("tg sign_in failed session={} attempt={} err={}",
+                session.id, attempt, detail);
             if let Some(secs) = mtproto::flood_wait_secs(&inv) {
+                state.tg_pending.lock().unwrap().insert(session.id, pending);
                 set_flood_wait(state, session, secs).await;
                 return Err(err(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
                     &format!("Telegram flood wait {}s", secs)));
             }
-            Err(err(StatusCode::BAD_GATEWAY, "TG_LOGIN_FAILED",
-                &format!("Telegram sign-in failed: {}",
-                    mtproto::rpc_name(&inv).unwrap_or_else(|| "network".into()))))
+            if let Some(dc) = mtproto::dc_migrate_target(&inv) {
+                // Code was issued on another DC and cannot be redeemed
+                // here (request_login_code normally migrates first).
+                // Drop the pending login; a fresh session re-requests
+                // the code on the right DC instead of looping.
+                session.state = "login_expired".into();
+                put_typed(&*state.store, "tg_sessions", session.id,
+                    session.tenant_id, session).await;
+                return Err(bad_request("LOGIN_EXPIRED",
+                    &format!("Telegram DC migration required (to DC {}: {}); \
+                        please create a new session to receive a new code",
+                        dc, detail)));
+            }
+            if mtproto::is_network_error(&inv) && attempt < 2 {
+                // password_token, if any, was consumed; the retry goes
+                // through sign_in again and re-obtains it if needed.
+                eprintln!("tg sign_in network error, retrying once \
+                    session={}", session.id);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            }
+            state.tg_pending.lock().unwrap().insert(session.id, pending);
+            return Err(err(StatusCode::BAD_GATEWAY, "TG_LOGIN_FAILED",
+                &format!("Telegram sign-in failed: {}", detail)));
         }
+    }
     }
 }
 
@@ -824,6 +860,19 @@ pub mod mtproto {
         pub proxy_url: Option<String>,
     }
 
+    /// grammers defaults to NoReconnect: a pending-login client sits
+    /// idle while the user reads the code, nobody steps it, no ping is
+    /// sent, and the DC/proxy drops the TCP connection (~75s
+    /// PingDelayDisconnect). sign_in then fails with a bare network
+    /// error. FixedReconnect makes the sender re-dial (via the same
+    /// proxy, same auth key/DC) on the first Io error and retransmit
+    /// the queued request, which is exactly the sign_in retry needed.
+    static RECONNECT: grammers_mtsender::FixedReconnect =
+        grammers_mtsender::FixedReconnect {
+            attempts: 10,
+            delay: std::time::Duration::from_secs(2),
+        };
+
     pub async fn connect(cfg: &MtprotoConfig) -> Result<Client, String> {
         let session = Session::load_file_or_create(&cfg.session_path)
             .map_err(|e| e.to_string())?;
@@ -833,10 +882,95 @@ pub mod mtproto {
             api_hash: cfg.api_hash.clone(),
             params: InitParams {
                 proxy_url: cfg.proxy_url.clone(),
+                reconnection_policy: &RECONNECT,
                 ..InitParams::default()
             },
-        }).await.map_err(|e| e.to_string())?;
+        }).await.map_err(|e| describe_authorization_error(&e))?;
         Ok(client)
+    }
+
+    /// Strip credentials from any URL embedded in an error string
+    /// (grammers' proxy dialer can echo the proxy URL). Codes,
+    /// passwords and proxy credentials must never reach logs/API.
+    pub fn redact(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(pos) = rest.find("://") {
+            let (head, tail) = rest.split_at(pos + 3);
+            out.push_str(head);
+            // authority ends at first / ? # or whitespace
+            let end = tail.find(|c: char| c == '/' || c == '?' || c == '#'
+                || c.is_whitespace()).unwrap_or(tail.len());
+            let authority = &tail[..end];
+            match authority.rfind('@') {
+                Some(at) => {
+                    out.push_str("***@");
+                    out.push_str(&authority[at + 1..]);
+                }
+                None => out.push_str(authority),
+            }
+            rest = &tail[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Detailed, sanitized classification of an InvocationError:
+    /// variant name + underlying detail, instead of a bare "network".
+    pub fn describe_invocation_error(
+        e: &grammers_client::InvocationError) -> String {
+        use grammers_client::InvocationError;
+        use grammers_mtsender::ReadError;
+        let raw = match e {
+            InvocationError::Rpc(rpc) => format!(
+                "Rpc(code={}, name={}{})", rpc.code, rpc.name,
+                rpc.value.map(|v| format!(", value={}", v))
+                    .unwrap_or_default()),
+            InvocationError::Dropped =>
+                "Dropped(request cancelled/dropped, connection lost)".into(),
+            InvocationError::Read(ReadError::Io(io)) => format!(
+                "Read(Io(kind={:?}, error={}))", io.kind(), io),
+            InvocationError::Read(ReadError::Transport(t)) => format!(
+                "Read(Transport({}))", t),
+            InvocationError::Read(ReadError::Deserialize(d)) => format!(
+                "Read(Deserialize({}))", d),
+        };
+        redact(&raw)
+    }
+
+    pub fn describe_authorization_error(
+        e: &grammers_mtsender::AuthorizationError) -> String {
+        use grammers_mtsender::AuthorizationError;
+        match e {
+            AuthorizationError::Invoke(inv) => format!(
+                "Invoke({})", describe_invocation_error(inv)),
+            AuthorizationError::Gen(g) => redact(&format!("Gen({})", g)),
+        }
+    }
+
+    /// Network-class errors worth one reconnect+retry: connection
+    /// dropped/reset/timed out at IO or transport level. RPC errors
+    /// (invalid code, flood, migrate) and deserialize errors are not.
+    pub fn is_network_error(e: &grammers_client::InvocationError) -> bool {
+        use grammers_client::InvocationError;
+        use grammers_mtsender::ReadError;
+        matches!(e, InvocationError::Dropped
+            | InvocationError::Read(ReadError::Io(_))
+            | InvocationError::Read(ReadError::Transport(_)))
+    }
+
+    /// DC migration RPC (303 PHONE_MIGRATE_x / NETWORK_MIGRATE_x).
+    /// request_login_code already migrates before issuing the code, so
+    /// sign_in hitting this means the code was issued on another DC
+    /// and cannot be redeemed here; a fresh session/code is required.
+    pub fn dc_migrate_target(e: &grammers_client::InvocationError)
+        -> Option<i32> {
+        if let grammers_client::InvocationError::Rpc(rpc) = e {
+            if rpc.code == 303 {
+                return rpc.value.map(|v| v as i32);
+            }
+        }
+        None
     }
 
     /// Request a login code (returns the opaque token to pass to sign_in).
@@ -857,12 +991,6 @@ pub mod mtproto {
         None
     }
 
-    pub fn rpc_name(e: &grammers_client::InvocationError) -> Option<String> {
-        if let grammers_client::InvocationError::Rpc(rpc) = e {
-            return Some(rpc.name.clone());
-        }
-        None
-    }
 
     fn chat_kind(chat: &grammers_client::types::Chat) -> &'static str {
         use grammers_client::types::Chat;
@@ -957,5 +1085,61 @@ pub mod mtproto {
         }.await;
         super::release_lease(&state, session.id);
         result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use grammers_client::InvocationError;
+        use grammers_mtsender::{ReadError, RpcError};
+
+        fn rpc(code: i32, name: &str, value: Option<u32>) -> InvocationError {
+            InvocationError::Rpc(RpcError {
+                code, name: name.into(), value, caused_by: None })
+        }
+
+        #[test]
+        fn describe_variants_with_detail() {
+            let d = describe_invocation_error(&rpc(400, "PHONE_CODE_INVALID", None));
+            assert!(d.contains("Rpc") && d.contains("PHONE_CODE_INVALID"), "{}", d);
+            let d = describe_invocation_error(&InvocationError::Dropped);
+            assert!(d.starts_with("Dropped"), "{}", d);
+            let io = InvocationError::Read(ReadError::Io(
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset,
+                    "read 0 bytes")));
+            let d = describe_invocation_error(&io);
+            assert!(d.contains("Read(Io") && d.contains("ConnectionReset")
+                && d.contains("read 0 bytes"), "{}", d);
+        }
+
+        #[test]
+        fn network_classification() {
+            assert!(is_network_error(&InvocationError::Dropped));
+            assert!(is_network_error(&InvocationError::Read(ReadError::Io(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "t")))));
+            assert!(!is_network_error(&rpc(400, "PHONE_CODE_INVALID", None)));
+            assert!(!is_network_error(&rpc(420, "FLOOD_WAIT", Some(31))));
+        }
+
+        #[test]
+        fn dc_migrate_detection() {
+            assert_eq!(dc_migrate_target(&rpc(303, "PHONE_MIGRATE", Some(5))),
+                Some(5));
+            assert_eq!(dc_migrate_target(&rpc(303, "NETWORK_MIGRATE", Some(4))),
+                Some(4));
+            assert_eq!(dc_migrate_target(&rpc(400, "PHONE_CODE_INVALID", None)),
+                None);
+            assert_eq!(dc_migrate_target(&InvocationError::Dropped), None);
+        }
+
+        #[test]
+        fn redact_strips_url_credentials() {
+            let s = redact("proxy host is missing from url: \
+                socks5://user:s3cret@xray:1080/path and https://example.com/a");
+            assert!(!s.contains("s3cret") && !s.contains("user:"), "{}", s);
+            assert!(s.contains("***@xray:1080"), "{}", s);
+            assert!(s.contains("https://example.com/a"), "{}", s);
+            assert_eq!(redact("plain error, no url"), "plain error, no url");
+        }
     }
 }
