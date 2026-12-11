@@ -15,8 +15,10 @@ let unauthorizedFn: () => void = () => {};
 export const registerUnauthorized = (fn: () => void) => { unauthorizedFn = fn; };
 
 export class ApiError extends Error {
-  code: string; status: number;
-  constructor(status: number, code: string, message: string) { super(message); this.status = status; this.code = code; }
+  code: string; status: number; retryAfterSecs?: number;
+  constructor(status: number, code: string, message: string, retryAfterSecs?: number) {
+    super(message); this.status = status; this.code = code; this.retryAfterSecs = retryAfterSecs;
+  }
 }
 
 async function request<T = any>(method: string, path: string, body?: unknown): Promise<T> {
@@ -39,7 +41,8 @@ async function request<T = any>(method: string, path: string, body?: unknown): P
     if (res.status === 401 && !path.includes('/auth/') && !path.includes('ticket/exchange')) {
       setToken(null); unauthorizedFn();
     }
-    throw new ApiError(res.status, err.code || 'ERROR', msg);
+    throw new ApiError(res.status, err.code || 'ERROR', msg,
+      typeof err.retry_after_secs === 'number' ? err.retry_after_secs : undefined);
   }
   return data as T;
 }

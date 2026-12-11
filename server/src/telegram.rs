@@ -250,38 +250,116 @@ pub async fn create_session(state: &AppState, tenant_id: Uuid, actor: Uuid,
     Ok(session)
 }
 
+/// Remaining flood-wait seconds for a session (0 = not flooding).
+/// Persisted on the session row (`flood_wait_ts`), so it survives
+/// restarts and every surface can show the same countdown.
+pub fn flood_remaining_secs(session: &TgSession) -> i64 {
+    (session.flood_wait_ts - now_ts()).max(0)
+}
+
+fn flood_error(secs: i64) -> (StatusCode, Json<serde_json::Value>) {
+    err_retry(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
+        &format!("Telegram flood wait {}s; do not retry until it \
+            elapses (repeated attempts extend it)", secs), secs)
+}
+
+/// What to do when sign_in answers SESSION_PASSWORD_NEEDED: if the
+/// same request already carries a non-empty 2FA password, finish
+/// check_password in THIS request (one-submit login); only a
+/// code-only submit parks the session in awaiting_password.
+#[derive(Debug, PartialEq, Eq)]
+enum PasswordRequiredAction { CheckPasswordNow, AwaitPassword }
+fn password_required_action(password: Option<&str>) -> PasswordRequiredAction {
+    match password {
+        Some(pw) if !pw.is_empty() => PasswordRequiredAction::CheckPasswordNow,
+        _ => PasswordRequiredAction::AwaitPassword,
+    }
+}
+
 /// Verify login code. Code / 2FA password are used transiently and NEVER
-/// persisted. Mock driver: code 12345 passes; code 99999 simulates
-/// FLOOD_WAIT; 3 wrong attempts also trigger flood-wait backoff.
+/// persisted. Mock driver: code 12345 passes; code 54321 simulates a
+/// 2FA account (password "2fa-pass"; code+password in one submit goes
+/// straight online, code-only parks in awaiting_password); code 99999
+/// simulates FLOOD_WAIT; 3 wrong attempts also trigger flood-wait.
 pub async fn verify_session(state: &AppState, session: &mut TgSession,
-                            code: &str, _password: Option<&str>)
+                            code: &str, password: Option<&str>)
     -> Result<(), (StatusCode, Json<serde_json::Value>)>
 {
-    if session.flood_wait_ts > now_ts() {
-        return Err(err(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
-            &format!("flood wait until {}", session.flood_wait_until.clone().unwrap_or_default())));
+    // Flood guard first, for every driver: during the wait, verify is
+    // refused locally with the remaining seconds — no Telegram call,
+    // so repeated clicks cannot extend the flood.
+    let remaining = flood_remaining_secs(session);
+    if remaining > 0 {
+        return Err(flood_error(remaining));
     }
     if session.state == "destroyed" {
         return Err(bad_request("SESSION_DESTROYED", "session destroyed"));
     }
+    // Non-sensitive diagnostics: which stage, whether a password was
+    // actually present in the request (byte length only). This is
+    // what distinguishes "password never arrived" from "Telegram
+    // rejected it" when a one-submit login parks in awaiting_password.
+    eprintln!("tg verify session={} state={} has_code={} \
+        has_password={} pw_bytes={}", session.id, session.state,
+        !code.is_empty(), password.map(|p| !p.is_empty()).unwrap_or(false),
+        password.map(|p| p.len()).unwrap_or(0));
     if session.driver == "grammers" {
-        return verify_real(state, session, code, _password).await;
+        return verify_real(state, session, code, password).await;
     }
     if !state.config.demo_mode {
         return Err(err(StatusCode::SERVICE_UNAVAILABLE, "TG_NOT_CONFIGURED",
             "mock Telegram login is disabled outside DEMO_MODE; configure TG_API_ID/TG_API_HASH"));
     }
+    // Mock 2FA stage: code already passed, only the password counts.
+    if session.state == "awaiting_password" {
+        return match password {
+            Some("2fa-pass") => {
+                session.password_hint = None;
+                mark_online(state, session).await;
+                seed_mock_chats(state, session).await;
+                Ok(())
+            }
+            Some(pw) if !pw.is_empty() =>
+                Err(bad_request("INVALID_PASSWORD",
+                    "mock: wrong 2FA password")),
+            _ => Ok(()), // still awaiting the password
+        };
+    }
     if code == "99999" {
         set_flood_wait(state, session, 60).await;
-        return Err(err(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
-            "simulated FLOOD_WAIT 60s"));
+        return Err(flood_error(60));
+    }
+    if code == "54321" {
+        // Mock 2FA account: SESSION_PASSWORD_NEEDED.
+        session.password_hint = Some("mock".into());
+        return match password_required_action(password) {
+            PasswordRequiredAction::CheckPasswordNow
+                if password == Some("2fa-pass") => {
+                session.password_hint = None;
+                mark_online(state, session).await;
+                seed_mock_chats(state, session).await;
+                Ok(())
+            }
+            PasswordRequiredAction::CheckPasswordNow => {
+                session.state = "awaiting_password".into();
+                put_typed(&*state.store, "tg_sessions", session.id,
+                    session.tenant_id, session).await;
+                Err(bad_request("INVALID_PASSWORD",
+                    "mock: wrong 2FA password"))
+            }
+            PasswordRequiredAction::AwaitPassword => {
+                session.state = "awaiting_password".into();
+                put_typed(&*state.store, "tg_sessions", session.id,
+                    session.tenant_id, session).await;
+                Ok(())
+            }
+        };
     }
     if code != "12345" {
         session.verify_attempts += 1;
         if session.verify_attempts >= 3 {
             set_flood_wait(state, session, 60).await;
-            return Err(err(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
-                "too many attempts; flood wait 60s"));
+            return Err(flood_error(60));
         }
         put_typed(&*state.store, "tg_sessions", session.id, session.tenant_id, session).await;
         return Err(bad_request("INVALID_CODE", "invalid verification code"));
@@ -315,8 +393,7 @@ fn map_login_request_error(e: &grammers_mtsender::AuthorizationError)
     eprintln!("tg request_login_code failed err={}", detail);
     if let AuthorizationError::Invoke(inv) = e {
         if let Some(secs) = mtproto::flood_wait_secs(inv) {
-            return err(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
-                &format!("Telegram flood wait {}s; retry later", secs));
+            return flood_error(secs);
         }
         if let InvocationError::Rpc(rpc) = inv {
             return match rpc.name.as_str() {
@@ -404,9 +481,10 @@ async fn fresh_password_token(client: &grammers_client::Client, pw: &str)
 }
 
 /// Check the 2FA password with fresh SRP parameters, retrying ONCE
-/// with another fresh fetch on InvalidPassword / SRP_ID_INVALID:
-/// both can mean "stale single-use srp_id" rather than a wrong
-/// password, and one fresh retry separates the two. The password is
+/// with another fresh fetch only on SRP_ID_INVALID (stale single-use
+/// srp_id). PASSWORD_HASH_INVALID is NOT retried: parameters were
+/// already fresh, and re-submitting the same password only burns
+/// auth attempts toward a long FLOOD_WAIT. The password is
 /// passed through byte-for-byte (UTF-8, never trimmed or escaped).
 /// Only its byte length and edge-whitespace flags are logged, never
 /// the password itself.
@@ -438,8 +516,10 @@ async fn check_password_fresh(
             Ok(user) => return (Ok(user), diag),
             Err(e @ SignInError::InvalidPassword) => {
                 eprintln!("tg check_password session={} stage={} attempt={} \
-                    rpc=PASSWORD_HASH_INVALID", session_id, stage, attempt);
-                last_err = Some(e);
+                    rpc=PASSWORD_HASH_INVALID (not retried: fresh SRP \
+                    already, retry only burns attempts toward flood)",
+                    session_id, stage, attempt);
+                return (Err(e), diag);
             }
             Err(SignInError::Other(inv))
                 if mtproto::srp_stale_retryable(
@@ -469,12 +549,11 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
     let mut pending = state.tg_pending.lock().unwrap().remove(&session.id)
         .ok_or_else(|| bad_request("LOGIN_EXPIRED",
             "login attempt expired (server restarted?); start a new session"))?;
-    // One automatic retry on network-class errors: the pending client
-    // may have been dropped by DC/proxy while waiting for the code.
-    // FixedReconnect re-dials inside grammers; this second attempt
-    // covers reconnect exhaustion / half-open sockets. The login
-    // token (phone + phone_code_hash) is connection-independent, so
-    // it stays valid across reconnects until Telegram expires it.
+    // sign_in runs EXACTLY ONCE per verify request: re-running it
+    // re-submits the code and burns auth attempts toward FLOOD_WAIT.
+    // The only automatic retry is in the password stage, where
+    // check_password with fresh SRP parameters is safe to repeat
+    // after a network drop (FixedReconnect re-dials in grammers).
     let mut attempt = 0;
     // Password stage = the code already passed in a previous verify
     // (or earlier in this call). Tracked explicitly, not via the
@@ -507,16 +586,18 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                 if let Some(hint) = ptok.hint() {
                     session.password_hint = Some(hint.to_string());
                 }
-                match password {
-                    Some(pw) if !pw.is_empty() => {
-                        // Keep the marker so a failed check stays in
-                        // the password stage instead of re-running
-                        // sign_in with the consumed code.
+                match password_required_action(password) {
+                    PasswordRequiredAction::CheckPasswordNow => {
+                        // Code+password arrived together: finish
+                        // check_password in THIS request, no second
+                        // prompt. Keep the marker so a failed check
+                        // stays in the password stage instead of
+                        // re-running sign_in with the consumed code.
                         pending.password_token = Some(ptok);
                         check_password_fresh(&pending.client, session.id,
-                            stage, pw).await
+                            stage, password.unwrap()).await
                     }
-                    _ => {
+                    PasswordRequiredAction::AwaitPassword => {
                         pending.password_token = Some(ptok);
                         state.tg_pending.lock().unwrap().insert(session.id, pending);
                         session.state = "awaiting_password".into();
@@ -563,8 +644,8 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
             return Err(bad_request("INVALID_CODE", "invalid verification code"));
         }
         Err(SignInError::InvalidPassword) => {
-            // Fresh-SRP retry already ran inside check_password_fresh,
-            // so this is a genuine PASSWORD_HASH_INVALID. Stay in the
+            // check_password ran with fresh SRP parameters, so this
+            // is a genuine PASSWORD_HASH_INVALID. Stay in the
             // password stage: the code is consumed, re-running
             // sign_in with it cannot help and only muddies the state.
             // The user just retypes the 2FA password.
@@ -575,8 +656,8 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
             state.tg_pending.lock().unwrap().insert(session.id, pending);
             return Err(bad_request("INVALID_PASSWORD",
                 &format!("Telegram rejected the 2FA password \
-                    (PASSWORD_HASH_INVALID) even after a fresh SRP \
-                    retry; retype the two-step verification password \
+                    (PASSWORD_HASH_INVALID, checked with fresh SRP \
+                    parameters); retype the two-step verification password \
                     (check the password hint) — no new code needed. \
                     Diagnostics (no password included): {}", srp_diag)));
         }
@@ -601,9 +682,10 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                 session.id, stage, attempt, detail);
             if let Some(secs) = mtproto::flood_wait_secs(&inv) {
                 state.tg_pending.lock().unwrap().insert(session.id, pending);
+                // Persisted on the session row: verify is refused
+                // locally with remaining seconds until it elapses.
                 set_flood_wait(state, session, secs).await;
-                return Err(err(StatusCode::TOO_MANY_REQUESTS, "FLOOD_WAIT",
-                    &format!("Telegram flood wait {}s", secs)));
+                return Err(flood_error(secs));
             }
             // SRP parameters went stale / password changed under us:
             // the pending login cannot be redeemed; say so plainly
@@ -633,13 +715,15 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                         please create a new session to receive a new code",
                         dc, detail)));
             }
-            if mtproto::is_network_error(&inv) && attempt < 2 {
-                // The retry re-enters the same stage (password_stage
-                // is sticky): password stage re-runs check_password
-                // with fresh SRP parameters; code stage re-runs
-                // sign_in, whose login token survives reconnects.
-                eprintln!("tg sign_in network error, retrying once \
-                    session={} stage={}", session.id, stage);
+            if mtproto::is_network_error(&inv) && attempt < 2 && password_stage {
+                // Only the password stage retries (fresh-SRP
+                // check_password). The code stage never re-runs
+                // sign_in: that would re-submit the code and burn
+                // attempts toward FLOOD_WAIT. FixedReconnect inside
+                // grammers already re-dialled during the first call.
+                eprintln!("tg check_password network error, retrying \
+                    once with fresh SRP session={} stage={}",
+                    session.id, stage);
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             }

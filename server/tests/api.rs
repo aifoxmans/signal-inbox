@@ -1237,3 +1237,112 @@ async fn socketio_realtime_tenant_isolation() {
         || !leaked.as_deref().unwrap_or("").contains("lead"),
         "B must not see A's lead: {:?}", leaked);
 }
+
+/// TG one-submit login (mock 2FA account, code 54321 / password
+/// "2fa-pass"): code+password together goes straight online; code-only
+/// parks in awaiting_password; FLOOD_WAIT refuses verify locally with
+/// retry_after_secs and does not consume further attempts.
+#[tokio::test]
+async fn tg_one_submit_2fa_and_flood_guard() {
+    let (app, _state) = test_app();
+    // one TG account per tenant quota: each scenario gets its own tenant
+    let mut n = 0;
+    let mut mk = |phone: &'static str| {
+        n += 1;
+        let (app, email) = (app.clone(), format!("tg2fa{}@test.com", n));
+        async move {
+            let token = register(&app, &email).await;
+            let (s, v) = call(&app, "POST", "/api/telegram/sessions", Some(&token),
+                Some(json!({"phone": phone, "risk_ack": true}))).await;
+            assert_eq!(s, StatusCode::OK, "{}", v);
+            (token, v["id"].as_str().unwrap().to_string())
+        }
+    };
+    // code + password in ONE submit -> online, no second prompt
+    let (token, id) = mk("+8613700000001").await;
+    let (s, v) = call(&app, "POST", &format!("/api/telegram/sessions/{}/verify", id),
+        Some(&token), Some(json!({"code": "54321", "password": "2fa-pass"}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["state"], "online", "one-submit must finish: {}", v);
+    // code only -> awaiting_password with hint, then password only -> online
+    let (token, id) = mk("+8613700000002").await;
+    let (s, v) = call(&app, "POST", &format!("/api/telegram/sessions/{}/verify", id),
+        Some(&token), Some(json!({"code": "54321"}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["state"], "awaiting_password");
+    assert_eq!(v["password_hint"], "mock");
+    let (s, v) = call(&app, "POST", &format!("/api/telegram/sessions/{}/verify", id),
+        Some(&token), Some(json!({"code": "", "password": "2fa-pass"}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["state"], "online");
+    // wrong password in one submit -> INVALID_PASSWORD, stays password stage
+    let (token, id) = mk("+8613700000003").await;
+    let (s, v) = call(&app, "POST", &format!("/api/telegram/sessions/{}/verify", id),
+        Some(&token), Some(json!({"code": "54321", "password": "nope"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{}", v);
+    assert_eq!(v["error"]["code"], "INVALID_PASSWORD");
+    // flood: trigger, then verify is refused with remaining seconds
+    let (token, id) = mk("+8613700000004").await;
+    let (s, v) = call(&app, "POST", &format!("/api/telegram/sessions/{}/verify", id),
+        Some(&token), Some(json!({"code": "99999"}))).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{}", v);
+    assert_eq!(v["error"]["code"], "FLOOD_WAIT");
+    assert!(v["error"]["retry_after_secs"].as_i64().unwrap() > 0, "{}", v);
+    let (s, v) = call(&app, "POST", &format!("/api/telegram/sessions/{}/verify", id),
+        Some(&token), Some(json!({"code": "12345"}))).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "flood guard must refuse: {}", v);
+    assert!(v["error"]["retry_after_secs"].as_i64().unwrap() > 0, "{}", v);
+    // channel view exposes the countdown for the frontend
+    let (_, chans) = call(&app, "GET", "/api/channels", Some(&token), None).await;
+    let ch = chans.as_array().unwrap().iter()
+        .find(|c| c["channel_id"] == id).unwrap();
+    assert!(ch["flood_wait_remaining_secs"].as_i64().unwrap() > 0, "{}", ch);
+}
+
+/// Settings roundtrip: PUT then GET must return the saved values
+/// (plaintext except api_key, which is masked). Regression: llm_settings
+/// had no Postgres table mapping, so saved config vanished on GET in
+/// production while PUT responses looked fine.
+#[tokio::test]
+async fn settings_put_get_roundtrip() {
+    let (app, _state) = test_app();
+    let token = register(&app, "settings@test.com").await;
+    // LLM
+    let (s, _) = call(&app, "PUT", "/api/llm-settings", Some(&token), Some(json!({
+        "base_url": "https://llm.example.com/v1", "model": "gpt-x",
+        "api_key": "sk-roundtrip1234", "enabled": true }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&app, "GET", "/api/llm-settings", Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["configured"], true, "{}", v);
+    assert_eq!(v["base_url"], "https://llm.example.com/v1");
+    assert_eq!(v["model"], "gpt-x");
+    assert_eq!(v["enabled"], true);
+    assert_eq!(v["api_key_masked"], "sk-…1234");
+    assert!(!v.to_string().contains("roundtrip1234"));
+    // Alert settings (wecom url + email + thresholds)
+    let (s, _) = call(&app, "PUT", "/api/alert-settings", Some(&token), Some(json!({
+        "wecom_webhook_url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+        "email": "ops@example.com", "web_push_enabled": true,
+        "high_score_threshold": 85, "cooldown_minutes": 45,
+        "alert_on_health": false }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&app, "GET", "/api/alert-settings", Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["wecom_webhook_url"],
+        "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc");
+    assert_eq!(v["email"], "ops@example.com");
+    assert_eq!(v["high_score_threshold"], 85);
+    assert_eq!(v["cooldown_minutes"], 45);
+    assert_eq!(v["alert_on_health"], false);
+    // Offer profile
+    let (s, _) = call(&app, "PUT", "/api/offer-profile", Some(&token), Some(json!({
+        "content": "我们做海外仓", "hook": "私聊我报价",
+        "forbidden_words": ["最低价", "包过"] }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&app, "GET", "/api/offer-profile", Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["content"], "我们做海外仓");
+    assert_eq!(v["hook"], "私聊我报价");
+    assert_eq!(v["forbidden_words"], json!(["最低价", "包过"]));
+}

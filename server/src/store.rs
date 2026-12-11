@@ -33,6 +33,7 @@ pub fn table_for(coll: &str) -> Option<&'static str> {
         "jobs" => "jobs",
         "alerts" => "alerts",
         "alert_settings" => "alert_settings",
+        "llm_settings" => "llm_settings",
         "suppressions" => "suppressions",
         "audit_logs" => "audit_logs",
         "qq_instances" => "qq_instances",
@@ -49,7 +50,7 @@ pub const ALL_COLLECTIONS: &[&str] = &[
     "tenants", "users", "memberships", "tenant_links", "entitlements", "sources",
     "communities", "keyword_packs", "keywords", "offer_profiles", "messages_seen",
     "leads", "lead_events", "lead_feedback", "jobs", "alerts", "alert_settings",
-    "suppressions", "audit_logs", "qq_instances", "instance_events", "tg_sessions",
+    "llm_settings", "suppressions", "audit_logs", "qq_instances", "instance_events", "tg_sessions",
     "webhooks", "webhook_deliveries", "billing_orders", "erp_tickets",
 ];
 
@@ -150,7 +151,14 @@ impl Store for PostgresStore {
     async fn put(&self, coll: &str, id: Uuid, tenant_id: Uuid, data: serde_json::Value) {
         let table = match table_for(coll) {
             Some(t) => t,
-            None => { self.fallback.put(coll, id, tenant_id, data).await; return; }
+            None => {
+                // Unmapped collection = data silently not persisted.
+                // llm_settings shipped this way once (saved settings
+                // vanished on GET); make it loud, never silent.
+                eprintln!("[store] ERROR unmapped collection {coll}: \
+                    record NOT persisted to postgres (add table_for + migration)");
+                self.fallback.put(coll, id, tenant_id, data).await; return;
+            }
         };
         // tenants table: tenant_id column mirrors id.
         let sql = format!(
@@ -163,13 +171,19 @@ impl Store for PostgresStore {
         }
     }
     async fn get(&self, coll: &str, id: Uuid) -> Option<serde_json::Value> {
-        let table = table_for(coll)?;
+        let table = match table_for(coll) {
+            Some(t) => t,
+            None => return self.fallback.get(coll, id).await,
+        };
         let sql = format!("SELECT payload FROM {table} WHERE id=$1");
         sqlx::query_scalar::<_, serde_json::Value>(&sql).bind(id)
             .fetch_optional(&self.pool).await.ok().flatten()
     }
     async fn list(&self, coll: &str, tenant_id: Option<Uuid>) -> Vec<serde_json::Value> {
-        let table = match table_for(coll) { Some(t) => t, None => return vec![] };
+        let table = match table_for(coll) {
+            Some(t) => t,
+            None => return self.fallback.list(coll, tenant_id).await,
+        };
         let rows = match tenant_id {
             Some(tid) => {
                 let sql = format!("SELECT payload FROM {table} WHERE tenant_id=$1 ORDER BY created_at");
@@ -185,7 +199,10 @@ impl Store for PostgresStore {
         rows.unwrap_or_else(|e| { eprintln!("[store] postgres list {coll} failed: {e}"); vec![] })
     }
     async fn delete(&self, coll: &str, id: Uuid) -> bool {
-        let table = match table_for(coll) { Some(t) => t, None => return false };
+        let table = match table_for(coll) {
+            Some(t) => t,
+            None => return self.fallback.delete(coll, id).await,
+        };
         let sql = format!("DELETE FROM {table} WHERE id=$1");
         sqlx::query(&sql).bind(id).execute(&self.pool).await
             .map(|r| r.rows_affected() > 0).unwrap_or(false)
@@ -195,5 +212,23 @@ impl Store for PostgresStore {
         let sql = format!("DELETE FROM {table} WHERE tenant_id=$1");
         sqlx::query(&sql).bind(tenant_id).execute(&self.pool).await
             .map(|r| r.rows_affected() as usize).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Every known collection must map to a Postgres table, otherwise
+    /// PostgresStore silently drops it (llm_settings regression:
+    /// saved settings vanished because put went to the memory
+    /// fallback while get returned None).
+    #[test]
+    fn every_collection_has_a_table() {
+        for coll in ALL_COLLECTIONS {
+            assert!(table_for(coll).is_some(),
+                "collection {coll} has no table mapping");
+        }
+        assert_eq!(table_for("llm_settings"), Some("llm_settings"));
+        assert!(ALL_COLLECTIONS.contains(&"llm_settings"));
     }
 }

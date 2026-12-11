@@ -468,3 +468,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_tenant_links_erp ON tenant_links(erp_tenant
 CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON users(email);
 CREATE INDEX IF NOT EXISTS idx_audit_tenant_created ON audit_logs(tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_deliveries_tenant_created ON webhook_deliveries(tenant_id, created_at DESC);
+
+-- llm_settings was missing: tenant LLM config saved via the API never
+-- reached Postgres (unmapped collection -> memory fallback on put,
+-- None on get), so settings appeared to vanish after save.
+CREATE TABLE IF NOT EXISTS llm_settings (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_llm_settings_tenant ON llm_settings(tenant_id);
+ALTER TABLE llm_settings ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON llm_settings;
+CREATE POLICY tenant_isolation ON llm_settings
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);

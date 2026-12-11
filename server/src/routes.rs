@@ -377,6 +377,8 @@ pub async fn build_channels(state: &AppState, tid: Uuid) -> Vec<Value> {
             "last_error": src.and_then(|x| x.error_code.clone()),
             "proxy": src.map(|x| proxy::view(&x.config)).unwrap_or(Value::Null),
             "password_hint": s.password_hint,
+            "flood_wait_until": s.flood_wait_until,
+            "flood_wait_remaining_secs": telegram::flood_remaining_secs(s),
             "communities_total": total, "communities_enabled": enabled,
             "leads_today": today, "driver": s.driver, "created_at": s.created_at}));
     }
