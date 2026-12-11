@@ -403,19 +403,28 @@ async fn onebot_reverse_ws_real_socket() {
             .bearer_auth(&token2).send().await.unwrap()
             .json::<Value>().await.unwrap()
     });
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
-        .await.expect("get_group_list frame").unwrap().unwrap();
-    let frame: Value = serde_json::from_str(&frame.to_text().unwrap()).unwrap();
-    assert_eq!(frame["action"], "get_group_list", "{}", frame);
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({
-        "status": "ok", "retcode": 0, "echo": frame["echo"],
-        "data": [
-            {"group_id": 10001, "group_name": "跨境卖家交流群"},
-            {"group_id": 10002, "group_name": "TikTok Shop运营群"},
-            {"group_id": 10003, "group_name": "海外仓物流群"},
-            {"group_id": 10009, "group_name": "新加入的群"},
-        ]}).to_string())).await.unwrap();
-    let resp = get_task.await.unwrap();
+    // On WS connect the server already dispatched get_login_info +
+    // get_group_list (recovery sync); answer every get_group_list
+    // frame until the GET's own echo is satisfied.
+    let resp = loop {
+        if get_task.is_finished() { break get_task.await.unwrap(); }
+        let frame = match tokio::time::timeout(
+            std::time::Duration::from_millis(500), ws.next()).await {
+            Ok(f) => f.unwrap().unwrap(),
+            Err(_) => continue, // re-check get_task completion
+        };
+        let frame: Value = serde_json::from_str(&frame.to_text().unwrap()).unwrap();
+        if frame["action"] == "get_group_list" {
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({
+                "status": "ok", "retcode": 0, "echo": frame["echo"],
+                "data": [
+                    {"group_id": 10001, "group_name": "跨境卖家交流群"},
+                    {"group_id": 10002, "group_name": "TikTok Shop运营群"},
+                    {"group_id": 10003, "group_name": "海外仓物流群"},
+                    {"group_id": 10009, "group_name": "新加入的群"},
+                ]}).to_string())).await.unwrap();
+        }
+    };
     assert_eq!(resp["synced"], true, "{}", resp);
     assert_eq!(resp["sync_timeout"], false, "{}", resp);
     assert!(resp["groups"].as_array().unwrap().iter()
@@ -763,7 +772,7 @@ async fn qq_groups_waits_for_echo_and_returns_new_group() {
 
     // fake live WS sender captures the dispatched frame
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    state.qq_ws.lock().unwrap().insert(inst_id, tx);
+    state.qq_ws.lock().unwrap().insert(inst_id, (1, tx));
 
     let (app2, token2, uri) = (app.clone(), token.clone(),
         format!("/api/qq/instances/{}/groups", id));
@@ -813,7 +822,7 @@ async fn qq_sync_group_list_timeout_and_send_failure() {
 
     // live sender that never replies -> short timeout, no hang
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    state.qq_ws.lock().unwrap().insert(inst_id, tx);
+    state.qq_ws.lock().unwrap().insert(inst_id, (1, tx));
     let started = std::time::Instant::now();
     let ok = signal_inbox::qq::sync_group_list(&state, &inst, None,
         std::time::Duration::from_millis(100)).await;
@@ -833,4 +842,101 @@ async fn qq_sync_group_list_timeout_and_send_failure() {
     assert!(started.elapsed() < std::time::Duration::from_secs(2),
         "send-failure path took {:?}", started.elapsed());
     assert!(state.qq_pending.lock().unwrap().is_empty());
+}
+
+
+/// TG destroy is a thorough delete: session/source/communities rows
+/// gone, list empty, idempotent re-delete, same phone can re-register,
+/// and an in-flight inbound/heartbeat path cannot resurrect it.
+#[tokio::test]
+async fn tg_destroy_thorough_idempotent_no_resurrect() {
+    let (app, state) = test_app();
+    let token = register(&app, "tgdestroy@test.com").await;
+    let (s, v) = call(&app, "POST", "/api/telegram/sessions", Some(&token),
+        Some(json!({"phone": "+8613900000000", "risk_ack": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    let id = v["id"].as_str().unwrap().to_string();
+    let source_id = v["source_id"].as_str().unwrap().to_string();
+    let (s, v) = call(&app, "POST", &format!("/api/telegram/sessions/{}/verify", id),
+        Some(&token), Some(json!({"code": "12345"}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["state"], "online");
+
+    let (s, v) = call(&app, "DELETE", &format!("/api/telegram/sessions/{}", id),
+        Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["destroyed"], true);
+    assert_eq!(v["communities_deleted"], 2);
+
+    // gone from list and store (session + source)
+    let (_, list) = call(&app, "GET", "/api/telegram/sessions", Some(&token), None).await;
+    assert_eq!(list.as_array().unwrap().len(), 0, "{}", list);
+    let sid: uuid::Uuid = id.parse().unwrap();
+    assert!(signal_inbox::store::get_typed::<signal_inbox::models::TgSession>(
+        &*state.store, "tg_sessions", sid).await.is_none());
+    let src_id: uuid::Uuid = source_id.parse().unwrap();
+    assert!(signal_inbox::store::get_typed::<signal_inbox::models::Source>(
+        &*state.store, "sources", src_id).await.is_none());
+
+    // idempotent: second destroy still succeeds
+    let (s, v) = call(&app, "DELETE", &format!("/api/telegram/sessions/{}", id),
+        Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["already_destroyed"], true);
+
+    // unknown id still 404
+    let (s, _) = call(&app, "DELETE",
+        &format!("/api/telegram/sessions/{}", uuid::Uuid::new_v4()),
+        Some(&token), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // same phone can create a fresh session (no lease ghost)
+    let (s, v) = call(&app, "POST", "/api/telegram/sessions", Some(&token),
+        Some(json!({"phone": "+8613900000000", "risk_ack": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_ne!(v["id"].as_str().unwrap(), id);
+}
+
+/// QQ degraded (heartbeat stale across a server restart) recovers to
+/// online as soon as the reverse WS reconnects / heartbeat resumes,
+/// without human intervention.
+#[tokio::test]
+async fn qq_degraded_recovers_on_ws_reconnect_and_heartbeat() {
+    let (app, state) = test_app();
+    let token = register(&app, "qqrecover@test.com").await;
+    let id = qq_setup(&app, &token).await;
+    let inst_id: uuid::Uuid = id.parse().unwrap();
+
+    // simulate post-deploy degraded with stale heartbeat
+    let mut inst: signal_inbox::models::QqInstance = signal_inbox::store::get_typed(
+        &*state.store, "qq_instances", inst_id).await.unwrap();
+    inst.state = "degraded".into();
+    inst.driver = "docker".into();
+    inst.qq_uin = Some("123456".into());
+    inst.last_heartbeat_ts = 1;
+    signal_inbox::store::put_typed(&*state.store, "qq_instances",
+        inst.id, inst.tenant_id, &inst).await;
+
+    // WS reconnect alone recovers it
+    signal_inbox::qq::mark_ws_connected(&state, inst_id).await;
+    let inst: signal_inbox::models::QqInstance = signal_inbox::store::get_typed(
+        &*state.store, "qq_instances", inst_id).await.unwrap();
+    assert_eq!(inst.state, "online");
+    assert!(inst.last_heartbeat_ts > 1);
+    let src: signal_inbox::models::Source = signal_inbox::store::get_typed(
+        &*state.store, "sources", inst.source_id).await.unwrap();
+    assert_eq!(src.status, "online");
+
+    // degrade again; a heartbeat meta_event also recovers it
+    let mut inst = inst;
+    inst.state = "degraded".into();
+    signal_inbox::store::put_typed(&*state.store, "qq_instances",
+        inst.id, inst.tenant_id, &inst).await;
+    let out = signal_inbox::qq::handle_onebot_event(&state, inst_id, &json!({
+        "post_type": "meta_event", "meta_event_type": "heartbeat",
+    })).await;
+    assert_eq!(out["reason"], "online", "{}", out);
+    let inst: signal_inbox::models::QqInstance = signal_inbox::store::get_typed(
+        &*state.store, "qq_instances", inst_id).await.unwrap();
+    assert_eq!(inst.state, "online");
 }

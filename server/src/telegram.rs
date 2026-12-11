@@ -84,6 +84,42 @@ pub fn destroy_session_files(state: &AppState, session: &TgSession) {
     let _ = std::fs::remove_file(session_file(state, session.tenant_id, session.id));
 }
 
+pub fn is_destroyed(state: &AppState, session_id: Uuid) -> bool {
+    state.tg_destroyed.lock().unwrap().contains(&session_id)
+}
+
+/// Thoroughly destroy a session: tombstone first (so the update loop /
+/// heartbeat / mark_online / inbound handler can never resurrect it),
+/// then delete session + source + communities rows, unlink leads
+/// (kept, source_id nulled — same as QQ purge), drop pending login,
+/// lease, restart flag and the persisted session file. Idempotent:
+/// destroying an already-deleted session is a no-op success.
+/// Returns (communities_deleted, leads_unlinked).
+pub async fn destroy_session(state: &AppState, session: &TgSession) -> (usize, usize) {
+    state.tg_destroyed.lock().unwrap().insert(session.id);
+    state.tg_restart.lock().unwrap().insert(session.id);
+    destroy_session_files(state, session);
+    release_lease(state, session.id);
+    let communities: Vec<Community> =
+        list_typed(&*state.store, "communities", Some(session.tenant_id)).await;
+    let mut communities_deleted = 0usize;
+    for cm in communities.iter().filter(|cm| cm.source_id == session.source_id) {
+        if state.store.delete("communities", cm.id).await {
+            communities_deleted += 1;
+        }
+    }
+    let leads: Vec<Lead> = list_typed(&*state.store, "leads", Some(session.tenant_id)).await;
+    let mut leads_unlinked = 0usize;
+    for mut lead in leads.into_iter().filter(|l| l.source_id == Some(session.source_id)) {
+        lead.source_id = None;
+        put_typed(&*state.store, "leads", lead.id, session.tenant_id, &lead).await;
+        leads_unlinked += 1;
+    }
+    state.store.delete("sources", session.source_id).await;
+    state.store.delete("tg_sessions", session.id).await;
+    (communities_deleted, leads_unlinked)
+}
+
 pub fn mask_phone(phone: &str) -> String {
     let digits: String = phone.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
     if digits.len() > 7 {
@@ -255,6 +291,7 @@ pub async fn verify_session(state: &AppState, session: &mut TgSession,
 }
 
 async fn mark_online(state: &AppState, session: &mut TgSession) {
+    if is_destroyed(state, session.id) { return; }
     session.state = "online".into();
     session.verify_attempts = 0;
     session.last_heartbeat_ts = now_ts();
@@ -507,6 +544,7 @@ pub fn spawn_update_loop(state: AppState, session: TgSession,
         loop {
             let row: Option<TgSession> =
                 get_typed(&*state.store, "tg_sessions", session.id).await;
+            if is_destroyed(&state, session.id) { break; }
             match row {
                 Some(r) if r.state != "destroyed" => {}
                 _ => break,
@@ -703,6 +741,9 @@ fn external_id_candidates(chat_id: i64) -> Vec<String> {
 /// Returns the outcome reason: private_dropped | outgoing_dropped |
 /// community_not_enabled | empty_text | <pipeline reason>.
 pub async fn handle_inbound(state: &AppState, session: &TgSession, msg: TgInbound) -> String {
+    if is_destroyed(state, session.id) {
+        return "session_destroyed".into();
+    }
     if msg.outgoing {
         state.pipeline.bump("tg_outgoing_dropped");
         return "outgoing_dropped".into();
@@ -1047,14 +1088,22 @@ pub mod mtproto {
                             return Ok(()); // caller reconnects with new proxy
                         }
                         super::heartbeat_lease(&state, session.id, owner)?;
-                        if let Some(mut s) = super::get_typed::<super::TgSession>(
+                        if super::is_destroyed(&state, session.id) {
+                            return Ok(());
+                        }
+                        match super::get_typed::<super::TgSession>(
                             &*state.store, "tg_sessions", session.id).await
                         {
-                            if s.state == "destroyed" { return Ok(()); }
-                            s.last_heartbeat_ts = super::now_ts();
-                            s.last_heartbeat_at = Some(super::now_rfc3339());
-                            super::put_typed(&*state.store, "tg_sessions",
-                                s.id, s.tenant_id, &s).await;
+                            Some(mut s) if s.state != "destroyed" => {
+                                s.last_heartbeat_ts = super::now_ts();
+                                s.last_heartbeat_at = Some(super::now_rfc3339());
+                                super::put_typed(&*state.store, "tg_sessions",
+                                    s.id, s.tenant_id, &s).await;
+                            }
+                            // destroyed / row deleted: stop, and do NOT
+                            // save_to_file below (that resurrected the
+                            // deleted session file)
+                            _ => return Ok(()),
                         }
                         if client.session().save_to_file(&session_path).is_ok() {
                             super::restrict_file(&session_path);

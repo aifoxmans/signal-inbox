@@ -26,8 +26,18 @@ pub struct AppState {
     pub store: Arc<dyn Store>,
     pub pipeline: Arc<PipelineState>,
     pub http: reqwest::Client,
-    /// live OneBot WS senders by instance id
-    pub qq_ws: Arc<Mutex<HashMap<Uuid, tokio::sync::mpsc::UnboundedSender<String>>>>,
+    /// live OneBot WS senders by instance id, with a connection
+    /// generation so a stale socket's cleanup cannot evict the sender
+    /// of a newer reconnected socket for the same instance
+    pub qq_ws: Arc<Mutex<HashMap<Uuid, (u64, tokio::sync::mpsc::UnboundedSender<String>)>>>,
+    /// last QQ auto-recovery attempt per instance (cooldown guard so a
+    /// truly-offline account is not container-restarted in a loop)
+    pub qq_recover_attempts: Arc<Mutex<HashMap<Uuid, i64>>>,
+    /// tombstones of destroyed TG sessions: update loop / heartbeat /
+    /// mark_online check this before writing, so a destroyed session
+    /// can never be resurrected by an in-flight task after its rows
+    /// are deleted
+    pub tg_destroyed: Arc<Mutex<HashSet<Uuid>>>,
     /// waiters for OneBot action responses, keyed by echo: registered
     /// before dispatch so a fast echo response cannot race past the
     /// waiter (qq::sync_group_list). Notified by handle_onebot_event
@@ -57,6 +67,8 @@ impl AppState {
                 .timeout(std::time::Duration::from_secs(10))
                 .build().expect("http client"),
             qq_ws: Arc::new(Mutex::new(HashMap::new())),
+            qq_recover_attempts: Arc::new(Mutex::new(HashMap::new())),
+            tg_destroyed: Arc::new(Mutex::new(HashSet::new())),
             qq_pending: Arc::new(Mutex::new(HashMap::new())),
             tg_leases: Arc::new(Mutex::new(HashMap::new())),
             tg_pending: Arc::new(Mutex::new(HashMap::new())),
@@ -172,7 +184,7 @@ pub fn spawn_background(state: AppState) {
     let st = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
-        loop { tick.tick().await; qq::poll_docker_instances(&st).await; }
+        loop { tick.tick().await; qq::poll_docker_instances(&st).await; qq::recover_docker_instances(&st).await; }
     });
     let health_secs = state.config.health_check_secs;
     tokio::spawn(async move {

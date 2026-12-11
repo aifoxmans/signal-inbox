@@ -740,7 +740,9 @@ pub async fn verify_tg_session(State(state): State<AppState>, Auth(c): Auth,
 pub async fn list_tg_sessions(State(state): State<AppState>, Auth(c): Auth) -> Json<Value> {
     let list: Vec<TgSession> = list_typed(&*state.store, "tg_sessions", Some(c.tid)).await;
     let mut out = Vec::new();
-    for s in &list {
+    // destroyed rows are deleted outright now; filter also hides any
+    // legacy flag-only destroyed rows from before that fix
+    for s in list.iter().filter(|s| s.state != "destroyed") {
         out.push(attach_proxy(&state, telegram::session_view(s), s.source_id).await);
     }
     Json(json!(out))
@@ -779,20 +781,33 @@ pub async fn tg_update_chats(State(state): State<AppState>, Auth(c): Auth,
         json!({"session_id": id})).await;
     tg_chats(State(state), Auth(c), Path(id)).await
 }
+/// Destroy = thorough delete (session + source + communities rows and
+/// the session file; leads kept unlinked), not just a state flag —
+/// the old flag-only version left the session visible in the list
+/// forever. Idempotent: re-deleting an already-destroyed session
+/// (tombstone present) succeeds; unknown / other-tenant ids 404.
 pub async fn tg_delete(State(state): State<AppState>, Auth(c): Auth,
     Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
-    let mut s = scoped_tg(&state, id, c.tid).await?;
-    s.state = "destroyed".into();
-    put_typed(&*state.store, "tg_sessions", s.id, c.tid, &s).await;
-    telegram::release_lease(&state, id);
-    telegram::destroy_session_files(&state, &s);
-    if let Some(mut src) = get_typed::<Source>(&*state.store, "sources", s.source_id).await {
-        src.status = "offline".into();
-        put_typed(&*state.store, "sources", src.id, c.tid, &src).await;
-    }
+    let existing: Option<TgSession> =
+        get_typed(&*state.store, "tg_sessions", id).await;
+    let s = match existing {
+        Some(s) if s.tenant_id == c.tid => s,
+        Some(_) => return Err(not_found("telegram session")),
+        None if telegram::is_destroyed(&state, id) => {
+            return Ok(Json(json!({"ok": true, "destroyed": true,
+                "already_destroyed": true})));
+        }
+        None => return Err(not_found("telegram session")),
+    };
+    let (communities_deleted, leads_unlinked) =
+        telegram::destroy_session(&state, &s).await;
     pipeline::audit(&state, c.tid, Some(c.sub), "telegram.session_destroyed",
-        json!({"session_id": id})).await;
-    Ok(Json(json!({"ok": true})))
+        json!({"session_id": id, "source_id": s.source_id,
+               "communities_deleted": communities_deleted,
+               "leads_kept_unlinked": leads_unlinked})).await;
+    Ok(Json(json!({"ok": true, "destroyed": true,
+        "communities_deleted": communities_deleted,
+        "leads_kept_unlinked": leads_unlinked})))
 }
 
 // ---------------- keywords / offer profile ----------------

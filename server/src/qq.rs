@@ -671,6 +671,197 @@ pub async fn poll_docker_instances(state: &AppState) {
     }
 }
 
+
+// ---------- auto-recovery after server restart / WS drop ----------
+// NapCat's reverse-WS client is configured with reconnectInterval=5s
+// (onebot11_config_json), but in practice a logged-in instance can sit
+// in `degraded` forever after a server deploy: the WS never comes back
+// (client gave up / stale DNS / half-open socket) and nothing probed
+// the container. The recovery pass below runs every 10s alongside the
+// QR poller and drives a previously-logged-in docker instance back to
+// online without human intervention:
+//   WS connected            -> ensure state online
+//   WS absent, hb fresh     -> wait (normal reconnect window)
+//   container missing       -> recreate (volumes keep QQ session)
+//   container stopped       -> docker start
+//   running, WebUI logged in, WS absent past grace -> docker restart
+//        (forces a fresh reverse-WS dial; quick-login from volume)
+//   running, WebUI not logged in -> docker restart once per cooldown
+//        (quick-login attempt), state degraded + last_error meanwhile
+// Attempts are cooled down per instance so a truly dead account is
+// retried at most once per RECOVER_COOLDOWN_SECS, not in a loop.
+pub const RECOVER_GRACE_SECS: i64 = 90;
+pub const RECOVER_COOLDOWN_SECS: i64 = 600;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum RecoveryAction {
+    Noop,
+    EnsureOnline,
+    RecreateContainer,
+    StartContainer,
+    RestartContainer,
+}
+
+/// Pure recovery decision, unit-tested without docker.
+/// `container_running`: None = container does not exist.
+/// `webui_login`: None = WebUI unreachable / unknown.
+pub fn recovery_decision(state: &str, ws_connected: bool,
+                         heartbeat_age_secs: i64,
+                         container_running: Option<bool>,
+                         webui_login: Option<bool>,
+                         secs_since_attempt: Option<i64>) -> RecoveryAction {
+    if !matches!(state, "online" | "degraded" | "offline") {
+        return RecoveryAction::Noop;
+    }
+    if ws_connected {
+        return if state == "online" { RecoveryAction::Noop }
+               else { RecoveryAction::EnsureOnline };
+    }
+    // No WS: give NapCat's own 5s reconnect a grace window first
+    // (covers the seconds right after a server restart).
+    if heartbeat_age_secs < RECOVER_GRACE_SECS {
+        return RecoveryAction::Noop;
+    }
+    if let Some(since) = secs_since_attempt {
+        if since < RECOVER_COOLDOWN_SECS {
+            return RecoveryAction::Noop;
+        }
+    }
+    match container_running {
+        None => RecoveryAction::RecreateContainer,
+        Some(false) => RecoveryAction::StartContainer,
+        Some(true) => {
+            // Running but no WS past grace: whether WebUI says logged
+            // in (WS client stuck) or not (quick-login may revive it)
+            // or is unreachable, a container restart is the one action
+            // that re-dials the reverse WS. Cooldown above bounds it.
+            let _ = webui_login;
+            RecoveryAction::RestartContainer
+        }
+    }
+}
+
+/// A fresh reverse-WS connection proves QQ login (NapCat connects the
+/// OneBot client only post-login): flip degraded/offline/awaiting back
+/// to online and re-sync login info + groups.
+pub async fn mark_ws_connected(state: &AppState, instance_id: Uuid) {
+    let mut inst: QqInstance = match get_typed(&*state.store, "qq_instances", instance_id).await {
+        Some(i) => i,
+        None => return,
+    };
+    if inst.state == "archived" { return; }
+    inst.last_heartbeat_ts = now_ts();
+    inst.last_heartbeat_at = Some(now_rfc3339());
+    if inst.state != "online" {
+        if inst.state == "provisioning" {
+            let _ = set_state(state, &mut inst, "awaiting_qr").await;
+        }
+        if set_state(state, &mut inst, "online").await.is_ok() {
+            inst.qr_payload = None;
+            inst.last_error = None;
+            put_typed(&*state.store, "qq_instances", inst.id, inst.tenant_id, &inst).await;
+            touch_source(state, &inst, Some("online")).await;
+            let _ = dispatch_action(state, &inst, "get_login_info", None).await;
+            let _ = dispatch_action(state, &inst, "get_group_list", None).await;
+            return;
+        }
+    }
+    put_typed(&*state.store, "qq_instances", inst.id, inst.tenant_id, &inst).await;
+    touch_source(state, &inst, Some("online")).await;
+}
+
+async fn container_running(inst: &QqInstance) -> Option<bool> {
+    match docker_cmd(&["inspect".into(), "-f".into(),
+                       "{{.State.Running}}".into(), container_name(inst)]).await {
+        Ok(out) => Some(out.trim() == "true"),
+        Err(_) => None, // no such container (or docker unavailable)
+    }
+}
+
+async fn webui_is_login(state: &AppState, inst: &QqInstance) -> Option<bool> {
+    let cred = webui_credential(state, inst).await?;
+    let v = webui_get(state, inst, &cred,
+        &["/api/QQLogin/CheckLoginStatus", "/api/QQLogin/checkLoginStatus"]).await?;
+    v["data"]["isLogin"].as_bool()
+}
+
+/// One recovery pass over previously-logged-in docker instances.
+/// Called every ~10s from background tasks; no-op for mock/demo.
+pub async fn recover_docker_instances(state: &AppState) {
+    let instances: Vec<QqInstance> = list_typed(&*state.store, "qq_instances", None).await;
+    for mut inst in instances {
+        // Only instances that have logged in before (qq_uin known) and
+        // are expected to be online; awaiting_qr etc. belong to the
+        // QR poller / reaper.
+        if inst.driver != "docker" || inst.qq_uin.is_none()
+            || !matches!(inst.state.as_str(), "online" | "degraded" | "offline") {
+            continue;
+        }
+        let ws_connected = state.qq_ws.lock().unwrap().contains_key(&inst.id);
+        let hb_age = if inst.last_heartbeat_ts > 0 {
+            now_ts() - inst.last_heartbeat_ts
+        } else { i64::MAX / 2 };
+        let since_attempt = state.qq_recover_attempts.lock().unwrap()
+            .get(&inst.id).map(|t| now_ts() - t);
+        // Cheap pre-check before shelling out to docker: only probe
+        // when the decision could actually act.
+        let pre = recovery_decision(&inst.state, ws_connected, hb_age,
+                                    Some(true), None, since_attempt);
+        if pre == RecoveryAction::Noop && !ws_connected {
+            continue;
+        }
+        if ws_connected {
+            if inst.state != "online" {
+                mark_ws_connected(state, inst.id).await;
+            }
+            continue;
+        }
+        let running = container_running(&inst).await;
+        let login = if running == Some(true) {
+            webui_is_login(state, &inst).await
+        } else { None };
+        let action = recovery_decision(&inst.state, false, hb_age,
+                                       running, login, since_attempt);
+        if action == RecoveryAction::Noop { continue; }
+        state.qq_recover_attempts.lock().unwrap().insert(inst.id, now_ts());
+        let result: Result<(), String> = match action {
+            RecoveryAction::RecreateContainer => {
+                let driver = DockerDriver;
+                let token = derive_onebot_token(&state.config, inst.id);
+                driver.provision(state, &inst, &token).await.map(|_| ())
+            }
+            RecoveryAction::StartContainer => {
+                docker_cmd(&["start".into(), container_name(&inst)]).await.map(|_| ())
+            }
+            RecoveryAction::RestartContainer => {
+                docker_cmd(&["restart".into(), container_name(&inst)]).await.map(|_| ())
+            }
+            _ => Ok(()),
+        };
+        // Reflect truth in state: not online until WS/heartbeat proves
+        // it (mark_ws_connected / heartbeat flips it back). A WebUI
+        // "not logged in" means the account really dropped and may
+        // need a fresh QR scan if quick-login fails.
+        if inst.state == "online" {
+            let _ = set_state(state, &mut inst, "degraded").await;
+        }
+        inst.last_error = Some(match (&result, login) {
+            (Err(e), _) => format!("QQ 自动恢复失败（{:?}）：{e}", action),
+            (Ok(()), Some(false)) =>
+                "QQ 已掉线，正在尝试快速登录恢复；若持续降级请重启实例重新扫码".into(),
+            (Ok(()), _) =>
+                "连接中断，正在自动恢复（重启 NapCat 容器重连）".into(),
+        });
+        put_typed(&*state.store, "qq_instances", inst.id, inst.tenant_id, &inst).await;
+        touch_source(state, &inst, Some("degraded")).await;
+        pipeline::audit(state, inst.tenant_id, None, "qq.recovery_attempt",
+            serde_json::json!({"instance_id": inst.id, "action": format!("{:?}", action),
+                "container_running": running, "webui_login": login,
+                "heartbeat_age_secs": hb_age,
+                "error": result.err()})).await;
+    }
+}
+
 // ---------- OneBot gateway ----------
 fn extract_text(event: &serde_json::Value) -> String {
     if let Some(s) = event["raw_message"].as_str() { return s.to_string(); }
@@ -839,7 +1030,7 @@ async fn dispatch_action_with_echo(state: &AppState, inst: &QqInstance, action: 
     let frame = serde_json::json!({"action": action, "params": {}, "echo": echo}).to_string();
     let sent = {
         let reg = state.qq_ws.lock().unwrap();
-        reg.get(&inst.id).map(|tx| tx.send(frame).is_ok()).unwrap_or(false)
+        reg.get(&inst.id).map(|(_, tx)| tx.send(frame).is_ok()).unwrap_or(false)
     };
     if sent {
         return Ok(serde_json::json!({"ok": true, "dispatched": true, "action": action, "echo": echo}));
@@ -929,7 +1120,18 @@ pub async fn ws_handler(
     ws.on_upgrade(move |socket| async move {
         let (mut sink, mut stream) = socket.split();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        state.qq_ws.lock().unwrap().insert(instance_id, tx);
+        // Generation guards cleanup: if NapCat reconnects (e.g. after a
+        // server deploy) before the old socket's close is processed,
+        // the old task must not evict the new connection's sender.
+        static WS_GEN: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let gen = WS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.qq_ws.lock().unwrap().insert(instance_id, (gen, tx));
+        // NapCat only opens the reverse WS after QQ login, so a fresh
+        // connection is itself proof of online: recover degraded/
+        // offline (e.g. heartbeat went stale across a server restart)
+        // immediately instead of waiting for the first heartbeat.
+        mark_ws_connected(&state, instance_id).await;
         let send_task = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
                 if sink.send(axum::extract::ws::Message::Text(frame)).await.is_err() { break; }
@@ -946,7 +1148,12 @@ pub async fn ws_handler(
                 _ => {}
             }
         }
-        state.qq_ws.lock().unwrap().remove(&instance_id);
+        {
+            let mut reg = state.qq_ws.lock().unwrap();
+            if reg.get(&instance_id).map(|(g, _)| *g) == Some(gen) {
+                reg.remove(&instance_id);
+            }
+        }
         send_task.abort();
     }).into_response()
 }
@@ -974,6 +1181,30 @@ mod tests {
         // no servers => no inbound action surface
         assert!(v["network"]["httpServers"].as_array().unwrap().is_empty());
         assert!(v["network"]["websocketServers"].as_array().unwrap().is_empty());
+    }
+    #[test]
+    fn recovery_decision_matrix() {
+        use RecoveryAction::*;
+        // WS back -> recover degraded/offline, leave online alone
+        assert_eq!(recovery_decision("degraded", true, 9999, Some(true), Some(true), None), EnsureOnline);
+        assert_eq!(recovery_decision("offline", true, 9999, Some(true), None, None), EnsureOnline);
+        assert_eq!(recovery_decision("online", true, 10, Some(true), Some(true), None), Noop);
+        // grace window right after server restart: NapCat reconnects itself
+        assert_eq!(recovery_decision("online", false, 30, Some(true), Some(true), None), Noop);
+        // WS absent past grace, container running (logged in or not) -> restart
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(true), None), RestartContainer);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false), None), RestartContainer);
+        assert_eq!(recovery_decision("online", false, 3600, Some(true), None, None), RestartContainer);
+        // container stopped / missing
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(false), None, None), StartContainer);
+        assert_eq!(recovery_decision("offline", false, 3600, None, None, None), RecreateContainer);
+        // cooldown bounds retries of a truly dead account
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false), Some(60)), Noop);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false),
+            Some(RECOVER_COOLDOWN_SECS + 1)), RestartContainer);
+        // non-online-expected states are not recovery's business
+        assert_eq!(recovery_decision("awaiting_qr", false, 3600, Some(true), Some(false), None), Noop);
+        assert_eq!(recovery_decision("archived", false, 3600, None, None, None), Noop);
     }
     #[test]
     fn extract_qr_variants() {

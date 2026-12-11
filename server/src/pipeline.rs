@@ -704,7 +704,8 @@ pub async fn health_check(state: &AppState) -> usize {
         let new_status = if age > 3600 { "offline" } else if age > 900 { "degraded" } else { "online" };
         if new_status != src.status {
             src.status = new_status.into();
-            src.error_code = Some("HEARTBEAT_STALE".into());
+            src.error_code = if new_status == "online" { None }
+                else { Some("HEARTBEAT_STALE".into()) };
             let tid = src.tenant_id;
             put_typed(&*state.store, "sources", src.id, tid, &src).await;
             // mirror onto qq instance / tg session
