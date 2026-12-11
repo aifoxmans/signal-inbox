@@ -119,7 +119,7 @@ impl InstanceDriver for MockDriver {
 
 pub struct DockerDriver;
 /// `docker run` args for one NapCat instance. Joins the compose network
-/// (default signal-net) and dials the gateway by service name; no ports
+/// (default signal-inbox_default) and dials the gateway by service name; no ports
 /// are published (WebUI 6099 is only reachable inside that network).
 /// Config is injected three ways (seeded volume files, image env vars,
 /// post-login onebot11_<uin>.json rewrite) because which mechanism a
@@ -791,7 +791,7 @@ mod tests {
             private_dropped: 0, unlisted_dropped: 0, created_at: "".into() };
         let cfg = crate::config::Config::default();
         let args = docker_run_args(&cfg, &inst, "tok").join(" ");
-        for needle in ["--network signal-net", "--memory 1g",
+        for needle in ["--network signal-inbox_default", "--memory 1g",
                        "ws://server:8080/onebot/v11/ws?token=tok",
                        "NAPCAT_REVERSE_WS_POST=", "WEBUI_TOKEN=wtok",
                        "/app/napcat/config", "/app/.config/QQ",

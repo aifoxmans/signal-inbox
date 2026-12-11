@@ -21,7 +21,8 @@ pub struct Config {
     /// auto | true | false
     pub docker_enabled: String,
     /// Docker network NapCat instances join to reach this server
-    /// (QQ_DOCKER_NETWORK, default "signal-net" as named in prod compose).
+    /// (QQ_DOCKER_NETWORK, default "signal-inbox_default", the compose
+    /// default network; project name derives from the deploy directory).
     pub qq_docker_network: String,
     /// Hostname NapCat uses to reach this server on that network
     /// (QQ_SERVER_HOST, default compose service name "server").
@@ -96,7 +97,7 @@ impl Default for Config {
             web_dist: None,
             napcat_image: "mlikiowa/napcat-docker:v4.18.28".into(),
             docker_enabled: "auto".into(),
-            qq_docker_network: "signal-net".into(),
+            qq_docker_network: "signal-inbox_default".into(),
             qq_server_host: "server".into(),
             health_check_secs: 60,
             spawn_background: true,

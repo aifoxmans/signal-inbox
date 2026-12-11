@@ -58,7 +58,11 @@ Elon 2026-12-11 决定先采用最简单方案：`server` 容器挂载宿主机
 `/var/run/docker.sock`，镜像内带 docker CLI，实例管理器为每个 QQ 账号
 创建一个 NapCat 容器（`signal-qq-<id>`，镜像钉版
 `mlikiowa/napcat-docker:v4.18.28`，勿用 latest——上游已停止维护）。
-实例加入 compose 网络 `signal-net`，以反向 WS 连接
+实例加入 compose 默认网络 `signal-inbox_default`（项目名取自部署目录名
+`signal-inbox`；目录改名时须同步 `.env` 的 `QQ_DOCKER_NETWORK=<目录名>_default`。
+切勿给 default 网络显式改名——改名会把 migrate/server 重建到新网络而
+已运行的 postgres 留在旧网络，migrate 解析不到 postgres 主机名，
+psql exit 2，见部署 run #4），以反向 WS 连接
 `ws://server:8080/onebot/v11/ws?token=...`；WebUI 6099 与 OneBot 端口
 均不对外发布，仅网络内可达。配置注入三路并行（种子配置卷
 `webui.json`/`onebot11.json` + 镜像 env + 登录后写

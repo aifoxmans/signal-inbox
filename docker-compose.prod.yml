@@ -54,7 +54,7 @@ services:
       ALERT_WEBHOOK_ALLOWLIST: ${ALERT_WEBHOOK_ALLOWLIST:-}
       NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.28}
       DOCKER_ENABLED: ${DOCKER_ENABLED:-true}
-      QQ_DOCKER_NETWORK: ${QQ_DOCKER_NETWORK:-signal-net}
+      QQ_DOCKER_NETWORK: ${QQ_DOCKER_NETWORK:-signal-inbox_default}
       QQ_SERVER_HOST: ${QQ_SERVER_HOST:-server}
       HEALTH_CHECK_SECS: ${HEALTH_CHECK_SECS:-60}
       PLATFORM_ADMIN_EMAIL: ${PLATFORM_ADMIN_EMAIL:-}
@@ -94,12 +94,13 @@ services:
     cpus: 0.5
     # WebUI(6099)/OneBot(3000/3001) ports are never published.
 
-# NapCat instances created by the manager join this network and dial
-# ws://server:8080/onebot/v11/ws; their WebUI (6099) is only reachable
-# inside it, never published.
-networks:
-  default:
-    name: signal-net
+# NOTE: do NOT rename the default network (e.g. name: signal-net).
+# Renaming recreates migrate/server onto the new network while the
+# already-running postgres stays on the old one, so migrate cannot
+# resolve the postgres hostname (psql exit 2, deploy run #4).
+# NapCat instances join the compose default network
+# (signal-inbox_default; project name comes from the deploy directory
+# name) and dial ws://server:8080/onebot/v11/ws.
 
 volumes:
   pgdata:
