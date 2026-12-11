@@ -30,6 +30,11 @@ pub struct PendingLogin {
     token: grammers_client::types::LoginToken,
     #[cfg(feature = "telegram-mtproto")]
     password_token: Option<grammers_client::types::PasswordToken>,
+    /// True once the original sign_in token's single-use srp_id has
+    /// been spent on a check_password attempt; later retries must
+    /// fetch fresh SRP parameters instead of replaying it.
+    #[cfg(feature = "telegram-mtproto")]
+    password_token_used: bool,
     pub created_ts: i64,
 }
 
@@ -214,7 +219,8 @@ pub async fn create_session(state: &AppState, tenant_id: Uuid, actor: Uuid,
             Ok(token) => {
                 restrict_file(&path);
                 pending = Some(PendingLogin { client, token,
-                    password_token: None, created_ts: now_ts() });
+                    password_token: None, password_token_used: false,
+                    created_ts: now_ts() });
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&path);
@@ -274,6 +280,33 @@ fn password_required_action(password: Option<&str>) -> PasswordRequiredAction {
         Some(pw) if !pw.is_empty() => PasswordRequiredAction::CheckPasswordNow,
         _ => PasswordRequiredAction::AwaitPassword,
     }
+}
+
+/// Which SRP parameters a check_password attempt starts with. The
+/// ORIGINAL token handed back by sign_in (SESSION_PASSWORD_NEEDED ->
+/// grammers internally calls account.getPassword once) is always
+/// tried first, exactly like Telethon: parameters re-fetched by us
+/// in the unauthenticated state may not be bound to the sign_in
+/// session, and our earlier fresh-first path (plus replacing
+/// secure_random) rejected a password the official app accepts.
+/// Fresh parameters are only a fallback: SRP_ID_INVALID on the
+/// original token, or a retry after the original srp_id was spent.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum PasswordCheckPath { Original, Fresh }
+impl PasswordCheckPath {
+    fn as_str(&self) -> &'static str {
+        match self { Self::Original => "original", Self::Fresh => "fresh" }
+    }
+}
+fn initial_password_check_path(has_unused_original: bool) -> PasswordCheckPath {
+    if has_unused_original { PasswordCheckPath::Original }
+    else { PasswordCheckPath::Fresh }
+}
+/// Only an explicit stale-id answer justifies one fresh fallback in
+/// the same request. PASSWORD_HASH_INVALID must NOT auto-retry with
+/// fresh parameters: that burns auth attempts toward FLOOD_WAIT.
+fn fresh_fallback_warranted(rpc: Option<&str>) -> bool {
+    rpc == Some("SRP_ID_INVALID")
 }
 
 /// Verify login code. Code / 2FA password are used transiently and NEVER
@@ -412,51 +445,20 @@ fn map_login_request_error(e: &grammers_mtsender::AuthorizationError)
 }
 
 /// Fetch FRESH SRP parameters (account.getPassword) and wrap them as a
-/// PasswordToken for grammers' check_password.
-///
-/// Why not reuse the token captured at sign_in time? srp_id is
-/// single-use and the SRP parameters go stale: a token held across
-/// HTTP requests while the user finds/types the 2FA password can be
-/// rejected by Telegram as PASSWORD_HASH_INVALID even when the
-/// password is correct (stale params masquerade as a wrong password;
-/// SRP_ID_INVALID is the other stale-params answer). Fetching fresh
-/// parameters immediately before each check_password removes that
-/// whole failure class. The stored token is kept only as a marker
-/// that the code stage already passed.
+/// PasswordToken for grammers' check_password. FALLBACK ONLY: the
+/// original token from sign_in is tried first (see
+/// PasswordCheckPath). Fresh parameters are used when the original
+/// token answers SRP_ID_INVALID, or on a retry after its single-use
+/// srp_id was already spent. secure_random is passed through
+/// untouched, exactly as grammers/Telethon consume the token.
 #[cfg(feature = "telegram-mtproto")]
-async fn fresh_password_token(client: &grammers_client::Client, pw: &str)
+async fn fresh_password_token(client: &grammers_client::Client)
     -> Result<(grammers_client::types::PasswordToken, String),
               grammers_client::InvocationError>
 {
     use grammers_client::grammers_tl_types as tl;
-    let mut password: tl::types::account::Password = client
+    let password: tl::types::account::Password = client
         .invoke(&tl::functions::account::GetPassword {}).await?.into();
-    // grammers' check_password uses account.password.secure_random
-    // verbatim as the SRP secret exponent `a`. The official protocol
-    // says secure_random is only an extra entropy seed; Telethon /
-    // TDLib generate `a` client-side (256 random bytes) and redraw
-    // while g_a is too close to 0 or p. Replace secure_random with
-    // our own client-generated `a` (redrawn until g_a is in range)
-    // so the exponent is ours, fresh, and range-checked.
-    if let (Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(algo)),
-            Some(srp_b)) = (&password.current_algo, &password.srp_b) {
-        use std::io::Read;
-        for _ in 0..16 {
-            let mut a = vec![0u8; 256];
-            if std::fs::File::open("/dev/urandom")
-                .and_then(|mut f| f.read_exact(&mut a)).is_err() { break; }
-            let (_m1, g_a) = grammers_crypto::two_factor_auth::calculate_2fa(
-                &algo.salt1, &algo.salt2, &algo.p, &algo.g,
-                srp_b.clone(), a.clone(), pw.as_bytes().to_vec());
-            // Telethon range: 2^1984 < g_a < p - 2^1984, i.e. the
-            // top 8 bytes are neither all-zero nor all-ones-ish.
-            let head = &g_a[..8];
-            if head.iter().any(|b| *b != 0) && head.iter().any(|b| *b != 0xff) {
-                password.secure_random = a;
-                break;
-            }
-        }
-    }
     // Non-sensitive SRP diagnostics: lets the user distinguish a
     // genuinely wrong password from an implementation problem
     // without ever exposing the password or SRP secrets. The SRP
@@ -480,60 +482,83 @@ async fn fresh_password_token(client: &grammers_client::Client, pw: &str)
     Ok((grammers_client::types::PasswordToken::new(password), diag))
 }
 
-/// Check the 2FA password with fresh SRP parameters, retrying ONCE
-/// with another fresh fetch only on SRP_ID_INVALID (stale single-use
-/// srp_id). PASSWORD_HASH_INVALID is NOT retried: parameters were
-/// already fresh, and re-submitting the same password only burns
-/// auth attempts toward a long FLOOD_WAIT. The password is
-/// passed through byte-for-byte (UTF-8, never trimmed or escaped).
-/// Only its byte length and edge-whitespace flags are logged, never
-/// the password itself.
+/// Check the 2FA password, ORIGINAL sign_in token first. Only an
+/// SRP_ID_INVALID answer on the original token falls back (once, in
+/// this request) to freshly fetched account.getPassword parameters;
+/// PASSWORD_HASH_INVALID is never auto-retried (burns attempts
+/// toward FLOOD_WAIT). When no unused original token exists (retry
+/// after a spent srp_id), the fresh path is used directly. The
+/// password is passed through byte-for-byte (UTF-8, never trimmed);
+/// only its byte length / edge-whitespace flags and the path taken
+/// (original/fresh) are logged, never the password itself.
 #[cfg(feature = "telegram-mtproto")]
-async fn check_password_fresh(
+async fn check_password_original_first(
     client: &grammers_client::Client, session_id: Uuid, stage: &str,
+    original: Option<grammers_client::types::PasswordToken>,
     password: &str,
 ) -> (Result<grammers_client::types::User, grammers_client::SignInError>, String) {
     use grammers_client::SignInError;
-    eprintln!("tg check_password session={} stage={} pw_bytes={} \
-        edge_whitespace={}", session_id, stage, password.len(),
-        password.starts_with(char::is_whitespace)
-            || password.ends_with(char::is_whitespace));
     let pw_diag = format!("pw_bytes={} pw_chars={} edge_whitespace={}",
         password.len(), password.chars().count(),
         password.starts_with(char::is_whitespace)
             || password.ends_with(char::is_whitespace));
-    let mut diag = pw_diag.clone();
-    let mut last_err = None;
-    for attempt in 1..=2 {
-        let (ptok, srp_diag) = match fresh_password_token(client, password).await {
-            Ok(t) => t,
-            Err(e) => return (Err(SignInError::Other(e)), diag),
-        };
-        diag = format!("{} {}", pw_diag, srp_diag);
-        eprintln!("tg check_password session={} attempt={} {}",
-            session_id, attempt, diag);
+    let path = initial_password_check_path(original.is_some());
+    eprintln!("tg check_password session={} stage={} path={} {}",
+        session_id, stage, path.as_str(), pw_diag);
+    if let Some(ptok) = original {
+        let hint = ptok.hint().unwrap_or("").to_string();
+        let diag = format!("path=original {} hint={:?}", pw_diag, hint);
         match client.check_password(ptok, password.as_bytes().to_vec()).await {
-            Ok(user) => return (Ok(user), diag),
+            Ok(user) => {
+                eprintln!("tg check_password session={} stage={} \
+                    path=original result=ok", session_id, stage);
+                return (Ok(user), diag);
+            }
             Err(e @ SignInError::InvalidPassword) => {
-                eprintln!("tg check_password session={} stage={} attempt={} \
-                    rpc=PASSWORD_HASH_INVALID (not retried: fresh SRP \
-                    already, retry only burns attempts toward flood)",
-                    session_id, stage, attempt);
+                eprintln!("tg check_password session={} stage={} \
+                    path=original rpc=PASSWORD_HASH_INVALID \
+                    (not retried with fresh: burns attempts)",
+                    session_id, stage);
                 return (Err(e), diag);
             }
             Err(SignInError::Other(inv))
-                if mtproto::srp_stale_retryable(
+                if fresh_fallback_warranted(
                     mtproto::rpc_name(&inv).as_deref()) =>
             {
-                eprintln!("tg check_password session={} stage={} attempt={} \
-                    rpc=SRP_ID_INVALID (stale srp_id, refetching)",
-                    session_id, stage, attempt);
-                last_err = Some(SignInError::Other(inv));
+                eprintln!("tg check_password session={} stage={} \
+                    path=original rpc=SRP_ID_INVALID \
+                    (falling back to fresh getPassword once)",
+                    session_id, stage);
+                // fall through to the fresh path below
             }
-            Err(e) => return (Err(e), diag),
+            Err(e) => {
+                eprintln!("tg check_password session={} stage={} \
+                    path=original result=err err={:?}",
+                    session_id, stage, e);
+                return (Err(e), diag);
+            }
         }
     }
-    (Err(last_err.unwrap_or(SignInError::InvalidPassword)), diag)
+    // Fresh fallback (or direct fresh on a spent-token retry).
+    let (ptok, srp_diag) = match fresh_password_token(client).await {
+        Ok(t) => t,
+        Err(e) => return (Err(SignInError::Other(e)),
+                          format!("path=fresh {}", pw_diag)),
+    };
+    let diag = format!("path=fresh {} {}", pw_diag, srp_diag);
+    eprintln!("tg check_password session={} stage={} {}", session_id, stage, diag);
+    match client.check_password(ptok, password.as_bytes().to_vec()).await {
+        Ok(user) => {
+            eprintln!("tg check_password session={} stage={} \
+                path=fresh result=ok", session_id, stage);
+            (Ok(user), diag)
+        }
+        Err(e) => {
+            eprintln!("tg check_password session={} stage={} \
+                path=fresh result=err err={:?}", session_id, stage, e);
+            (Err(e), diag)
+        }
+    }
 }
 
 /// Real sign-in: code (+ optional 2FA password) are used transiently and
@@ -552,8 +577,8 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
     // sign_in runs EXACTLY ONCE per verify request: re-running it
     // re-submits the code and burns auth attempts toward FLOOD_WAIT.
     // The only automatic retry is in the password stage, where
-    // check_password with fresh SRP parameters is safe to repeat
-    // after a network drop (FixedReconnect re-dials in grammers).
+    // check_password (original token first, fresh fallback) is safe
+    // to repeat after a network drop (FixedReconnect re-dials).
     let mut attempt = 0;
     // Password stage = the code already passed in a previous verify
     // (or earlier in this call). Tracked explicitly, not via the
@@ -566,12 +591,22 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
     // send it — it is ignored in this stage).
     let stage = if password_stage { "awaiting_password" } else { "awaiting_code" };
     let (result, srp_diag) = if password_stage {
-        let ptok = pending.password_token.take();
         match password {
-            Some(pw) if !pw.is_empty() =>
-                check_password_fresh(&pending.client, session.id, stage, pw).await,
+            Some(pw) if !pw.is_empty() => {
+                // Original sign_in token first, while its srp_id is
+                // unspent; mark it spent up front so any retry
+                // (network loop below, or the user retyping) goes
+                // fresh instead of replaying a single-use id. The
+                // token stays in `pending` as the password-stage
+                // marker — taking it out would make the next verify
+                // re-run sign_in with the consumed code.
+                let original = if pending.password_token_used { None }
+                    else { pending.password_token.clone() };
+                pending.password_token_used = true;
+                check_password_original_first(&pending.client, session.id,
+                    stage, original, pw).await
+            }
             _ => {
-                pending.password_token = ptok;
                 state.tg_pending.lock().unwrap().insert(session.id, pending);
                 session.state = "awaiting_password".into();
                 put_typed(&*state.store, "tg_sessions", session.id,
@@ -590,15 +625,24 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                     PasswordRequiredAction::CheckPasswordNow => {
                         // Code+password arrived together: finish
                         // check_password in THIS request, no second
-                        // prompt. Keep the marker so a failed check
-                        // stays in the password stage instead of
-                        // re-running sign_in with the consumed code.
-                        pending.password_token = Some(ptok);
-                        check_password_fresh(&pending.client, session.id,
-                            stage, password.unwrap()).await
+                        // prompt. Check with the ORIGINAL token from
+                        // sign_in (no fresh getPassword, secure_random
+                        // untouched). Keep a marker clone so a failed
+                        // check stays in the password stage instead of
+                        // re-running sign_in with the consumed code;
+                        // its srp_id is spent by this attempt.
+                        pending.password_token = Some(ptok.clone());
+                        pending.password_token_used = true;
+                        check_password_original_first(&pending.client,
+                            session.id, stage, Some(ptok),
+                            password.unwrap()).await
                     }
                     PasswordRequiredAction::AwaitPassword => {
+                        // Store the UNUSED original token: the later
+                        // password-only submit checks against it
+                        // directly, no fresh getPassword.
                         pending.password_token = Some(ptok);
+                        pending.password_token_used = false;
                         state.tg_pending.lock().unwrap().insert(session.id, pending);
                         session.state = "awaiting_password".into();
                         put_typed(&*state.store, "tg_sessions", session.id,
@@ -644,8 +688,8 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
             return Err(bad_request("INVALID_CODE", "invalid verification code"));
         }
         Err(SignInError::InvalidPassword) => {
-            // check_password ran with fresh SRP parameters, so this
-            // is a genuine PASSWORD_HASH_INVALID. Stay in the
+            // PASSWORD_HASH_INVALID on the path recorded in srp_diag
+            // (original token first). Stay in the
             // password stage: the code is consumed, re-running
             // sign_in with it cannot help and only muddies the state.
             // The user just retypes the 2FA password.
@@ -656,8 +700,8 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
             state.tg_pending.lock().unwrap().insert(session.id, pending);
             return Err(bad_request("INVALID_PASSWORD",
                 &format!("Telegram rejected the 2FA password \
-                    (PASSWORD_HASH_INVALID, checked with fresh SRP \
-                    parameters); retype the two-step verification password \
+                    (PASSWORD_HASH_INVALID); retype the two-step \
+                    verification password \
                     (check the password hint) — no new code needed. \
                     Diagnostics (no password included): {}", srp_diag)));
         }
@@ -670,6 +714,7 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                 session.password_hint = Some(hint.to_string());
             }
             pending.password_token = Some(ptok);
+            pending.password_token_used = false;
             state.tg_pending.lock().unwrap().insert(session.id, pending);
             session.state = "awaiting_password".into();
             put_typed(&*state.store, "tg_sessions", session.id,
@@ -716,13 +761,14 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                         dc, detail)));
             }
             if mtproto::is_network_error(&inv) && attempt < 2 && password_stage {
-                // Only the password stage retries (fresh-SRP
-                // check_password). The code stage never re-runs
+                // Only the password stage retries (original srp_id
+                // is spent by now, so the retry goes fresh). The
+                // code stage never re-runs
                 // sign_in: that would re-submit the code and burn
                 // attempts toward FLOOD_WAIT. FixedReconnect inside
                 // grammers already re-dialled during the first call.
                 eprintln!("tg check_password network error, retrying \
-                    once with fresh SRP session={} stage={}",
+                    once (fresh SRP) session={} stage={}",
                     session.id, stage);
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
@@ -1105,6 +1151,22 @@ mod tests {
     }
 
     #[test]
+    fn password_check_original_token_first() {
+        // Unused original sign_in token always goes first (both
+        // code+password one-submit and code-then-password flows);
+        // fresh getPassword only when no unused original remains.
+        assert_eq!(initial_password_check_path(true),
+            PasswordCheckPath::Original);
+        assert_eq!(initial_password_check_path(false),
+            PasswordCheckPath::Fresh);
+        // Same-request fresh fallback only on explicit stale id.
+        assert!(fresh_fallback_warranted(Some("SRP_ID_INVALID")));
+        assert!(!fresh_fallback_warranted(Some("PASSWORD_HASH_INVALID")));
+        assert!(!fresh_fallback_warranted(Some("FLOOD_WAIT")));
+        assert!(!fresh_fallback_warranted(None));
+    }
+
+    #[test]
     fn password_hint_defaults_for_legacy_rows() {
         // Rows persisted before password_hint existed must still load.
         let legacy = serde_json::json!({
@@ -1280,13 +1342,14 @@ pub mod mtproto {
         None
     }
 
-    /// auth.checkPassword answers that mean the single-use SRP
-    /// parameters went stale (not necessarily a wrong password):
-    /// PASSWORD_HASH_INVALID is also Telegram's stale-params answer,
-    /// SRP_ID_INVALID is explicit. Both justify ONE retry with
-    /// freshly fetched account.getPassword parameters.
+    /// auth.checkPassword answer that means the single-use srp_id
+    /// went stale: only the explicit SRP_ID_INVALID justifies ONE
+    /// fallback to freshly fetched account.getPassword parameters.
+    /// PASSWORD_HASH_INVALID is NOT retried automatically — with
+    /// the original sign_in token checked first, auto-retrying it
+    /// fresh only burns auth attempts toward FLOOD_WAIT.
     pub fn srp_stale_retryable(rpc: Option<&str>) -> bool {
-        matches!(rpc, Some("PASSWORD_HASH_INVALID") | Some("SRP_ID_INVALID"))
+        matches!(rpc, Some("SRP_ID_INVALID"))
     }
 
     /// SRP answers after which the pending login is unredeemable and
@@ -1504,8 +1567,9 @@ pub mod mtproto {
 
         #[test]
         fn srp_error_classification() {
-            // stale single-use SRP params: one fresh retry justified
-            assert!(srp_stale_retryable(Some("PASSWORD_HASH_INVALID")));
+            // explicit stale srp_id: one fresh fallback justified;
+            // PASSWORD_HASH_INVALID must not auto-retry fresh
+            assert!(!srp_stale_retryable(Some("PASSWORD_HASH_INVALID")));
             assert!(srp_stale_retryable(Some("SRP_ID_INVALID")));
             assert!(!srp_stale_retryable(Some("SRP_PASSWORD_CHANGED")));
             assert!(!srp_stale_retryable(Some("FLOOD_WAIT")));
