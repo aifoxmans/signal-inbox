@@ -18,14 +18,14 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 
 ## Sources / Communities
 - GET /api/sources -> [source]  source={id,kind:qq|telegram|discord|reddit|manual,tier:1|2,name,status,authorized_by,authorized_at,risk_ack_version,last_heartbeat_at,created_at}
-- POST /api/sources {kind,name,risk_ack:boolean} -> source （Tier2 必须 risk_ack=true 否则 400 RISK_ACK_REQUIRED；自动登记授权与审计）
+- POST /api/sources {kind,name,risk_ack:boolean,proxy?} -> source （Tier2 必须 risk_ack=true 否则 400 RISK_ACK_REQUIRED；自动登记授权与审计）
 - DELETE /api/sources/{id} -> {ok:true}
 - GET /api/sources/{id}/communities -> [{id,external_id,name,enabled,platform}]
 - POST /api/sources/{id}/communities {external_id,name} -> community（默认 enabled=false，白名单需显式启用）
 - PUT /api/communities/{id} {enabled} -> community
 
 ## QQ 实例（模式B，mock 驱动可联调）
-- POST /api/qq/instances {name?} -> {id,source_id,state,onebot_token（仅创建时返回一次）,qr_payload,created_at}（受 entitlements.max_qq_accounts 限制）
+- POST /api/qq/instances {name?,proxy?} -> {id,source_id,state,onebot_token（仅创建时返回一次）,qr_payload,created_at}（受 entitlements.max_qq_accounts 限制）
 - GET /api/qq/instances -> [instance 不含 token]
 - GET /api/qq/instances/{id} -> instance {state: provisioning|awaiting_qr|qr_scanned|needs_verify|online|degraded|offline|archived, qq_uin?, last_heartbeat_at, qr_expires_at}
 - GET /api/qq/instances/{id}/login-qrcode -> {qr_payload,expires_at,state}
@@ -38,7 +38,7 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
   私聊事件丢弃；服务端仅下发 get_login_info/get_group_list；任何发送类 action 请求（经 HTTP 网关测试端点 POST /api/qq/instances/{id}/action {action,params}）硬拒绝 403 ACTION_FORBIDDEN 并审计。
 
 ## Telegram 会话（mock 驱动）
-- POST /api/telegram/sessions {phone,risk_ack} -> {id,state:"awaiting_code",source_id}
+- POST /api/telegram/sessions {phone,risk_ack,proxy?}（proxy 仅 socks5） -> {id,state:"awaiting_code",source_id}
 - POST /api/telegram/sessions/{id}/verify {code,password?} -> {id,state:"online"}（验证码/2FA 不落库；mock: code=12345 通过，password 任意非空或省略）
 - GET /api/telegram/sessions -> [session]
 - GET /api/telegram/sessions/{id}/chats -> [{external_id,name,enabled}]
@@ -46,10 +46,34 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 - DELETE /api/telegram/sessions/{id} -> {ok:true} 销毁会话
 
 ## Discord / Reddit
-- POST /api/discord/connect {bot_token?,guild_id?} -> source（配置登记，mock 验证）
+- POST /api/discord/connect {bot_token?,guild_id?,proxy?} -> source（配置登记，mock 验证）
 - POST /webhooks/discord {type?,...} -> {ok:true}（回调骨架，验签占位配置）
-- POST /api/reddit/connect {subreddit} -> source
+- POST /api/reddit/connect {subreddit,proxy?} -> source
 - POST /api/reddit/poll-now -> {fetched:n,leads_created:n}（无凭据时 mock 数据）
+
+## 账号代理 IP（所有账号类型，手动提交除外）
+- proxy 对象：`{scheme:"socks5|http|https",host,port,username?,password?}`，留空/不传 = 直连。
+  创建入口：QQ 实例、TG 会话、Discord/Reddit 连接、通用 Source 均可带 `proxy`。
+  手动（manual）无网络连接，带 proxy 返回 400 `PROXY_NOT_APPLICABLE`。
+  Telegram 仅 socks5，非 socks5 返回 400 `PROXY_SCHEME_UNSUPPORTED`；其余校验失败 400 `INVALID_PROXY`；
+  元数据/链路本地 host（169.254.0.0/16、metadata.google.internal 等）400 `PROXY_HOST_BLOCKED`。
+- 存储：`Source.config.proxy`，密码 AES-256-GCM 加密（密钥由 JWT_SECRET 派生；轮换 JWT_SECRET 后
+  旧密码不可解密，需重新填写）。API 视图（source/QQ instance/TG session/health）只回掩码
+  `proxy:{scheme,host,port,username,has_password}|null`，密码永不回显、不进日志/审计/导出。
+- PUT /api/sources/{id}/proxy {proxy:{...}|null} -> {source_id,kind,proxy(掩码),needs_reconnect:true}
+  编辑/清除（null=直连）；编辑时 `keep_password:true` 且不填 password = 保留原密码。保存后需重连/重启生效。
+- POST /api/sources/{id}/reconnect -> 一键生效：QQ 重建 NapCat 容器（保留 volume，带新代理 env）；
+  Telegram 触发 update loop 重启按新 proxy_url 重连（30 秒内）；Discord/Reddit 为骨架，仅保存配置。
+  另有 POST /api/telegram/sessions/{id}/reconnect、QQ 原 restart 端点同样重建容器。
+- POST /api/proxy/test {proxy:{...},kind?} 或 {source_id}（测已保存配置，密码不出服务端）
+  -> {ok,category:"ok|connection_refused|timeout|auth_failed|protocol_error|dns_error|blocked|unreachable",message,latency_ms,proxy(掩码)}
+  服务端 8 秒超时轻量验证：socks5 握手+认证+CONNECT example.com:80；http/https 经代理请求 example.com。
+  代理 host 是用户自填的出站目标（功能本身），但元数据/链路本地地址禁止探测（含域名解析到该类地址）。
+- 生效方式：TG = grammers InitParams.proxy_url（登录/update loop/session 恢复同一代理）；
+  QQ = 容器注入 ALL_PROXY/HTTP_PROXY/HTTPS_PROXY/all_proxy/http_proxy/https_proxy（含凭据）
+  + NAPCAT_PROXY_ADDRESS/PORT + NO_PROXY（回连本服务直连）。NapCat v4.5.22+ 发布说明提到
+  NAPCAT_PROXY_* 控制其 socket 代理，但协议/认证语义无文档，NTQQ 是否实际经代理出网**未经证实**，
+  需自行验证出口 IP；Discord/Reddit 真实 HTTP 客户端接入时经 reqwest Proxy 出网（当前骨架/mock）。
 
 ## 手动提交
 - POST /api/manual/submit {text,source_label?,author_label?} -> {lead_id?,score,is_lead,reason,degraded}

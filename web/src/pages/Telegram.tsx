@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { api, showError, toast } from '../api';
 import { ConnBadge, Empty, ErrorBox, Loading, PageHead, Switch, useLoad } from '../components/ui';
+import { emptyProxy, ProxyBadge, ProxyEditor, ProxyFields, proxyPayload, ProxyForm } from '../components/ProxyFields';
 
 export default function Telegram() {
   const { data, loading, error, reload } = useLoad<any[]>(() => api.get('/api/telegram/sessions'));
@@ -8,13 +9,16 @@ export default function Telegram() {
   const [pending, setPending] = useState<any>(null);
   const [code, setCode] = useState(''); const [password, setPassword] = useState('');
   const [selId, setSelId] = useState<string | null>(null);
+  const [proxy, setProxy] = useState<ProxyForm>(emptyProxy());
 
   const create = async () => {
     if (!phone.trim()) return toast('请填写手机号（含国家码，如 +86…）', 'err');
     if (!riskAck) return toast('必须勾选风险确认', 'err');
     setBusy(true);
     try {
-      const r = await api.post('/api/telegram/sessions', { phone: phone.trim(), risk_ack: true });
+      const p = proxyPayload(proxy);
+      const r = await api.post('/api/telegram/sessions',
+        { phone: phone.trim(), risk_ack: true, ...(p ? { proxy: p } : {}) });
       setPending(r); toast(r.driver === 'grammers' ? '验证码已发送到 Telegram' : '验证码已发送（mock 环境验证码为 12345）', 'ok'); reload();
     } catch (e) { showError(e); } finally { setBusy(false); }
   };
@@ -44,6 +48,7 @@ export default function Telegram() {
               <input placeholder="+8613800000000" value={phone} onChange={e => setPhone(e.target.value)} /></div>
             <button className="btn primary" disabled={busy} onClick={create}>{busy ? '发送中…' : '发送验证码'}</button>
           </div>
+          <ProxyFields value={proxy} onChange={setProxy} kind="telegram" />
           <label className="check-line mt"><input type="checkbox" checked={riskAck} onChange={e => setRiskAck(e.target.checked)} />
             <span>我已知晓个人账号接入的风险并确认已获授权（risk_ack）</span></label>
         </> : <>
@@ -68,15 +73,20 @@ export default function Telegram() {
           <div key={s.id} className="card mb">
             <div className="row" style={{ justifyContent: 'space-between' }}>
               <div className="row"><b>{s.phone_masked || s.phone || s.name || 'Telegram 会话'}</b><ConnBadge s={s.state || s.status} />
+                <ProxyBadge proxy={s.proxy} />
                 <span className="muted small mono">{s.id}</span></div>
               <div className="btn-row">
                 <button className="btn sm" onClick={() => setSelId(selId === s.id ? null : s.id)}>{selId === s.id ? '收起' : '白名单'}</button>
+                <button className="btn sm" onClick={async () => {
+                  try { const r = await api.post(`/api/telegram/sessions/${s.id}/reconnect`); toast(r.message || '已请求重连', 'ok'); } catch (e) { showError(e); }
+                }}>重连</button>
                 <button className="btn sm" onClick={async () => {
                   if (!confirm('销毁该 Telegram 会话？')) return;
                   try { await api.del(`/api/telegram/sessions/${s.id}`); toast('会话已销毁', 'ok'); reload(); } catch (e) { showError(e); }
                 }}>销毁会话</button>
               </div>
             </div>
+            <ProxyEditor sourceId={s.source_id} kind="telegram" proxy={s.proxy} onChanged={reload} />
             {selId === s.id && <Chats id={s.id} />}
           </div>
         ))}

@@ -1,18 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api, copyText, fmtTime, showError, toast } from '../api';
 import { Badge, ConnBadge, Empty, ErrorBox, Loading, PageHead, Switch, useLoad } from '../components/ui';
+import { emptyProxy, ProxyBadge, ProxyEditor, ProxyFields, proxyPayload, ProxyForm } from '../components/ProxyFields';
 
 export default function Qq() {
   const { data, loading, error, reload } = useLoad<any[]>(() => api.get('/api/qq/instances'));
   const [name, setName] = useState(''); const [busy, setBusy] = useState(false);
   const [created, setCreated] = useState<any>(null);
   const [selId, setSelId] = useState<string | null>(null);
+  const [proxy, setProxy] = useState<ProxyForm>(emptyProxy());
 
   const create = async () => {
     setBusy(true);
     try {
-      const r = await api.post('/api/qq/instances', name.trim() ? { name: name.trim() } : {});
-      setCreated(r); setSelId(r.id); setName(''); toast('QQ 实例已创建，请扫码登录', 'ok'); reload();
+      const p = proxyPayload(proxy);
+      const r = await api.post('/api/qq/instances',
+        { ...(name.trim() ? { name: name.trim() } : {}), ...(p ? { proxy: p } : {}) });
+      setCreated(r); setSelId(r.id); setName(''); setProxy(emptyProxy());
+      toast('QQ 实例已创建，请扫码登录', 'ok'); reload();
     } catch (e) { showError(e); } finally { setBusy(false); }
   };
 
@@ -28,6 +33,7 @@ export default function Qq() {
             <input placeholder="如：QQ 小号 1" value={name} onChange={e => setName(e.target.value)} /></div>
           <button className="btn primary" disabled={busy} onClick={create}>{busy ? '创建中…' : '创建并扫码登录'}</button>
         </div>
+        <ProxyFields value={proxy} onChange={setProxy} kind="qq" />
         {created?.onebot_token && <div className="alert info mt" style={{ marginBottom: 0 }}>
           OneBot Token（仅显示一次，请妥善保存）：<span className="mono">{created.onebot_token}</span>
           <button className="btn sm" style={{ marginLeft: 10 }} onClick={() => copyText(created.onebot_token, 'Token 已复制')}>复制</button>
@@ -42,6 +48,7 @@ export default function Qq() {
             <div className="row" style={{ justifyContent: 'space-between' }}>
               <div className="row"><b>{inst.name || 'QQ 实例'}</b><ConnBadge s={inst.state} />
                 {inst.qq_uin && <Badge tone="outline">QQ {inst.qq_uin}</Badge>}
+                <ProxyBadge proxy={inst.proxy} />
                 <span className="muted small">心跳 {fmtTime(inst.last_heartbeat_at)}</span></div>
               <div className="btn-row">
                 <button className="btn sm" onClick={() => setSelId(selId === inst.id ? null : inst.id)}>{selId === inst.id ? '收起' : '登录 / 群白名单'}</button>
@@ -55,6 +62,7 @@ export default function Qq() {
               </div>
             </div>
             <div className="small muted mono mt">{inst.id}</div>
+            <ProxyEditor sourceId={inst.source_id} kind="qq" proxy={inst.proxy} onChanged={reload} />
             {selId === inst.id && <InstanceDetail id={inst.id} onStateChange={reload} />}
           </div>
         ))}

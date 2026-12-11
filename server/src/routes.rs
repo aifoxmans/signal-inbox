@@ -2,6 +2,7 @@ use crate::auth::{issue_token, Auth};
 use crate::error::*;
 use crate::models::*;
 use crate::pipeline::{self, lead_view};
+use crate::proxy::{self, ProxyInput};
 use crate::qq;
 use crate::store::*;
 use crate::telegram;
@@ -266,7 +267,20 @@ pub fn source_view(s: &Source) -> Value {
     json!({"id": s.id, "kind": s.kind, "tier": s.tier, "name": s.name,
         "status": s.status, "authorized_by": s.authorized_by,
         "authorized_at": s.authorized_at, "risk_ack_version": s.risk_ack_version,
-        "last_heartbeat_at": s.last_heartbeat_at, "created_at": s.created_at})
+        "last_heartbeat_at": s.last_heartbeat_at, "created_at": s.created_at,
+        // masked proxy (scheme/host/port/username/has_password) or null
+        "proxy": proxy::view(&s.config)})
+}
+
+/// Attach the masked proxy view of an account's source to an instance /
+/// session view (QQ/TG lists show it without a second request).
+pub async fn attach_proxy(state: &AppState, mut v: Value, source_id: Uuid) -> Value {
+    let proxy_view = match get_typed::<Source>(&*state.store, "sources", source_id).await {
+        Some(src) => proxy::view(&src.config),
+        None => Value::Null,
+    };
+    if let Some(o) = v.as_object_mut() { o.insert("proxy".into(), proxy_view); }
+    v
 }
 pub fn community_view(cm: &Community) -> Value {
     json!({"id": cm.id, "source_id": cm.source_id, "external_id": cm.external_id,
@@ -283,6 +297,7 @@ pub async fn list_sources(State(state): State<AppState>, Auth(c): Auth) -> Json<
 pub struct CreateSourceReq {
     pub kind: String, pub name: String,
     #[serde(default)] pub risk_ack: bool,
+    #[serde(default)] pub proxy: Option<ProxyInput>,
 }
 pub async fn create_source(State(state): State<AppState>, Auth(c): Auth,
     Json(req): Json<CreateSourceReq>) -> ApiResult<Json<Value>> {
@@ -294,16 +309,19 @@ pub async fn create_source(State(state): State<AppState>, Auth(c): Auth,
         return Err(bad_request("RISK_ACK_REQUIRED",
             "Tier2 user-account source requires risk_ack=true"));
     }
+    let proxy_cfg = proxy::validate(req.proxy.as_ref(), &req.kind)?;
     let source = Source { id: new_id(), tenant_id: c.tid, kind: req.kind.clone(), tier,
         name: req.name, status: "pending".into(), authorized_by: Some(c.sub),
         authorized_at: Some(now_rfc3339()),
         risk_ack_version: if tier == 2 { Some("v1".into()) } else { None },
         last_heartbeat_at: None, last_message_at: None, error_code: None,
-        config: json!({}), created_at: now_rfc3339() };
+        config: proxy::config_with_proxy(json!({}), proxy_cfg.as_ref(),
+            &state.config.jwt_secret),
+        created_at: now_rfc3339() };
     put_typed(&*state.store, "sources", source.id, c.tid, &source).await;
     pipeline::audit(&state, c.tid, Some(c.sub), "source.authorized",
         json!({"source_id": source.id, "kind": source.kind, "tier": tier,
-               "risk_ack": req.risk_ack})).await;
+               "risk_ack": req.risk_ack, "proxy": proxy::view(&source.config)})).await;
     Ok(Json(source_view(&source)))
 }
 
@@ -317,6 +335,90 @@ pub async fn delete_source(State(state): State<AppState>, Auth(c): Auth,
     state.store.delete("sources", id).await;
     pipeline::audit(&state, c.tid, Some(c.sub), "source.deleted", json!({"source_id": id})).await;
     Ok(Json(json!({"ok": true})))
+}
+
+// ---------------- per-account proxy ----------------
+#[derive(Deserialize)]
+pub struct PutProxyReq {
+    /// null (or omitted) clears the proxy -> direct connection
+    #[serde(default)] pub proxy: Option<ProxyInput>,
+}
+/// Edit/clear an account's proxy. Takes effect on next reconnect/restart
+/// (response says so); POST /api/sources/:id/reconnect is the one-click
+/// path. Audit records only the masked view, never the password.
+pub async fn put_source_proxy(State(state): State<AppState>, Auth(c): Auth,
+    Path(id): Path<Uuid>, Json(req): Json<PutProxyReq>) -> ApiResult<Json<Value>> {
+    let mut src: Source = scoped(&state, "sources", id, c.tid,
+        |s: &Source| s.tenant_id, "source").await?;
+    let proxy_cfg = proxy::validate(req.proxy.as_ref(), &src.kind)?;
+    let keep = req.proxy.as_ref().map(|p| p.keep_password).unwrap_or(false);
+    src.config = proxy::config_with_proxy_keep(src.config.clone(), proxy_cfg.as_ref(),
+        keep, &state.config.jwt_secret);
+    put_typed(&*state.store, "sources", src.id, c.tid, &src).await;
+    pipeline::audit(&state, c.tid, Some(c.sub), "source.proxy_updated",
+        json!({"source_id": id, "kind": src.kind,
+               "proxy": proxy::view(&src.config)})).await;
+    Ok(Json(json!({"source_id": id, "kind": src.kind,
+        "proxy": proxy::view(&src.config), "needs_reconnect": true,
+        "message": "代理已保存，需重连/重启该账号后生效"})))
+}
+
+#[derive(Deserialize)]
+pub struct ProxyTestReq {
+    #[serde(default)] pub proxy: Option<ProxyInput>,
+    /// test the saved proxy of this source instead (password stays server-side)
+    #[serde(default)] pub source_id: Option<Uuid>,
+    #[serde(default)] pub kind: Option<String>,
+}
+pub async fn proxy_test(State(state): State<AppState>, Auth(c): Auth,
+    Json(req): Json<ProxyTestReq>) -> ApiResult<Json<Value>> {
+    let proxy_cfg = if let Some(source_id) = req.source_id {
+        let src: Source = scoped(&state, "sources", source_id, c.tid,
+            |s: &Source| s.tenant_id, "source").await?;
+        proxy::from_config(&src.config, &state.config.jwt_secret)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "PROXY_DECRYPT_FAILED", &e))?
+            .ok_or_else(|| bad_request("INVALID_PROXY", "该账号未配置代理（直连）"))?
+    } else {
+        proxy::validate(req.proxy.as_ref(), req.kind.as_deref().unwrap_or(""))?
+            .ok_or_else(|| bad_request("INVALID_PROXY", "请填写代理 host/port 后再测试"))?
+    };
+    Ok(Json(proxy::test_proxy(&proxy_cfg).await))
+}
+
+/// One-click apply after a proxy change: QQ recreates its NapCat
+/// container with the new proxy env; Telegram restarts its update loop
+/// (reconnects with the new proxy_url); Discord/Reddit are skeleton —
+/// the stored config is picked up by the real HTTP client when it lands.
+pub async fn reconnect_source(State(state): State<AppState>, Auth(c): Auth,
+    Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
+    let src: Source = scoped(&state, "sources", id, c.tid,
+        |s: &Source| s.tenant_id, "source").await?;
+    match src.kind.as_str() {
+        "qq" => {
+            let instances: Vec<QqInstance> =
+                list_typed(&*state.store, "qq_instances", Some(c.tid)).await;
+            let inst = instances.into_iter()
+                .find(|i| i.source_id == id && i.state != "archived")
+                .ok_or_else(|| not_found("qq instance for source"))?;
+            let inst = restart_qq_instance(&state, c.tid, inst).await?;
+            let v = attach_proxy(&state, qq::instance_view(&inst), id).await;
+            Ok(Json(json!({"ok": true, "kind": "qq", "instance": v,
+                "message": "QQ 容器已按新代理重建（NTQQ 是否经代理出网未经证实）"})))
+        }
+        "telegram" => {
+            let sessions: Vec<TgSession> =
+                list_typed(&*state.store, "tg_sessions", Some(c.tid)).await;
+            let session = sessions.into_iter()
+                .find(|s| s.source_id == id && s.state != "destroyed")
+                .ok_or_else(|| not_found("telegram session for source"))?;
+            let note = telegram::request_reconnect(&state, &session);
+            Ok(Json(json!({"ok": true, "kind": "telegram", "message": note})))
+        }
+        "discord" | "reddit" => Ok(Json(json!({"ok": true, "kind": src.kind,
+            "message": "代理配置已保存；Discord/Reddit 真实 HTTP 客户端接入后按此代理出网（当前为骨架/mock）"}))),
+        _ => Err(bad_request("PROXY_NOT_APPLICABLE",
+            "手动提交无网络连接，不适用代理/重连")),
+    }
 }
 
 pub async fn list_communities(State(state): State<AppState>, Auth(c): Auth,
@@ -364,11 +466,16 @@ pub async fn update_community(State(state): State<AppState>, Auth(c): Auth,
 
 // ---------------- QQ instances ----------------
 #[derive(Deserialize, Default)]
-pub struct CreateQqReq { pub name: Option<String> }
+pub struct CreateQqReq {
+    pub name: Option<String>,
+    #[serde(default)] pub proxy: Option<ProxyInput>,
+}
 pub async fn create_qq_instance(State(state): State<AppState>, Auth(c): Auth,
     Json(req): Json<CreateQqReq>) -> ApiResult<Json<Value>> {
-    let (inst, token) = qq::create_instance(&state, c.tid, c.sub, req.name).await?;
-    let mut v = qq::instance_view(&inst);
+    let proxy_cfg = proxy::validate(req.proxy.as_ref(), "qq")?;
+    let (inst, token) = qq::create_instance(&state, c.tid, c.sub, req.name,
+        proxy_cfg.as_ref()).await?;
+    let mut v = attach_proxy(&state, qq::instance_view(&inst), inst.source_id).await;
     if let Some(o) = v.as_object_mut() {
         o.insert("onebot_token".into(), json!(token)); // returned once only
     }
@@ -377,14 +484,19 @@ pub async fn create_qq_instance(State(state): State<AppState>, Auth(c): Auth,
 pub async fn list_qq_instances(State(state): State<AppState>, Auth(c): Auth) -> Json<Value> {
     let mut list: Vec<QqInstance> = list_typed(&*state.store, "qq_instances", Some(c.tid)).await;
     list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-    Json(json!(list.iter().map(qq::instance_view).collect::<Vec<_>>()))
+    let mut out = Vec::new();
+    for inst in &list {
+        out.push(attach_proxy(&state, qq::instance_view(inst), inst.source_id).await);
+    }
+    Json(json!(out))
 }
 async fn scoped_qq(state: &AppState, id: Uuid, tid: Uuid) -> ApiResult<QqInstance> {
     scoped(state, "qq_instances", id, tid, |i: &QqInstance| i.tenant_id, "qq instance").await
 }
 pub async fn get_qq_instance(State(state): State<AppState>, Auth(c): Auth,
     Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
-    Ok(Json(qq::instance_view(&scoped_qq(&state, id, c.tid).await?)))
+    let inst = scoped_qq(&state, id, c.tid).await?;
+    Ok(Json(attach_proxy(&state, qq::instance_view(&inst), inst.source_id).await))
 }
 pub async fn qq_login_qrcode(State(state): State<AppState>, Auth(c): Auth,
     Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
@@ -429,7 +541,15 @@ pub async fn qq_update_groups(State(state): State<AppState>, Auth(c): Auth,
 }
 pub async fn qq_restart(State(state): State<AppState>, Auth(c): Auth,
     Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
-    let mut inst = scoped_qq(&state, id, c.tid).await?;
+    let inst = scoped_qq(&state, id, c.tid).await?;
+    let inst = restart_qq_instance(&state, c.tid, inst).await?;
+    Ok(Json(attach_proxy(&state, qq::instance_view(&inst), inst.source_id).await))
+}
+
+/// Restart = recreate the NapCat container (volumes retained) so the
+/// current proxy env is applied; mock driver just re-provisions.
+pub async fn restart_qq_instance(state: &AppState, tid: Uuid, mut inst: QqInstance)
+    -> ApiResult<QqInstance> {
     if inst.state == "archived" {
         return Err(conflict("ARCHIVED", "archived instance cannot restart"));
     }
@@ -439,7 +559,7 @@ pub async fn qq_restart(State(state): State<AppState>, Auth(c): Auth,
         Ok(qr) => { inst.qr_payload = qr; inst.last_error = None; }
         Err(e) => {
             inst.last_error = Some(e.clone());
-            put_typed(&*state.store, "qq_instances", inst.id, c.tid, &inst).await;
+            put_typed(&*state.store, "qq_instances", inst.id, tid, &inst).await;
             return Err(err(StatusCode::BAD_GATEWAY, "QQ_RESTART_FAILED",
                 &format!("QQ instance restart failed: {e}")));
         }
@@ -457,12 +577,12 @@ pub async fn qq_restart(State(state): State<AppState>, Auth(c): Auth,
             qq::set_state(&state, &mut inst, "awaiting_qr").await
                 .map_err(|e| conflict("STATE", &e))?;
         } else {
-            put_typed(&*state.store, "qq_instances", inst.id, c.tid, &inst).await;
+            put_typed(&*state.store, "qq_instances", inst.id, tid, &inst).await;
         }
     } else {
-        put_typed(&*state.store, "qq_instances", inst.id, c.tid, &inst).await;
+        put_typed(&*state.store, "qq_instances", inst.id, tid, &inst).await;
     }
-    Ok(Json(qq::instance_view(&inst)))
+    Ok(inst)
 }
 pub async fn qq_delete(State(state): State<AppState>, Auth(c): Auth,
     Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
@@ -497,7 +617,7 @@ pub async fn qq_mock_login(State(state): State<AppState>, Auth(c): Auth,
     let mut inst = scoped_qq(&state, id, c.tid).await?;
     qq::mock_login(&state, &mut inst).await
         .map_err(|e| conflict("STATE", &e))?;
-    Ok(Json(qq::instance_view(&inst)))
+    Ok(Json(attach_proxy(&state, qq::instance_view(&inst), inst.source_id).await))
 }
 #[derive(Deserialize)]
 pub struct MockEventReq { pub event: Value }
@@ -512,12 +632,29 @@ pub async fn qq_mock_event(State(state): State<AppState>, Auth(c): Auth,
 
 // ---------------- Telegram sessions ----------------
 #[derive(Deserialize)]
-pub struct CreateTgReq { pub phone: String, #[serde(default)] pub risk_ack: bool }
+pub struct CreateTgReq {
+    pub phone: String, #[serde(default)] pub risk_ack: bool,
+    #[serde(default)] pub proxy: Option<ProxyInput>,
+}
 pub async fn create_tg_session(State(state): State<AppState>, Auth(c): Auth,
     Json(req): Json<CreateTgReq>) -> ApiResult<Json<Value>> {
-    let s = telegram::create_session(&state, c.tid, c.sub, &req.phone, req.risk_ack).await?;
-    Ok(Json(json!({"id": s.id, "state": s.state, "source_id": s.source_id,
-        "phone_masked": s.phone_masked, "driver": s.driver})))
+    // telegram: socks5 only, rejected here with PROXY_SCHEME_UNSUPPORTED
+    let proxy_cfg = proxy::validate(req.proxy.as_ref(), "telegram")?;
+    let s = telegram::create_session(&state, c.tid, c.sub, &req.phone, req.risk_ack,
+        proxy_cfg.as_ref()).await?;
+    let v = attach_proxy(&state, json!({"id": s.id, "state": s.state,
+        "source_id": s.source_id, "phone_masked": s.phone_masked,
+        "driver": s.driver}), s.source_id).await;
+    Ok(Json(v))
+}
+pub async fn tg_reconnect(State(state): State<AppState>, Auth(c): Auth,
+    Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
+    let s = scoped_tg(&state, id, c.tid).await?;
+    if s.state == "destroyed" {
+        return Err(bad_request("SESSION_DESTROYED", "session destroyed"));
+    }
+    let note = telegram::request_reconnect(&state, &s);
+    Ok(Json(json!({"ok": true, "message": note})))
 }
 #[derive(Deserialize)]
 pub struct VerifyTgReq { #[serde(default)] pub code: String, pub password: Option<String> }
@@ -530,7 +667,11 @@ pub async fn verify_tg_session(State(state): State<AppState>, Auth(c): Auth,
 }
 pub async fn list_tg_sessions(State(state): State<AppState>, Auth(c): Auth) -> Json<Value> {
     let list: Vec<TgSession> = list_typed(&*state.store, "tg_sessions", Some(c.tid)).await;
-    Json(json!(list.iter().map(telegram::session_view).collect::<Vec<_>>()))
+    let mut out = Vec::new();
+    for s in &list {
+        out.push(attach_proxy(&state, telegram::session_view(s), s.source_id).await);
+    }
+    Json(json!(out))
 }
 async fn scoped_tg(state: &AppState, id: Uuid, tid: Uuid) -> ApiResult<TgSession> {
     scoped(state, "tg_sessions", id, tid, |x: &TgSession| x.tenant_id, "telegram session").await
@@ -965,7 +1106,8 @@ pub async fn health_connections(State(state): State<AppState>, Auth(c): Auth) ->
     let sources: Vec<Source> = list_typed(&*state.store, "sources", Some(c.tid)).await;
     Json(json!(sources.iter().map(|s| json!({"source_id": s.id, "kind": s.kind,
         "name": s.name, "status": s.status, "last_heartbeat_at": s.last_heartbeat_at,
-        "last_message_at": s.last_message_at, "error_code": s.error_code}))
+        "last_message_at": s.last_message_at, "error_code": s.error_code,
+        "proxy": proxy::view(&s.config)}))
         .collect::<Vec<_>>()))
 }
 

@@ -4,6 +4,7 @@ use crate::auth::{issue_token, Auth};
 use crate::error::*;
 use crate::models::*;
 use crate::pipeline;
+use crate::proxy::{self, ProxyInput};
 use crate::routes::{create_tenant_with_owner, ent_view, source_view, tenant_view, user_view};
 use crate::store::*;
 use crate::util::*;
@@ -16,9 +17,13 @@ use uuid::Uuid;
 
 // ---------------- Discord ----------------
 #[derive(Deserialize, Default)]
-pub struct DiscordConnectReq { pub bot_token: Option<String>, pub guild_id: Option<String> }
+pub struct DiscordConnectReq {
+    pub bot_token: Option<String>, pub guild_id: Option<String>,
+    #[serde(default)] pub proxy: Option<ProxyInput>,
+}
 pub async fn discord_connect(State(state): State<AppState>, Auth(c): Auth,
-    Json(req): Json<DiscordConnectReq>) -> Json<Value> {
+    Json(req): Json<DiscordConnectReq>) -> ApiResult<Json<Value>> {
+    let proxy_cfg = proxy::validate(req.proxy.as_ref(), "discord")?;
     // bot_token is NOT persisted in plaintext here (production: encrypted
     // vault); we only record that one was provided. Mock verification.
     let source = Source { id: new_id(), tenant_id: c.tid, kind: "discord".into(), tier: 1,
@@ -26,13 +31,16 @@ pub async fn discord_connect(State(state): State<AppState>, Auth(c): Auth,
         status: "online".into(), authorized_by: Some(c.sub),
         authorized_at: Some(now_rfc3339()), risk_ack_version: None,
         last_heartbeat_at: Some(now_rfc3339()), last_message_at: None, error_code: None,
-        config: json!({"guild_id": req.guild_id, "has_bot_token": req.bot_token.is_some(),
-                       "mock_verified": true}),
+        config: proxy::config_with_proxy(
+            json!({"guild_id": req.guild_id, "has_bot_token": req.bot_token.is_some(),
+                   "mock_verified": true}),
+            proxy_cfg.as_ref(), &state.config.jwt_secret),
         created_at: now_rfc3339() };
     put_typed(&*state.store, "sources", source.id, c.tid, &source).await;
     pipeline::audit(&state, c.tid, Some(c.sub), "source.authorized",
-        json!({"source_id": source.id, "kind": "discord", "tier": 1})).await;
-    Json(source_view(&source))
+        json!({"source_id": source.id, "kind": "discord", "tier": 1,
+               "proxy": proxy::view(&source.config)})).await;
+    Ok(Json(source_view(&source)))
 }
 
 /// Discord interactions webhook skeleton. Production must verify the
@@ -47,15 +55,21 @@ pub async fn discord_webhook(Json(body): Json<Value>) -> Json<Value> {
 
 // ---------------- Reddit ----------------
 #[derive(Deserialize)]
-pub struct RedditConnectReq { pub subreddit: String }
+pub struct RedditConnectReq {
+    pub subreddit: String,
+    #[serde(default)] pub proxy: Option<ProxyInput>,
+}
 pub async fn reddit_connect(State(state): State<AppState>, Auth(c): Auth,
-    Json(req): Json<RedditConnectReq>) -> Json<Value> {
+    Json(req): Json<RedditConnectReq>) -> ApiResult<Json<Value>> {
+    let proxy_cfg = proxy::validate(req.proxy.as_ref(), "reddit")?;
     let sub = req.subreddit.trim_start_matches("r/").to_string();
     let source = Source { id: new_id(), tenant_id: c.tid, kind: "reddit".into(), tier: 1,
         name: format!("r/{}", sub), status: "online".into(), authorized_by: Some(c.sub),
         authorized_at: Some(now_rfc3339()), risk_ack_version: None,
         last_heartbeat_at: Some(now_rfc3339()), last_message_at: None, error_code: None,
-        config: json!({"subreddit": sub}), created_at: now_rfc3339() };
+        config: proxy::config_with_proxy(json!({"subreddit": sub}),
+            proxy_cfg.as_ref(), &state.config.jwt_secret),
+        created_at: now_rfc3339() };
     put_typed(&*state.store, "sources", source.id, c.tid, &source).await;
     // explicitly authorized subreddit -> community enabled
     let cm = Community { id: new_id(), tenant_id: c.tid, source_id: source.id,
@@ -63,8 +77,21 @@ pub async fn reddit_connect(State(state): State<AppState>, Auth(c): Auth,
         enabled: true, created_at: now_rfc3339() };
     put_typed(&*state.store, "communities", cm.id, c.tid, &cm).await;
     pipeline::audit(&state, c.tid, Some(c.sub), "source.authorized",
-        json!({"source_id": source.id, "kind": "reddit", "tier": 1})).await;
-    Json(source_view(&source))
+        json!({"source_id": source.id, "kind": "reddit", "tier": 1,
+               "proxy": proxy::view(&source.config)})).await;
+    Ok(Json(source_view(&source)))
+}
+
+/// HTTP client for a Discord/Reddit source honouring its stored proxy.
+/// Discord/Reddit are skeleton/mock today (no real API calls yet); when
+/// the real clients land they MUST build their client through here so
+/// the per-account proxy actually applies. NOTE: not yet exercised
+/// against the real Discord/Reddit APIs.
+pub fn http_client_for_source(state: &AppState, source: &Source)
+    -> Result<reqwest::Client, String>
+{
+    let proxy_cfg = proxy::from_config(&source.config, &state.config.jwt_secret)?;
+    proxy::reqwest_client(proxy_cfg.as_ref(), std::time::Duration::from_secs(15))
 }
 
 pub async fn reddit_poll_now(State(state): State<AppState>, Auth(c): Auth) -> Json<Value> {
@@ -75,7 +102,14 @@ pub async fn reddit_poll_now(State(state): State<AppState>, Auth(c): Auth) -> Js
         None => (None, "crossborder".to_string()),
     };
     // No Reddit credentials configured -> mock posts (labelled mock).
-    // Production: OAuth app-only listing fetch for authorized subreddits.
+    // Production: OAuth app-only listing fetch for authorized subreddits,
+    // via http_client_for_source (per-account proxy). Build it here so a
+    // broken stored proxy surfaces in logs instead of at first real poll.
+    if let Some(src) = &source {
+        if let Err(e) = http_client_for_source(&state, src) {
+            eprintln!("reddit proxy client build failed source={} err={}", src.id, e);
+        }
+    }
     let bucket = now_ts() / 60;
     let posts = [
         ("seller_amy", "Looking for a reliable warehouse for TikTok Shop, how much per order?"),

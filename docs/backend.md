@@ -71,6 +71,27 @@ DELETE 销毁并释放租约。**代码中不存在任何发送函数**（只读
 `--features telegram-mtproto` 启用 grammers 适配层（Client 配置/登录码/登录签名封装）；
 真实 update 入流水线需部署侧接 api_id/api_hash + 加密 session 存储。
 
+## 账号代理 IP（server/src/proxy.rs）
+
+- 全账号类型统一存 `Source.config.proxy`（scheme/host/port/username/password_enc）；
+  密码 AES-256-GCM 加密，密钥由 JWT_SECRET 域分离派生（此前无加密机制）；轮换 JWT_SECRET 后
+  旧代理密码不可解密（连接时报 PROXY_INVALID/解密失败，不静默直连），需用户重新填写。
+  API/日志/审计只出现掩码（scheme/host/port/username/has_password）。
+- TG：grammers-client 启用 `proxy` feature，`InitParams.proxy_url`（仅 socks5，创建/编辑时
+  http/https 以 PROXY_SCHEME_UNSUPPORTED 拦截）；登录、update loop 重连、session 恢复均从
+  source 配置重读代理。改代理后 POST reconnect 在 30s idle tick 内断开重连。
+- QQ：NapCat 容器注入 ALL_PROXY/HTTP_PROXY/HTTPS_PROXY（大小写，含凭据 URL 编码）、
+  NAPCAT_PROXY_ADDRESS/PORT（NapCat v4.5.22+ 发布说明称控制 socket 代理，语义未文档化）、
+  NO_PROXY=localhost,127.0.0.1,<qq_server_host>（反向 WS 回连不走代理）。
+  **NTQQ/NapCat 是否认这些 env、QQ 流量是否真经代理，未经证实**（无可靠文档/实测证据），
+  UI 与 API 文档均如此标注。restart 改为重建容器（保留 volume）以应用新 env；
+  容器 env 含明文代理密码，`docker inspect` 可见（与既有 WEBUI_TOKEN 同信任级别），禁止打印 docker args。
+- Discord/Reddit：骨架/mock，配置已存；真实客户端必须经 `integration::http_client_for_source`
+  （reqwest Proxy，含 socks feature）建 client，尚未对真实 API 验证。manual 不适用代理。
+- POST /api/proxy/test：8s 超时，socks5 握手+CONNECT example.com:80 / http(s) 经代理请求；
+  分类 connection_refused/timeout/auth_failed/protocol_error 等；元数据/链路本地 host 禁止
+  （含解析结果），DNS rebinding 为残余风险（与既有 SSRF 说明一致）。
+
 ## Store / Postgres
 
 业务逻辑只写一份，经 `Store` trait 访问。默认 MemoryStore（RwLock<HashMap>，demo 完整可用）。

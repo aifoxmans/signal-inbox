@@ -6,6 +6,7 @@
 use crate::error::*;
 use crate::models::*;
 use crate::pipeline;
+use crate::proxy::{self, ProxyConfig};
 use crate::store::*;
 use crate::util::*;
 use crate::AppState;
@@ -127,11 +128,44 @@ pub struct DockerDriver;
 /// NOTE: no --read-only/--cap-drop: the NapCat entrypoint chowns volumes
 /// and switches users; those flags broke real instances in testing of
 /// similar images. Isolation is per-instance volumes + network + limits.
-pub fn docker_run_args(config: &crate::config::Config, inst: &QqInstance, onebot_token: &str)
+/// Proxy env injected into the NapCat container. Standard
+/// ALL_PROXY/HTTP_PROXY/HTTPS_PROXY (+ lowercase) with credentials, plus
+/// NapCat's own NAPCAT_PROXY_ADDRESS/PORT (mentioned in NapCat v4.5.22+
+/// release notes as controlling its "socket proxy"; protocol/auth
+/// semantics undocumented, so only host/port are passed there).
+/// IMPORTANT: whether NTQQ/NapCat actually routes QQ login/message
+/// traffic through any of these is NOT verified in this deployment —
+/// UI/docs label it as such. NO_PROXY keeps the reverse-WS to this
+/// server (and localhost) direct so the gateway link cannot be proxied
+/// away. The env values contain the plaintext proxy password: container
+/// env is visible via `docker inspect` on the host (same trust level as
+/// WEBUI_TOKEN already injected this way); never log these args.
+pub fn proxy_env_args(config: &crate::config::Config, proxy: &ProxyConfig) -> Vec<String> {
+    let url = proxy::url(proxy);
+    let mut args = Vec::new();
+    for key in ["ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY",
+                "all_proxy", "http_proxy", "https_proxy"] {
+        args.push("-e".into());
+        args.push(format!("{key}={url}"));
+    }
+    args.push("-e".into());
+    args.push(format!("NAPCAT_PROXY_ADDRESS={}", proxy.host));
+    args.push("-e".into());
+    args.push(format!("NAPCAT_PROXY_PORT={}", proxy.port));
+    let no_proxy = format!("localhost,127.0.0.1,{}", config.qq_server_host);
+    args.push("-e".into());
+    args.push(format!("NO_PROXY={no_proxy}"));
+    args.push("-e".into());
+    args.push(format!("no_proxy={no_proxy}"));
+    args
+}
+
+pub fn docker_run_args(config: &crate::config::Config, inst: &QqInstance, onebot_token: &str,
+                       proxy: Option<&ProxyConfig>)
     -> Vec<String>
 {
     let ws_url = onebot_ws_url(config, onebot_token);
-    vec![
+    let mut args = vec![
         "run".into(), "-d".into(), "--name".into(), container_name(inst),
         "--hostname".into(), container_name(inst),
         "--network".into(), config.qq_docker_network.clone(),
@@ -150,8 +184,24 @@ pub fn docker_run_args(config: &crate::config::Config, inst: &QqInstance, onebot
         "-e".into(), format!("NAPCAT_REVERSE_WS_TOKEN={}", onebot_token),
         "-e".into(), format!("SIGNAL_ONEBOT_WS_URL={}", ws_url),
         "--restart".into(), "unless-stopped".into(),
-        config.napcat_image.clone(),
-    ]
+    ];
+    if let Some(p) = proxy {
+        args.extend(proxy_env_args(config, p));
+    }
+    args.push(config.napcat_image.clone());
+    args
+}
+
+/// Resolve this instance's proxy from its source config (decrypted).
+/// Err only when a stored password cannot be decrypted — surfaced to
+/// the caller instead of silently starting direct / unauthenticated.
+pub async fn instance_proxy(state: &AppState, inst: &QqInstance)
+    -> Result<Option<ProxyConfig>, String>
+{
+    match get_typed::<Source>(&*state.store, "sources", inst.source_id).await {
+        Some(src) => proxy::from_config(&src.config, &state.config.jwt_secret),
+        None => Ok(None),
+    }
 }
 async fn docker_cmd(args: &[String]) -> Result<String, String> {
     let out = tokio::process::Command::new("docker").args(args).output().await
@@ -192,9 +242,11 @@ impl InstanceDriver for DockerDriver {
         }
         // Idempotent re-provision: drop any stale container, keep volumes
         // (QQ session) so a restart does not force a fresh QR scan.
+        let proxy_cfg = instance_proxy(state, inst).await?;
         let _ = docker_cmd(&["rm".into(), "-f".into(), container_name(inst)]).await;
         seed_config_volume(&state.config, inst, onebot_token).await?;
-        docker_cmd(&docker_run_args(&state.config, inst, onebot_token)).await?;
+        docker_cmd(&docker_run_args(&state.config, inst, onebot_token,
+            proxy_cfg.as_ref())).await?;
         // QR arrives asynchronously; poller fills qr_payload.
         Ok(None)
     }
@@ -204,12 +256,11 @@ impl InstanceDriver for DockerDriver {
         Ok(())
     }
     async fn restart(&self, state: &AppState, inst: &QqInstance) -> Result<Option<String>, String> {
+        // Recreate (not `docker restart`) so a changed proxy config is
+        // applied via fresh env; volumes (QQ session) are retained, so
+        // NapCat quick-login is expected without a new QR scan.
         let token = derive_onebot_token(&state.config, inst.id);
-        match docker_cmd(&["restart".into(), container_name(inst)]).await {
-            Ok(_) => Ok(None),
-            // Container gone (reaped/pruned): recreate from retained volumes.
-            Err(_) => self.provision(state, inst, &token).await,
-        }
+        self.provision(state, inst, &token).await
     }
 }
 
@@ -230,7 +281,8 @@ pub fn pick_driver(config: &crate::config::Config) -> Box<dyn InstanceDriver> {
 }
 
 // ---------- instance lifecycle ----------
-pub async fn create_instance(state: &AppState, tenant_id: Uuid, actor: Uuid, name: Option<String>)
+pub async fn create_instance(state: &AppState, tenant_id: Uuid, actor: Uuid, name: Option<String>,
+                             proxy_cfg: Option<&ProxyConfig>)
     -> Result<(QqInstance, String), (StatusCode, Json<serde_json::Value>)>
 {
     let ent: Entitlements = get_typed(&*state.store, "entitlements", tenant_id).await
@@ -245,7 +297,9 @@ pub async fn create_instance(state: &AppState, tenant_id: Uuid, actor: Uuid, nam
         name: name.clone().unwrap_or_else(|| "QQ账号".into()), status: "pending".into(),
         authorized_by: Some(actor), authorized_at: Some(now_rfc3339()),
         risk_ack_version: Some("v1".into()), last_heartbeat_at: None,
-        last_message_at: None, error_code: None, config: serde_json::json!({}),
+        last_message_at: None, error_code: None,
+        config: proxy::config_with_proxy(serde_json::json!({}), proxy_cfg,
+            &state.config.jwt_secret),
         created_at: now_rfc3339() };
     put_typed(&*state.store, "sources", source.id, tenant_id, &source).await;
 
@@ -284,7 +338,8 @@ pub async fn create_instance(state: &AppState, tenant_id: Uuid, actor: Uuid, nam
         }
     }
     pipeline::audit(state, tenant_id, Some(actor), "qq.instance_created",
-        serde_json::json!({"instance_id": inst.id, "driver": inst.driver})).await;
+        serde_json::json!({"instance_id": inst.id, "driver": inst.driver,
+            "proxy": proxy::view(&source.config)})).await;
     Ok((inst, token))
 }
 
@@ -790,12 +845,37 @@ mod tests {
             webui_token: "wtok".into(), last_error: None,
             private_dropped: 0, unlisted_dropped: 0, created_at: "".into() };
         let cfg = crate::config::Config::default();
-        let args = docker_run_args(&cfg, &inst, "tok").join(" ");
+        let args = docker_run_args(&cfg, &inst, "tok", None).join(" ");
         for needle in ["--network signal-inbox_default", "--memory 1g",
                        "ws://server:8080/onebot/v11/ws?token=tok",
                        "NAPCAT_REVERSE_WS_POST=", "WEBUI_TOKEN=wtok",
                        "/app/napcat/config", "/app/.config/QQ",
                        "mlikiowa/napcat-docker:v4.18.42"] {
+            assert!(args.contains(needle), "missing {needle} in {args}");
+        }
+        assert!(!args.contains("ALL_PROXY"), "direct by default: {args}");
+    }
+    #[test]
+    fn docker_args_carry_proxy_env() {
+        let inst = QqInstance { id: Uuid::new_v4(), tenant_id: Uuid::new_v4(),
+            source_id: Uuid::new_v4(), name: "x".into(), state: "provisioning".into(),
+            onebot_token_hash: "".into(), qq_uin: None, qr_payload: None,
+            qr_expires_at: None, qr_expires_ts: 0, last_heartbeat_at: None,
+            last_heartbeat_ts: 0, driver: "docker".into(), container_name: None,
+            webui_token: "wtok".into(), last_error: None,
+            private_dropped: 0, unlisted_dropped: 0, created_at: "".into() };
+        let cfg = crate::config::Config::default();
+        let p = ProxyConfig { scheme: "socks5".into(), host: "proxy.example.com".into(),
+            port: 1080, username: Some("u".into()), password: Some("p@ss".into()) };
+        let args = docker_run_args(&cfg, &inst, "tok", Some(&p)).join(" ");
+        for needle in [
+            "ALL_PROXY=socks5://u:p%40ss@proxy.example.com:1080",
+            "HTTP_PROXY=socks5://u:p%40ss@proxy.example.com:1080",
+            "HTTPS_PROXY=socks5://u:p%40ss@proxy.example.com:1080",
+            "all_proxy=socks5://", "http_proxy=socks5://", "https_proxy=socks5://",
+            "NAPCAT_PROXY_ADDRESS=proxy.example.com", "NAPCAT_PROXY_PORT=1080",
+            "NO_PROXY=localhost,127.0.0.1,server",
+        ] {
             assert!(args.contains(needle), "missing {needle} in {args}");
         }
     }

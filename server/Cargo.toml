@@ -30,14 +30,16 @@ aho-corasick = "1"
 sha2 = "0.10"
 hmac = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks"] }
 async-trait = "0.1"
 futures-util = "0.3"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors"] }
 url = "2"
+# Proxy password at-rest encryption (AES-256-GCM, key derived from JWT_SECRET)
+aes-gcm = "0.10"
 sqlx = { version = "0.8", optional = true, default-features = false, features = ["runtime-tokio-rustls", "postgres", "uuid", "json"] }
-grammers-client = { version = "0.7", optional = true }
+grammers-client = { version = "0.7", optional = true, features = ["proxy"] }
 # Same version as grammers-client's transitive dep; needed because
 # grammers-client does not re-export AuthorizationError.
 grammers-mtsender = { version = "0.7", optional = true }

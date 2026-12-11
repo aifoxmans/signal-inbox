@@ -4,6 +4,7 @@ pub mod error;
 pub mod integration;
 pub mod models;
 pub mod pipeline;
+pub mod proxy;
 pub mod qq;
 pub mod routes;
 pub mod store;
@@ -34,6 +35,10 @@ pub struct AppState {
     pub tg_pending: Arc<Mutex<HashMap<Uuid, telegram::PendingLogin>>>,
     /// session ids with a live update-loop task (duplicate-loop guard)
     pub tg_running: Arc<Mutex<HashSet<Uuid>>>,
+    /// session ids asked to reconnect (proxy change): the update loop
+    /// notices on its idle tick, drops the client and reconnects with
+    /// the source's current proxy config.
+    pub tg_restart: Arc<Mutex<HashSet<Uuid>>>,
     pub started_ts: i64,
 }
 
@@ -50,6 +55,7 @@ impl AppState {
             tg_leases: Arc::new(Mutex::new(HashMap::new())),
             tg_pending: Arc::new(Mutex::new(HashMap::new())),
             tg_running: Arc::new(Mutex::new(HashSet::new())),
+            tg_restart: Arc::new(Mutex::new(HashSet::new())),
             started_ts: util::now_ts(),
         }
     }
@@ -80,6 +86,9 @@ pub fn build_app(state: AppState) -> Router {
         // sources / communities
         .route("/api/sources", get(r::list_sources).post(r::create_source))
         .route("/api/sources/:id", delete(r::delete_source))
+        .route("/api/sources/:id/proxy", put(r::put_source_proxy))
+        .route("/api/sources/:id/reconnect", post(r::reconnect_source))
+        .route("/api/proxy/test", post(r::proxy_test))
         .route("/api/sources/:id/communities",
             get(r::list_communities).post(r::create_community))
         .route("/api/communities/:id", put(r::update_community))
@@ -96,6 +105,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/telegram/sessions", get(r::list_tg_sessions).post(r::create_tg_session))
         .route("/api/telegram/sessions/:id", delete(r::tg_delete))
         .route("/api/telegram/sessions/:id/verify", post(r::verify_tg_session))
+        .route("/api/telegram/sessions/:id/reconnect", post(r::tg_reconnect))
         .route("/api/telegram/sessions/:id/chats", get(r::tg_chats).put(r::tg_update_chats))
         // Discord / Reddit / manual
         .route("/api/discord/connect", post(i::discord_connect))

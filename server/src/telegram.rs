@@ -7,6 +7,7 @@
 use crate::error::*;
 use crate::models::*;
 use crate::pipeline;
+use crate::proxy::{self, ProxyConfig};
 use crate::store::*;
 use crate::util::*;
 use crate::AppState;
@@ -112,7 +113,8 @@ pub fn release_lease(state: &AppState, session_id: Uuid) {
 }
 
 pub async fn create_session(state: &AppState, tenant_id: Uuid, actor: Uuid,
-                            phone: &str, risk_ack: bool)
+                            phone: &str, risk_ack: bool,
+                            proxy_cfg: Option<&ProxyConfig>)
     -> Result<TgSession, (StatusCode, Json<serde_json::Value>)>
 {
     if !risk_ack {
@@ -154,10 +156,16 @@ pub async fn create_session(state: &AppState, tenant_id: Uuid, actor: Uuid,
     if real {
         let path = session_file(state, tenant_id, session_id);
         ensure_session_parent(&path);
+        let proxy_url = match proxy_cfg {
+            Some(p) => Some(proxy::telegram_proxy_url(p)
+                .map_err(|e| bad_request("PROXY_SCHEME_UNSUPPORTED", &e))?),
+            None => None,
+        };
         let cfg = mtproto::MtprotoConfig {
             api_id: state.config.tg_api_id.unwrap(),
             api_hash: state.config.tg_api_hash.clone().unwrap(),
             session_path: path.to_string_lossy().into_owned(),
+            proxy_url,
         };
         let client = mtproto::connect(&cfg).await.map_err(|e| {
             let _ = std::fs::remove_file(&path);
@@ -180,7 +188,9 @@ pub async fn create_session(state: &AppState, tenant_id: Uuid, actor: Uuid,
         name: format!("Telegram {}", mask_phone(phone)), status: "pending".into(),
         authorized_by: Some(actor), authorized_at: Some(now_rfc3339()),
         risk_ack_version: Some("v1".into()), last_heartbeat_at: None,
-        last_message_at: None, error_code: None, config: serde_json::json!({}),
+        last_message_at: None, error_code: None,
+        config: proxy::config_with_proxy(serde_json::json!({}), proxy_cfg,
+            &state.config.jwt_secret),
         created_at: now_rfc3339() };
     put_typed(&*state.store, "sources", source.id, tenant_id, &source).await;
     let session = TgSession { id: session_id, tenant_id, source_id: source.id,
@@ -196,7 +206,8 @@ pub async fn create_session(state: &AppState, tenant_id: Uuid, actor: Uuid,
         state.tg_pending.lock().unwrap().insert(session.id, p);
     }
     pipeline::audit(state, tenant_id, Some(actor), "telegram.session_created",
-        serde_json::json!({"session_id": session.id, "phone_masked": session.phone_masked})).await;
+        serde_json::json!({"session_id": session.id, "phone_masked": session.phone_masked,
+            "proxy": proxy::view(&source.config)})).await;
     Ok(session)
 }
 
@@ -403,6 +414,44 @@ async fn verify_real(_state: &AppState, _session: &mut TgSession,
         "binary built without telegram-mtproto feature"))
 }
 
+/// Resolve a session's current proxy_url from its source config.
+/// Ok(None) = direct. Err = misconfiguration (non-socks5 / undecryptable
+/// password) that must surface instead of silently going direct.
+pub async fn session_proxy_url(state: &AppState, session: &TgSession)
+    -> Result<Option<String>, String>
+{
+    let src = get_typed::<Source>(&*state.store, "sources", session.source_id).await;
+    match src {
+        Some(src) => match proxy::from_config(&src.config, &state.config.jwt_secret)? {
+            Some(p) => Ok(Some(proxy::telegram_proxy_url(&p)?)),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Ask a live session to reconnect with its current proxy config (after
+/// a proxy edit). The update loop notices within its 30s idle tick,
+/// drops the client and reconnects; if no loop is running and the
+/// session is online in real mode, one is started. Returns a
+/// user-facing note. Mock sessions have no network to reconnect.
+pub fn request_reconnect(state: &AppState, session: &TgSession) -> String {
+    if session.driver != "grammers" {
+        return "代理配置已保存（mock 会话无真实网络连接，真实登录时按此代理连接）".into();
+    }
+    let running = state.tg_running.lock().unwrap().contains(&session.id);
+    if running {
+        state.tg_restart.lock().unwrap().insert(session.id);
+        "已请求重连：更新循环将在 30 秒内断开并按新代理重新连接".into()
+    } else if real_mode(state) && session.state == "online" {
+        #[cfg(feature = "telegram-mtproto")]
+        spawn_update_loop(state.clone(), session.clone(), None);
+        "已启动重连：按新代理重新连接 Telegram".into()
+    } else {
+        "代理配置已保存，下次连接（登录/服务重启恢复）时生效".into()
+    }
+}
+
 /// Start (once) the background read-only update loop for an online real
 /// session. Reconnects with backoff; stops when the session row is
 /// destroyed or Telegram says the authorization is gone.
@@ -428,10 +477,22 @@ pub fn spawn_update_loop(state: AppState, session: TgSession,
                 None => {
                     let path = session_file(&state, session.tenant_id, session.id);
                     ensure_session_parent(&path);
+                    // proxy is re-read from the source config on every
+                    // (re)connect, so edits + reconnect/restore apply it
+                    let proxy_url = match session_proxy_url(&state, &session).await {
+                        Ok(u) => u,
+                        Err(e) => {
+                            eprintln!("tg proxy config invalid session={} err={}",
+                                session.id, e);
+                            mark_proxy_error(&state, &session).await;
+                            break;
+                        }
+                    };
                     let cfg = mtproto::MtprotoConfig {
                         api_id: state.config.tg_api_id.unwrap_or(0),
                         api_hash: state.config.tg_api_hash.clone().unwrap_or_default(),
                         session_path: path.to_string_lossy().into_owned(),
+                        proxy_url,
                     };
                     match mtproto::connect(&cfg).await {
                         Ok(c) => match c.is_authorized().await {
@@ -465,7 +526,13 @@ pub fn spawn_update_loop(state: AppState, session: TgSession,
             match mtproto::run_update_loop(c, state.clone(), session.clone(),
                                            "main-worker", path).await
                 .map_err(|e| e.to_string()) {
-                Ok(()) => break, // destroyed
+                Ok(()) => {
+                    // destroyed, or reconnect requested (proxy change):
+                    // loop top re-checks the row and reconnects fresh
+                    let row: Option<TgSession> =
+                        get_typed(&*state.store, "tg_sessions", session.id).await;
+                    if row.map(|r| r.state == "destroyed").unwrap_or(true) { break; }
+                }
                 Err(e) => {
                     eprintln!("tg update loop ended session={} err={}", session.id, e);
                     tokio::time::sleep(
@@ -482,6 +549,15 @@ pub fn spawn_update_loop(state: AppState, session: TgSession,
             destroy_session_files(&state, &session);
         }
     });
+}
+
+#[cfg(feature = "telegram-mtproto")]
+async fn mark_proxy_error(state: &AppState, session: &TgSession) {
+    if let Some(mut src) = get_typed::<Source>(&*state.store, "sources", session.source_id).await {
+        src.status = "error".into();
+        src.error_code = Some("PROXY_INVALID".into());
+        put_typed(&*state.store, "sources", src.id, src.tenant_id, &src).await;
+    }
 }
 
 #[cfg(feature = "telegram-mtproto")]
@@ -739,6 +815,10 @@ pub mod mtproto {
         pub api_id: i32,
         pub api_hash: String,
         pub session_path: String,
+        /// socks5 proxy URL (with credentials) or None for direct.
+        /// grammers-client `proxy` feature; http/https proxies are
+        /// rejected before this point (PROXY_SCHEME_UNSUPPORTED).
+        pub proxy_url: Option<String>,
     }
 
     pub async fn connect(cfg: &MtprotoConfig) -> Result<Client, String> {
@@ -748,7 +828,10 @@ pub mod mtproto {
             session,
             api_id: cfg.api_id,
             api_hash: cfg.api_hash.clone(),
-            params: InitParams::default(),
+            params: InitParams {
+                proxy_url: cfg.proxy_url.clone(),
+                ..InitParams::default()
+            },
         }).await.map_err(|e| e.to_string())?;
         Ok(client)
     }
@@ -828,7 +911,10 @@ pub mod mtproto {
                     Ok(u) => u.map_err(|e| e.to_string())?,
                     Err(_) => {
                         // idle tick: heartbeat lease + session row, persist
-                        // MTProto state, stop if destroyed
+                        // MTProto state, stop if destroyed / reconnect asked
+                        if state.tg_restart.lock().unwrap().remove(&session.id) {
+                            return Ok(()); // caller reconnects with new proxy
+                        }
                         super::heartbeat_lease(&state, session.id, owner)?;
                         if let Some(mut s) = super::get_typed::<super::TgSession>(
                             &*state.store, "tg_sessions", session.id).await

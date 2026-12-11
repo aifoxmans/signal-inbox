@@ -496,3 +496,163 @@ async fn telegram_prod_unconfigured_refused_and_hash_redacted() {
     assert_eq!(v["tg_configured"], false);
     assert_eq!(v["tg_real_mode"], false);
 }
+
+/// Minimal SOCKS5 stub: optional user/pass auth, CONNECT always succeeds.
+/// Returns the port. Used to verify POST /api/proxy/test classification.
+async fn socks5_stub(expect_user: Option<&'static str>) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = match listener.accept().await { Ok(x) => x, Err(_) => break };
+            tokio::spawn(async move {
+                let mut head = [0u8; 2];
+                if sock.read_exact(&mut head).await.is_err() { return; }
+                let mut methods = vec![0u8; head[1] as usize];
+                if sock.read_exact(&mut methods).await.is_err() { return; }
+                if expect_user.is_some() {
+                    if sock.write_all(&[0x05, 0x02]).await.is_err() { return; }
+                    let mut ah = [0u8; 2];
+                    if sock.read_exact(&mut ah).await.is_err() { return; }
+                    let mut user = vec![0u8; ah[1] as usize];
+                    if sock.read_exact(&mut user).await.is_err() { return; }
+                    let mut plen = [0u8; 1];
+                    if sock.read_exact(&mut plen).await.is_err() { return; }
+                    let mut pass = vec![0u8; plen[0] as usize];
+                    if sock.read_exact(&mut pass).await.is_err() { return; }
+                    let ok = user == expect_user.unwrap().as_bytes() && pass == b"stub-pass";
+                    if sock.write_all(&[0x01, if ok { 0 } else { 1 }]).await.is_err() { return; }
+                    if !ok { return; }
+                } else if sock.write_all(&[0x05, 0x00]).await.is_err() { return; }
+                // CONNECT request: ver cmd rsv atyp ...
+                let mut req = [0u8; 4];
+                if sock.read_exact(&mut req).await.is_err() { return; }
+                match req[3] {
+                    0x03 => {
+                        let mut len = [0u8; 1];
+                        if sock.read_exact(&mut len).await.is_err() { return; }
+                        let mut rest = vec![0u8; len[0] as usize + 2];
+                        if sock.read_exact(&mut rest).await.is_err() { return; }
+                    }
+                    0x01 => { let mut rest = [0u8; 6];
+                        if sock.read_exact(&mut rest).await.is_err() { return; } }
+                    _ => return,
+                }
+                let _ = sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]).await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn proxy_config_masked_encrypted_editable_and_testable() {
+    let (app, _state) = test_app();
+    let token = register(&app, "proxy@test.com").await;
+    let proxy = json!({"scheme": "socks5", "host": "proxy.example.com", "port": 1080,
+                       "username": "alice", "password": "super-secret-pw"});
+
+    // QQ create with proxy: masked view, password nowhere in response
+    let (s, v) = call(&app, "POST", "/api/qq/instances", Some(&token),
+        Some(json!({"name": "QQ代理号", "proxy": proxy}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["proxy"]["host"], "proxy.example.com");
+    assert_eq!(v["proxy"]["has_password"], true);
+    assert!(!v.to_string().contains("super-secret-pw"));
+    assert!(!v.to_string().contains("password_enc"));
+    let qq_source = v["source_id"].as_str().unwrap().to_string();
+
+    // TG: http proxy rejected explicitly; socks5 accepted + masked
+    let (s, v) = call(&app, "POST", "/api/telegram/sessions", Some(&token),
+        Some(json!({"phone": "+8613900000000", "risk_ack": true,
+            "proxy": {"scheme": "http", "host": "1.2.3.4", "port": 8080}}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{}", v);
+    assert_eq!(v["error"]["code"], "PROXY_SCHEME_UNSUPPORTED");
+    let (s, v) = call(&app, "POST", "/api/telegram/sessions", Some(&token),
+        Some(json!({"phone": "+8613900000000", "risk_ack": true, "proxy": proxy}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["proxy"]["scheme"], "socks5");
+    let (_, list) = call(&app, "GET", "/api/telegram/sessions", Some(&token), None).await;
+    assert_eq!(list[0]["proxy"]["username"], "alice");
+    assert!(!list.to_string().contains("super-secret-pw"));
+
+    // Discord / Reddit / generic source with proxy; manual rejected
+    let (s, v) = call(&app, "POST", "/api/discord/connect", Some(&token),
+        Some(json!({"guild_id": "g1", "proxy": {"scheme": "http",
+            "host": "proxy.example.com", "port": 8080}}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["proxy"]["scheme"], "http");
+    let (s, v) = call(&app, "POST", "/api/reddit/connect", Some(&token),
+        Some(json!({"subreddit": "crossborder", "proxy": proxy}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["proxy"]["has_password"], true);
+    let (s, v) = call(&app, "POST", "/api/sources", Some(&token),
+        Some(json!({"kind": "manual", "name": "手动", "proxy": proxy}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{}", v);
+    assert_eq!(v["error"]["code"], "PROXY_NOT_APPLICABLE");
+    let (s, v) = call(&app, "POST", "/api/sources", Some(&token),
+        Some(json!({"kind": "qq", "name": "坏代理", "risk_ack": true,
+            "proxy": {"scheme": "socks5", "host": "169.254.169.254", "port": 1080}}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{}", v);
+    assert_eq!(v["error"]["code"], "PROXY_HOST_BLOCKED");
+
+    // edit with keep_password, then clear
+    let (s, v) = call(&app, "PUT", &format!("/api/sources/{}/proxy", qq_source),
+        Some(&token), Some(json!({"proxy": {"scheme": "socks5",
+            "host": "other.example.com", "port": 2080, "username": "alice",
+            "keep_password": true}}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["proxy"]["host"], "other.example.com");
+    assert_eq!(v["proxy"]["has_password"], true);
+    assert_eq!(v["needs_reconnect"], true);
+    let (s, v) = call(&app, "PUT", &format!("/api/sources/{}/proxy", qq_source),
+        Some(&token), Some(json!({"proxy": null}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert!(v["proxy"].is_null());
+
+    // audit + export never contain the password
+    let (_, audit) = call(&app, "GET", "/api/audit-logs", Some(&token), None).await;
+    assert!(!audit.to_string().contains("super-secret-pw"));
+    assert!(audit.as_array().unwrap().iter()
+        .any(|l| l["action"] == "source.proxy_updated"));
+    let (_, export) = call(&app, "GET", "/api/export", Some(&token), None).await;
+    assert!(!export.to_string().contains("super-secret-pw"));
+    assert!(!export.to_string().contains("password_enc"));
+
+    // proxy test: metadata blocked, refused classified, stub socks5 ok/auth
+    let (s, v) = call(&app, "POST", "/api/proxy/test", Some(&token),
+        Some(json!({"proxy": {"scheme": "socks5", "host": "169.254.169.254",
+            "port": 1080}}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{}", v); // blocked at validation
+    let port = socks5_stub(Some("bob")).await;
+    let (s, v) = call(&app, "POST", "/api/proxy/test", Some(&token),
+        Some(json!({"proxy": {"scheme": "socks5", "host": "127.0.0.1", "port": port,
+            "username": "bob", "password": "stub-pass"}}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["ok"], true, "{}", v);
+    assert_eq!(v["category"], "ok");
+    let (_, v) = call(&app, "POST", "/api/proxy/test", Some(&token),
+        Some(json!({"proxy": {"scheme": "socks5", "host": "127.0.0.1", "port": port,
+            "username": "bob", "password": "wrong"}}))).await;
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["category"], "auth_failed");
+    assert!(!v.to_string().contains("wrong"));
+    // closed port -> connection_refused
+    let dead = socks5_stub(None).await; // bound port, then use port+? use a fresh bind-drop
+    let _ = dead;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = listener.local_addr().unwrap().port();
+    drop(listener);
+    let (_, v) = call(&app, "POST", "/api/proxy/test", Some(&token),
+        Some(json!({"proxy": {"scheme": "socks5", "host": "127.0.0.1",
+            "port": closed}}))).await;
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["category"], "connection_refused", "{}", v);
+
+    // reconnect endpoint: qq source (mock driver) + tg source notes
+    let (s, v) = call(&app, "POST", &format!("/api/sources/{}/reconnect", qq_source),
+        Some(&token), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{}", v);
+    assert_eq!(v["kind"], "qq");
+}

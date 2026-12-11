@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { api, fmtTime, showError, toast } from '../api';
 import { Badge, ConnBadge, Empty, ErrorBox, Loading, PageHead, PlatformBadge, Switch, useLoad } from '../components/ui';
+import { emptyProxy, PROXY_NOTE, ProxyBadge, ProxyEditor, ProxyFields, proxyPayload, ProxyForm } from '../components/ProxyFields';
 
 const KIND_TIER: Record<string, number> = { discord: 1, reddit: 1, manual: 1, qq: 2, telegram: 2 };
 const RISK_TEXT = 'Tier 2 数据源通过个人账号会话接入（QQ / Telegram），存在违反平台服务条款、账号被限制或封禁的风险。系统仅只读监听你显式启用的白名单群，不自动发送消息、不抓取成员名单。请确认你已获得群内监听的授权，并知晓账号风险由你自行承担。';
@@ -10,6 +11,7 @@ export default function Sources() {
   const [kind, setKind] = useState('qq'); const [name, setName] = useState('');
   const [riskAck, setRiskAck] = useState(false); const [busy, setBusy] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [proxy, setProxy] = useState<ProxyForm>(emptyProxy());
   const tier = KIND_TIER[kind];
 
   const create = async () => {
@@ -17,8 +19,9 @@ export default function Sources() {
     if (tier === 2 && !riskAck) return toast('Tier 2 数据源必须勾选风险确认', 'err');
     setBusy(true);
     try {
-      await api.post('/api/sources', { kind, name: name.trim(), risk_ack: riskAck });
-      toast('数据源已创建', 'ok'); setName(''); setRiskAck(false); reload();
+      const p = kind === 'manual' ? undefined : proxyPayload(proxy);
+      await api.post('/api/sources', { kind, name: name.trim(), risk_ack: riskAck, ...(p ? { proxy: p } : {}) });
+      toast('数据源已创建', 'ok'); setName(''); setRiskAck(false); setProxy(emptyProxy()); reload();
     } catch (e) { showError(e); } finally { setBusy(false); }
   };
 
@@ -39,6 +42,9 @@ export default function Sources() {
             <input placeholder="如：QQ 主号 / 行业群监听" value={name} onChange={e => setName(e.target.value)} /></div>
           <button className="btn primary" disabled={busy} onClick={create}>{busy ? '创建中…' : '创建'}</button>
         </div>
+        {kind === 'manual'
+          ? <div className="small muted mt">{PROXY_NOTE.manual}</div>
+          : <ProxyFields value={proxy} onChange={setProxy} kind={kind} />}
         {tier === 2 && <div className="alert warn mt" style={{ marginBottom: 0 }}>
           <div style={{ marginBottom: 8 }}>{RISK_TEXT}</div>
           <label className="check-line"><input type="checkbox" checked={riskAck} onChange={e => setRiskAck(e.target.checked)} />
@@ -51,7 +57,7 @@ export default function Sources() {
         : error ? <div className="card"><ErrorBox msg={error} onRetry={reload} /></div>
         : !data?.length ? <div className="card"><Empty text="暂无数据源" hint="在上方新增，或到 QQ 实例 / Telegram 页直接创建会话" /></div>
         : <div className="table-wrap"><table>
-            <thead><tr><th>名称</th><th>平台</th><th>Tier</th><th>状态</th><th>授权</th><th>最近心跳</th><th>操作</th></tr></thead>
+            <thead><tr><th>名称</th><th>平台</th><th>Tier</th><th>状态</th><th>代理</th><th>授权</th><th>最近心跳</th><th>操作</th></tr></thead>
             <tbody>{data.map(s => (
               <React.Fragment key={s.id}>
                 <tr>
@@ -59,6 +65,7 @@ export default function Sources() {
                   <td><PlatformBadge p={s.kind} /></td>
                   <td><Badge tone={s.tier === 2 ? 'orange' : 'green'}>Tier {s.tier}</Badge></td>
                   <td><ConnBadge s={s.status} /></td>
+                  <td><ProxyBadge proxy={s.proxy} /></td>
                   <td className="small">{s.authorized_by || '—'}<div className="muted">{fmtTime(s.authorized_at)}</div></td>
                   <td className="small">{fmtTime(s.last_heartbeat_at)}</td>
                   <td><div className="btn-row">
@@ -69,7 +76,9 @@ export default function Sources() {
                     }}>删除</button>
                   </div></td>
                 </tr>
-                {openId === s.id && <tr><td colSpan={7} style={{ background: '#f8fafc' }}><Communities sourceId={s.id} /></td></tr>}
+                {openId === s.id && <tr><td colSpan={8} style={{ background: '#f8fafc' }}>
+                  <ProxyEditor sourceId={s.id} kind={s.kind} proxy={s.proxy} onChanged={reload} />
+                  <Communities sourceId={s.id} /></td></tr>}
               </React.Fragment>
             ))}</tbody>
           </table></div>}
