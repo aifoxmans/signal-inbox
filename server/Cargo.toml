@@ -18,7 +18,7 @@ default = []
 postgres = ["dep:sqlx"]
 # Telegram MTProto adapter (grammers). Off by default; the mock driver is
 # used unless this is enabled AND a real session is configured.
-telegram-mtproto = ["dep:grammers-client", "dep:grammers-mtsender"]
+telegram-mtproto = ["dep:grammers-client", "dep:grammers-mtsender", "dep:grammers-crypto"]
 
 [dependencies]
 axum = { version = "0.7", features = ["ws", "macros"] }
@@ -43,6 +43,9 @@ grammers-client = { version = "0.7", optional = true, features = ["proxy"] }
 # Same version as grammers-client's transitive dep; needed because
 # grammers-client does not re-export AuthorizationError.
 grammers-mtsender = { version = "0.7", optional = true }
+# Direct dep only to lock the SRP calculation against a
+# cross-validated test vector (see telegram.rs tests).
+grammers-crypto = { version = "0.7", optional = true }
 
 [dev-dependencies]
 tokio-tungstenite = "0.21"

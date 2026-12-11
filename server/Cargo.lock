@@ -2098,6 +2098,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "grammers-client",
+ "grammers-crypto",
  "grammers-mtsender",
  "hmac",
  "reqwest",

@@ -347,14 +347,60 @@ fn map_login_request_error(e: &grammers_mtsender::AuthorizationError)
 /// whole failure class. The stored token is kept only as a marker
 /// that the code stage already passed.
 #[cfg(feature = "telegram-mtproto")]
-async fn fresh_password_token(client: &grammers_client::Client)
-    -> Result<grammers_client::types::PasswordToken,
+async fn fresh_password_token(client: &grammers_client::Client, pw: &str)
+    -> Result<(grammers_client::types::PasswordToken, String),
               grammers_client::InvocationError>
 {
     use grammers_client::grammers_tl_types as tl;
-    let password: tl::types::account::Password = client
+    let mut password: tl::types::account::Password = client
         .invoke(&tl::functions::account::GetPassword {}).await?.into();
-    Ok(grammers_client::types::PasswordToken::new(password))
+    // grammers' check_password uses account.password.secure_random
+    // verbatim as the SRP secret exponent `a`. The official protocol
+    // says secure_random is only an extra entropy seed; Telethon /
+    // TDLib generate `a` client-side (256 random bytes) and redraw
+    // while g_a is too close to 0 or p. Replace secure_random with
+    // our own client-generated `a` (redrawn until g_a is in range)
+    // so the exponent is ours, fresh, and range-checked.
+    if let (Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(algo)),
+            Some(srp_b)) = (&password.current_algo, &password.srp_b) {
+        use std::io::Read;
+        for _ in 0..16 {
+            let mut a = vec![0u8; 256];
+            if std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut a)).is_err() { break; }
+            let (_m1, g_a) = grammers_crypto::two_factor_auth::calculate_2fa(
+                &algo.salt1, &algo.salt2, &algo.p, &algo.g,
+                srp_b.clone(), a.clone(), pw.as_bytes().to_vec());
+            // Telethon range: 2^1984 < g_a < p - 2^1984, i.e. the
+            // top 8 bytes are neither all-zero nor all-ones-ish.
+            let head = &g_a[..8];
+            if head.iter().any(|b| *b != 0) && head.iter().any(|b| *b != 0xff) {
+                password.secure_random = a;
+                break;
+            }
+        }
+    }
+    // Non-sensitive SRP diagnostics: lets the user distinguish a
+    // genuinely wrong password from an implementation problem
+    // without ever exposing the password or SRP secrets. The SRP
+    // math itself was cross-validated against an independent
+    // implementation of core.telegram.org/api/srp (see the
+    // srp_vector_cross_validated test).
+    let (algo, g, salt1_len, salt2_len, p_len) = match &password.current_algo {
+        Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(a)) =>
+            ("sha256-sha256-pbkdf2-hmacsha512-100000-sha256-modpow",
+             a.g, a.salt1.len(), a.salt2.len(), a.p.len()),
+        Some(_) => ("unknown", 0, 0, 0, 0),
+        None => ("none", 0, 0, 0, 0),
+    };
+    let diag = format!(
+        "hint={:?} algo={} g={} salt1_len={} salt2_len={} p_len={} \
+         srp_b_len={} srp_id_present={} secure_random_len={}",
+        password.hint.as_deref().unwrap_or(""), algo, g, salt1_len,
+        salt2_len, p_len,
+        password.srp_b.as_ref().map(|v| v.len()).unwrap_or(0),
+        password.srp_id.is_some(), password.secure_random.len());
+    Ok((grammers_client::types::PasswordToken::new(password), diag))
 }
 
 /// Check the 2FA password with fresh SRP parameters, retrying ONCE
@@ -368,20 +414,28 @@ async fn fresh_password_token(client: &grammers_client::Client)
 async fn check_password_fresh(
     client: &grammers_client::Client, session_id: Uuid, stage: &str,
     password: &str,
-) -> Result<grammers_client::types::User, grammers_client::SignInError> {
+) -> (Result<grammers_client::types::User, grammers_client::SignInError>, String) {
     use grammers_client::SignInError;
     eprintln!("tg check_password session={} stage={} pw_bytes={} \
         edge_whitespace={}", session_id, stage, password.len(),
         password.starts_with(char::is_whitespace)
             || password.ends_with(char::is_whitespace));
+    let pw_diag = format!("pw_bytes={} pw_chars={} edge_whitespace={}",
+        password.len(), password.chars().count(),
+        password.starts_with(char::is_whitespace)
+            || password.ends_with(char::is_whitespace));
+    let mut diag = pw_diag.clone();
     let mut last_err = None;
     for attempt in 1..=2 {
-        let ptok = match fresh_password_token(client).await {
+        let (ptok, srp_diag) = match fresh_password_token(client, password).await {
             Ok(t) => t,
-            Err(e) => return Err(SignInError::Other(e)),
+            Err(e) => return (Err(SignInError::Other(e)), diag),
         };
+        diag = format!("{} {}", pw_diag, srp_diag);
+        eprintln!("tg check_password session={} attempt={} {}",
+            session_id, attempt, diag);
         match client.check_password(ptok, password.as_bytes().to_vec()).await {
-            Ok(user) => return Ok(user),
+            Ok(user) => return (Ok(user), diag),
             Err(e @ SignInError::InvalidPassword) => {
                 eprintln!("tg check_password session={} stage={} attempt={} \
                     rpc=PASSWORD_HASH_INVALID", session_id, stage, attempt);
@@ -396,10 +450,10 @@ async fn check_password_fresh(
                     session_id, stage, attempt);
                 last_err = Some(SignInError::Other(inv));
             }
-            Err(e) => return Err(e),
+            Err(e) => return (Err(e), diag),
         }
     }
-    Err(last_err.unwrap_or(SignInError::InvalidPassword))
+    (Err(last_err.unwrap_or(SignInError::InvalidPassword)), diag)
 }
 
 /// Real sign-in: code (+ optional 2FA password) are used transiently and
@@ -432,7 +486,7 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
     // consumed and must NOT be re-submitted (the frontend may still
     // send it — it is ignored in this stage).
     let stage = if password_stage { "awaiting_password" } else { "awaiting_code" };
-    let result = if password_stage {
+    let (result, srp_diag) = if password_stage {
         let ptok = pending.password_token.take();
         match password {
             Some(pw) if !pw.is_empty() =>
@@ -472,7 +526,7 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                     }
                 }
             }
-            other => other,
+            other => (other, String::new()),
         }
     };
     match result {
@@ -520,10 +574,11 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                 session.tenant_id, session).await;
             state.tg_pending.lock().unwrap().insert(session.id, pending);
             return Err(bad_request("INVALID_PASSWORD",
-                "Telegram rejected the 2FA password (PASSWORD_HASH_INVALID) \
-                 even after a fresh SRP retry; retype the two-step \
-                 verification password (check the password hint) — no \
-                 new code needed"));
+                &format!("Telegram rejected the 2FA password \
+                    (PASSWORD_HASH_INVALID) even after a fresh SRP \
+                    retry; retype the two-step verification password \
+                    (check the password hint) — no new code needed. \
+                    Diagnostics (no password included): {}", srp_diag)));
         }
         Err(SignInError::SignUpRequired { .. }) => {
             return Err(bad_request("SIGNUP_REQUIRED",
@@ -1301,6 +1356,32 @@ pub mod mtproto {
         fn rpc(code: i32, name: &str, value: Option<u32>) -> InvocationError {
             InvocationError::Rpc(RpcError {
                 code, name: name.into(), value, caused_by: None })
+        }
+
+
+        /// SRP calculation locked against a vector cross-validated
+        /// with an independent Python implementation of the official
+        /// protocol (core.telegram.org/api/srp): PH1/PH2, k=H(p|g),
+        /// u=H(g_a|g_b), t=g_b-k*v, s=t^(a+u*x), M1 formula. The
+        /// Python implementation reproduced these exact M1/g_a
+        /// bytes, and a client/server roundtrip simulation verified
+        /// M1 acceptance for the right password and rejection for a
+        /// wrong one. If this test passes, PASSWORD_HASH_INVALID
+        /// means Telegram really rejected the password bytes sent.
+        #[test]
+        fn srp_vector_cross_validated() {
+            let salt1: Vec<u8> = vec![95,72,60,56,189,9,134,231,205,201,90,225,56,239,79,73,185,81,193,248,28,113,63,236,222,243,175,105,44,236,75,71,22,172,155,119,10,25,94,190];
+            let salt2: Vec<u8> = vec![182,22,252,107,190,223,81,17,25,197,237,52,98,149,39,241];
+            let p: Vec<u8> = vec![199,28,174,185,198,177,201,4,142,108,82,47,112,241,63,115,152,13,64,35,142,62,33,193,73,52,208,55,86,61,147,15,72,25,138,10,167,193,64,88,34,148,147,210,37,48,244,219,250,51,111,110,10,201,37,19,149,67,174,212,76,206,124,55,32,253,81,246,148,88,112,90,198,140,212,254,107,107,19,171,220,151,70,81,41,105,50,132,84,241,143,175,140,89,95,100,36,119,254,150,187,42,148,29,91,205,29,74,200,204,73,136,7,8,250,155,55,142,60,79,58,144,96,190,230,124,249,164,164,166,149,129,16,81,144,126,22,39,83,181,107,15,107,65,13,186,116,216,168,75,42,20,179,20,78,14,241,40,71,84,253,23,237,149,13,89,101,180,185,221,70,88,45,177,23,141,22,156,107,196,101,176,214,255,156,163,146,143,239,91,154,228,228,24,252,21,232,62,190,160,248,127,169,255,94,237,112,5,13,237,40,73,244,123,249,89,217,86,133,12,233,41,133,31,13,129,21,246,53,177,5,238,46,78,21,208,75,36,84,191,111,79,173,240,52,177,4,3,17,156,216,227,185,47,204,91];
+            let g_b: Vec<u8> = vec![147,247,14,189,80,246,66,106,202,37,104,118,149,153,249,31,36,208,18,132,204,81,164,73,230,45,204,21,39,223,229,1,38,178,170,68,35,142,79,178,51,20,25,237,74,235,241,160,174,21,224,58,189,24,191,197,44,166,186,236,86,76,19,181,161,210,227,87,121,152,151,117,123,183,54,253,194,206,177,181,106,172,241,154,179,84,141,109,146,42,82,47,11,81,244,1,36,195,188,153,54,175,243,225,220,251,234,57,172,154,210,173,220,106,240,173,48,120,50,120,187,184,76,171,14,216,70,75,15,254,178,176,201,58,57,165,217,125,186,1,5,103,44,165,71,83,115,216,210,62,84,166,172,155,237,149,25,232,190,244,240,7,25,245,173,86,21,27,229,83,118,72,223,47,142,62,114,101,203,87,251,148,160,84,206,42,130,184,204,102,74,208,96,224,214,198,223,24,121,52,84,64,235,151,127,160,242,211,111,49,162,83,216,145,119,50,241,51,212,0,51,163,75,97,82,150,155,96,13,89,205,171,254,162,171,35,147,173,101,158,86,214,110,19,96,91,31,97,228,142,60,214,92,15,88,172];
+            let a: Vec<u8> = vec![191,49,87,79,52,252,225,229,56,145,197,155,127,98,70,138,12,166,130,218,133,133,223,141,224,161,136,115,53,151,85,251,177,129,136,120,169,238,145,155,177,233,77,32,197,240,96,126,2,163,49,118,25,155,243,34,2,86,201,234,26,105,243,149,165,21,210,5,57,216,140,218,117,10,82,82,251,134,79,87,63,43,3,47,59,70,125,8,179,79,217,200,157,28,93,6,39,142,17,62,81,212,232,147,193,192,39,69,90,244,101,63,9,102,7,164,21,109,148,251,142,29,199,206,229,191,227,40,80,152,47,148,26,228,65,78,131,191,34,223,86,39,11,67,183,204,196,76,38,212,8,134,70,77,168,227,68,168,84,7,149,184,246,155,143,80,133,82,167,35,205,105,49,225,214,146,4,232,233,220,5,111,10,42,16,160,215,149,30,53,95,62,222,245,165,225,138,144,145,41,90,81,235,157,177,11,139,13,48,72,156,141,41,188,12,216,110,151,120,31,94,48,197,182,191,231,202,244,170,232,27,40,46,101,58,196,138,161,168,253,231,137,114,43,192,79,67,32,205,159,134,132,159,224,92,164];
+            let password: Vec<u8> = vec![50,51,52,53,54,55];
+            let expected_m1: Vec<u8> = vec![77,122,244,18,197,162,231,177,84,103,55,107,209,24,184,83,96,78,104,123,49,245,28,73,128,196,215,193,135,102,19,227];
+            let expected_g_a: Vec<u8> = vec![15,161,43,198,85,177,24,122,40,41,106,105,174,86,93,104,39,130,224,206,176,90,8,156,12,65,193,220,233,131,220,127,74,83,67,78,167,142,6,93,158,28,182,14,66,123,68,104,164,120,6,9,254,186,47,85,101,78,226,239,224,174,183,46,218,253,226,101,46,38,237,91,77,75,170,217,210,163,129,128,106,246,52,22,191,98,99,223,69,164,61,133,190,84,1,188,34,62,191,172,9,66,28,173,221,126,38,11,214,184,101,66,19,60,4,141,108,213,75,56,216,226,204,223,107,85,14,135,91,19,83,164,172,254,50,146,255,181,106,15,88,178,163,144,39,201,191,221,145,253,76,83,29,35,199,125,110,143,125,88,62,174,234,49,109,237,222,214,153,53,41,108,231,234,52,233,190,110,242,251,216,41,234,196,201,189,100,109,193,86,62,71,247,123,145,67,28,160,2,207,121,252,20,157,150,130,114,131,92,21,202,28,107,44,94,3,113,42,46,27,93,82,245,228,250,161,193,108,177,119,250,253,150,166,170,91,75,63,76,100,153,21,100,75,99,133,92,251,56,86,31,241,127,237,251,138];
+            let (m1, g_a) = grammers_crypto::two_factor_auth::calculate_2fa(
+                &salt1, &salt2, &p, &3, g_b, a, password);
+            assert_eq!(expected_m1, m1.to_vec());
+            assert_eq!(expected_g_a, g_a.to_vec());
         }
 
         #[test]

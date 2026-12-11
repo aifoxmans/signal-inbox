@@ -119,7 +119,7 @@ function ChannelDrawer({ c, onClose, reload }: { c: any; onClose: () => void; re
 }
 
 function TgVerify({ c, reload }: { c: any; reload: () => void }) {
-  const [code, setCode] = useState(''); const [password, setPassword] = useState(''); const [busy, setBusy] = useState(false);
+  const [code, setCode] = useState(''); const [password, setPassword] = useState(''); const [busy, setBusy] = useState(false); const [showPw, setShowPw] = useState(false);
   if (!['awaiting_code', 'awaiting_password'].includes(c.raw_state)) return null;
   return (
     <div className="section"><h4>验证码登录</h4>
@@ -130,14 +130,15 @@ function TgVerify({ c, reload }: { c: any; reload: () => void }) {
         {c.raw_state !== 'awaiting_password' &&
           <div className="field"><label>验证码</label><input name="si-channels-1" autoComplete="one-time-code" value={code} onChange={e => setCode(e.target.value)} /></div>}
         <div className="field wide"><label>{c.raw_state === 'awaiting_password' ? '2FA 密码' : '2FA 密码（可选）'}</label>
-          <input type="password" autoComplete="new-password" name="si-tg-2fa" data-lpignore="true" data-1p-ignore="true" value={password} onChange={e => setPassword(e.target.value)} /></div>
+          <input type={showPw ? "text" : "password"} autoComplete="new-password" name="si-tg-2fa" data-lpignore="true" data-1p-ignore="true" value={password} onChange={e => setPassword(e.target.value)} />
+          <button type="button" className="btn small" onClick={() => setShowPw(!showPw)}>{showPw ? '隐藏' : '显示'}密码（{password.length} 字符）</button></div>
         <button className="btn primary" disabled={busy || (c.raw_state === 'awaiting_password' ? !password : !code.trim())} onClick={async () => {
           setBusy(true);
           try {
             const r = await api.post(`/api/telegram/sessions/${c.channel_id}/verify`,
               { code: c.raw_state === 'awaiting_password' ? '' : code.trim(), ...(password ? { password } : {}) });
             toast(r.state === 'awaiting_password' ? '请填写 2FA 密码' : 'Telegram 会话已上线', 'ok'); reload();
-          } catch (e) { showError(e); } finally { setBusy(false); }
+          } catch (e) { showError(e); reload(); } finally { setBusy(false); }
         }}>{busy ? '验证中…' : '验证并上线'}</button>
       </div>
     </div>
