@@ -10,13 +10,21 @@ on:
         description: "Deploy an already-mirrored TCR image by full commit SHA; leave empty to build"
         required: false
         type: string
+      mirror_napcat_only:
+        description: "Only (re-)mirror the pinned NapCat image to TCR; skip build and deploy"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   packages: write
 
 concurrency:
-  group: production-docker
+  # mirror_napcat_only runs get their own group so a manual NapCat
+  # re-mirror never cancels an in-flight production deploy (and vice
+  # versa). Push events have no inputs, so they share the base group.
+  group: production-docker-${{ inputs.mirror_napcat_only }}
   cancel-in-progress: true
 
 env:
@@ -38,6 +46,7 @@ env:
 jobs:
   build-and-deploy:
     name: Build, Push, and Deploy
+    if: ${{ inputs.mirror_napcat_only != true }}
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 60
@@ -116,39 +125,12 @@ jobs:
           timeout 40m docker push "${TCR_IMAGE}:${APP_TAG_PREFIX}-${{ github.sha }}"
           timeout 40m docker push "${TCR_IMAGE}:${APP_TAG_PREFIX}-latest"
 
-      # Mirror the pinned NapCat image -> TCR: the production server
-      # (mainland) cannot pull Docker Hub, and upstream deleted its
-      # Docker Hub repo entirely (pull access denied, run #6). The
-      # runner downloads the archive release's image tar, verifies the
-      # pinned sha256, `docker load`s it and pushes to TCR; the deploy
-      # step pre-pulls from TCR and re-tags to the local name
-      # mlikiowa/napcat-docker:<version>, so the in-container docker
-      # CLI (no TCR credentials) hits the local image.
-      - name: Mirror NapCat image to TCR
-        if: ${{ inputs.deploy_existing_sha == '' }}
-        shell: bash
-        env:
-          TCR_IMAGE: ${{ secrets.TCR_REGISTRY }}/${{ secrets.TCR_NAMESPACE }}/${{ secrets.TCR_REPOSITORY }}
-        run: |
-          set -euo pipefail
-          TARGET="${TCR_IMAGE}:${APP_TAG_PREFIX}-napcat-${NAPCAT_VERSION}"
-          if docker pull "$TARGET" >/dev/null 2>&1; then
-            echo "NapCat ${NAPCAT_VERSION} already in TCR, skipping mirror"
-            exit 0
-          fi
-          TAR="napcat-docker-${NAPCAT_VERSION}-amd64.tar"
-          curl -fL --retry 3 -o "$TAR" \
-            "https://github.com/${NAPCAT_ARCHIVE_REPO}/releases/download/${NAPCAT_VERSION}/${TAR}"
-          echo "${NAPCAT_TAR_SHA256}  ${TAR}" | sha256sum -c -
-          LOADED="$(docker load -i "$TAR" | sed -n 's/^Loaded image: //p' | head -1)"
-          rm -f "$TAR"
-          if [ -z "$LOADED" ]; then
-            echo "docker load did not report an image name" >&2
-            exit 1
-          fi
-          echo "Loaded NapCat image: $LOADED"
-          docker tag "$LOADED" "$TARGET"
-          timeout 40m docker push "$TARGET"
+      # NOTE: the NapCat image mirror is a separate parallel job
+      # (mirror-napcat below), deliberately NOT a step here: its
+      # 612MB TCR push timed out at 40m in run #8 and skipped the
+      # whole deploy even though the app image was already in TCR.
+      # The deploy step's server-side NapCat pre-pull is warn-only,
+      # so the main service deploys regardless of mirror state.
 
       - name: Configure SSH
         shell: bash
@@ -274,3 +256,92 @@ jobs:
             -o ServerAliveCountMax=4 \
             "$DEPLOY_USER@$DEPLOY_HOST" \
             'IFS= read -r deploy_path && IFS= read -r image_registry && IFS= read -r image_namespace && IFS= read -r image_name && IFS= read -r image_tag && IFS= read -r napcat_version && IFS= read -r tcr_user && IFS= read -r tcr_password && printf "%s" "$tcr_password" | docker login "$image_registry" -u "$tcr_user" --password-stdin >/dev/null && exec sh -s -- "$deploy_path" "$image_registry" "$image_namespace" "$image_name" "$image_tag" "$napcat_version"'
+
+  # Mirror the pinned NapCat image -> TCR, decoupled from deployment:
+  # the production server (mainland) cannot pull Docker Hub, and
+  # upstream deleted its Docker Hub repo entirely (run #6). The
+  # runner downloads the archive release's image tar, verifies the
+  # pinned sha256, `docker load`s it and pushes to TCR; the deploy
+  # step pre-pulls from TCR and re-tags to the local name
+  # mlikiowa/napcat-docker:<version>, so the in-container docker CLI
+  # (no TCR credentials) hits the local image.
+  #
+  # This is a parallel job with no `needs`: a slow/failed NapCat push
+  # (run #8: 40m timeout, layers Unavailable) must never block the
+  # main service deploy. Re-run manually any time via
+  # workflow_dispatch with mirror_napcat_only=true; already-uploaded
+  # layers are reused by docker push, so retries resume instead of
+  # restarting the 612MB upload from zero.
+  mirror-napcat:
+    name: Mirror NapCat image to TCR
+    if: ${{ inputs.mirror_napcat_only == true || inputs.deploy_existing_sha == '' }}
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 200
+
+    steps:
+      - name: Configure Tencent registry authentication
+        shell: bash
+        env:
+          TCR_REGISTRY: ${{ secrets.TCR_REGISTRY }}
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+
+          config_path = Path.home() / ".docker" / "config.json"
+          config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+          config = json.loads(config_path.read_text()) if config_path.exists() else {}
+          credential = f"{os.environ['TCR_USERNAME']}:{os.environ['TCR_PASSWORD']}"
+          encoded = base64.b64encode(credential.encode()).decode()
+          config.setdefault("auths", {})[os.environ["TCR_REGISTRY"]] = {"auth": encoded}
+          temp_path = config_path.with_suffix(".json.tmp")
+          temp_path.write_text(json.dumps(config), encoding="utf-8")
+          temp_path.chmod(0o600)
+          temp_path.replace(config_path)
+          PY
+
+      - name: Mirror NapCat image to TCR
+        shell: bash
+        timeout-minutes: 190
+        env:
+          TCR_IMAGE: ${{ secrets.TCR_REGISTRY }}/${{ secrets.TCR_NAMESPACE }}/${{ secrets.TCR_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          TARGET="${TCR_IMAGE}:${APP_TAG_PREFIX}-napcat-${NAPCAT_VERSION}"
+          # manifest inspect checks existence without pulling 612MB.
+          if docker manifest inspect "$TARGET" >/dev/null 2>&1; then
+            echo "NapCat ${NAPCAT_VERSION} already in TCR, skipping mirror"
+            exit 0
+          fi
+          TAR="napcat-docker-${NAPCAT_VERSION}-amd64.tar"
+          curl -fL --retry 3 -o "$TAR" \
+            "https://github.com/${NAPCAT_ARCHIVE_REPO}/releases/download/${NAPCAT_VERSION}/${TAR}"
+          echo "${NAPCAT_TAR_SHA256}  ${TAR}" | sha256sum -c -
+          LOADED="$(docker load -i "$TAR" | sed -n 's/^Loaded image: //p' | head -1)"
+          rm -f "$TAR"
+          if [ -z "$LOADED" ]; then
+            echo "docker load did not report an image name" >&2
+            exit 1
+          fi
+          echo "Loaded NapCat image: $LOADED"
+          docker tag "$LOADED" "$TARGET"
+          # TCR pushes of this image are slow and layers go Unavailable
+          # mid-push (run #8). Retry: docker push reuses layers already
+          # uploaded, so each attempt resumes where the last stopped.
+          for attempt in 1 2 3; do
+            echo "Pushing $TARGET (attempt ${attempt}/3)"
+            if timeout 55m docker push "$TARGET"; then
+              echo "NapCat ${NAPCAT_VERSION} mirrored to TCR"
+              exit 0
+            fi
+            echo "Push attempt ${attempt} failed/timed out; uploaded layers will be reused on retry" >&2
+            sleep 30
+          done
+          echo "NapCat mirror failed after 3 attempts; main deploy is unaffected. Re-run with mirror_napcat_only=true to resume." >&2
+          exit 1
