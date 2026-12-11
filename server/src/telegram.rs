@@ -282,31 +282,25 @@ fn password_required_action(password: Option<&str>) -> PasswordRequiredAction {
     }
 }
 
-/// Which SRP parameters a check_password attempt starts with. The
-/// ORIGINAL token handed back by sign_in (SESSION_PASSWORD_NEEDED ->
-/// grammers internally calls account.getPassword once) is always
-/// tried first, exactly like Telethon: parameters re-fetched by us
-/// in the unauthenticated state may not be bound to the sign_in
-/// session, and our earlier fresh-first path (plus replacing
-/// secure_random) rejected a password the official app accepts.
-/// Fresh parameters are only a fallback: SRP_ID_INVALID on the
-/// original token, or a retry after the original srp_id was spent.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum PasswordCheckPath { Original, Fresh }
-impl PasswordCheckPath {
-    fn as_str(&self) -> &'static str {
-        match self { Self::Original => "original", Self::Fresh => "fresh" }
-    }
-}
-fn initial_password_check_path(has_unused_original: bool) -> PasswordCheckPath {
-    if has_unused_original { PasswordCheckPath::Original }
-    else { PasswordCheckPath::Fresh }
-}
-/// Only an explicit stale-id answer justifies one fresh fallback in
-/// the same request. PASSWORD_HASH_INVALID must NOT auto-retry with
-/// fresh parameters: that burns auth attempts toward FLOOD_WAIT.
-fn fresh_fallback_warranted(rpc: Option<&str>) -> bool {
-    rpc == Some("SRP_ID_INVALID")
+/// 2FA check strategy. The ORIGINAL token path (grammers
+/// check_password on the sign_in token, a = secure_random) still
+/// answered PASSWORD_HASH_INVALID for a password the official app
+/// accepts, so the password check now runs through our OWN
+/// auth.checkPassword RPC (path=own_rpc): fresh account.getPassword
+/// parameters, client-generated secret exponent `a` (256 random
+/// bytes, g_a range-checked, like Telethon — grammers instead uses
+/// the server-provided secure_random verbatim as `a`, the one real
+/// deviation from Telethon/TDLib), M1/g_a from the cross-validated
+/// calculate_2fa, InputCheckPasswordSRP constructed by us.
+/// grammers check_password on the unused original token remains
+/// only as a fallback when our RPC answers SRP_ID_INVALID (stale
+/// id); PASSWORD_HASH_INVALID is never auto-retried on either path
+/// (burns auth attempts toward FLOOD_WAIT).
+#[cfg_attr(not(feature = "telegram-mtproto"), allow(dead_code))]
+fn grammers_fallback_warranted(rpc: Option<&str>, has_unused_original: bool)
+    -> bool
+{
+    rpc == Some("SRP_ID_INVALID") && has_unused_original
 }
 
 /// Verify login code. Code / 2FA password are used transiently and NEVER
@@ -444,118 +438,226 @@ fn map_login_request_error(e: &grammers_mtsender::AuthorizationError)
         &format!("failed to request Telegram login code: {}", detail))
 }
 
-/// Fetch FRESH SRP parameters (account.getPassword) and wrap them as a
-/// PasswordToken for grammers' check_password. FALLBACK ONLY: the
-/// original token from sign_in is tried first (see
-/// PasswordCheckPath). Fresh parameters are used when the original
-/// token answers SRP_ID_INVALID, or on a retry after its single-use
-/// srp_id was already spent. secure_random is passed through
-/// untouched, exactly as grammers/Telethon consume the token.
+/// FNV-1a fingerprint (hex) for non-sensitive SRP diagnostics:
+/// lets a failure report distinguish "M1/g_a computed differently"
+/// from "request constructed differently" across attempts without
+/// exposing password or SRP secrets.
 #[cfg(feature = "telegram-mtproto")]
-async fn fresh_password_token(client: &grammers_client::Client)
-    -> Result<(grammers_client::types::PasswordToken, String),
-              grammers_client::InvocationError>
-{
-    use grammers_client::grammers_tl_types as tl;
-    let password: tl::types::account::Password = client
-        .invoke(&tl::functions::account::GetPassword {}).await?.into();
-    // Non-sensitive SRP diagnostics: lets the user distinguish a
-    // genuinely wrong password from an implementation problem
-    // without ever exposing the password or SRP secrets. The SRP
-    // math itself was cross-validated against an independent
-    // implementation of core.telegram.org/api/srp (see the
-    // srp_vector_cross_validated test).
-    let (algo, g, salt1_len, salt2_len, p_len) = match &password.current_algo {
-        Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(a)) =>
-            ("sha256-sha256-pbkdf2-hmacsha512-100000-sha256-modpow",
-             a.g, a.salt1.len(), a.salt2.len(), a.p.len()),
-        Some(_) => ("unknown", 0, 0, 0, 0),
-        None => ("none", 0, 0, 0, 0),
-    };
-    let diag = format!(
-        "hint={:?} algo={} g={} salt1_len={} salt2_len={} p_len={} \
-         srp_b_len={} srp_id_present={} secure_random_len={}",
-        password.hint.as_deref().unwrap_or(""), algo, g, salt1_len,
-        salt2_len, p_len,
-        password.srp_b.as_ref().map(|v| v.len()).unwrap_or(0),
-        password.srp_id.is_some(), password.secure_random.len());
-    Ok((grammers_client::types::PasswordToken::new(password), diag))
+fn srp_fingerprint(data: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in data {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:016x}", hash)
 }
 
-/// Check the 2FA password, ORIGINAL sign_in token first. Only an
-/// SRP_ID_INVALID answer on the original token falls back (once, in
-/// this request) to freshly fetched account.getPassword parameters;
-/// PASSWORD_HASH_INVALID is never auto-retried (burns attempts
-/// toward FLOOD_WAIT). When no unused original token exists (retry
-/// after a spent srp_id), the fresh path is used directly. The
-/// password is passed through byte-for-byte (UTF-8, never trimmed);
-/// only its byte length / edge-whitespace flags and the path taken
-/// (original/fresh) are logged, never the password itself.
+/// Build our own auth.checkPassword request from account.getPassword
+/// parameters: InputCheckPasswordSRP { srp_id, a: g_a, m1 } with
+/// M1/g_a from the cross-validated calculate_2fa and the
+/// client-generated secret exponent `a_bytes`. Field order/types
+/// match the TL schema (inputCheckPasswordSRP#d27ff082
+/// srp_id:long A:bytes M1:bytes; auth.checkPassword#d18b4d16),
+/// identical to what grammers constructs — the differences from
+/// grammers are the exponent source and complete_login handling.
 #[cfg(feature = "telegram-mtproto")]
-async fn check_password_original_first(
+fn build_check_password_request(
+    password_info: &grammers_client::grammers_tl_types::types::account::Password,
+    password: &str, a_bytes: Vec<u8>,
+) -> Result<(grammers_client::grammers_tl_types::functions::auth::CheckPassword,
+             String), String> {
+    use grammers_client::grammers_tl_types as tl;
+    let algo = match &password_info.current_algo {
+        Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(a)) => a,
+        Some(_) => return Err("param_error=unknown_kdf_algo".into()),
+        None => return Err("param_error=no_current_algo".into()),
+    };
+    let srp_b = password_info.srp_b.clone()
+        .ok_or("param_error=missing_srp_b")?;
+    let srp_id = password_info.srp_id
+        .ok_or("param_error=missing_srp_id")?;
+    let (m1, g_a) = grammers_crypto::two_factor_auth::calculate_2fa(
+        &algo.salt1, &algo.salt2, &algo.p, &algo.g,
+        srp_b.clone(), a_bytes.clone(), password.as_bytes().to_vec());
+    let diag = format!(
+        "hint={:?} algo=sha256-sha256-pbkdf2-hmacsha512-100000-sha256-modpow \
+         g={} salt1_len={} salt2_len={} p_len={} srp_b_len={} \
+         srp_id_present=true a_len={} g_a_len={} m1_len={} \
+         m1_fp={} g_a_fp={} req=auth.checkPassword#d18b4d16 \
+         ctor=inputCheckPasswordSRP#d27ff082",
+        password_info.hint.as_deref().unwrap_or(""), algo.g,
+        algo.salt1.len(), algo.salt2.len(), algo.p.len(), srp_b.len(),
+        a_bytes.len(), g_a.len(), m1.len(),
+        srp_fingerprint(&m1), srp_fingerprint(&g_a));
+    let request = tl::functions::auth::CheckPassword {
+        password: tl::enums::InputCheckPasswordSrp::Srp(
+            tl::types::InputCheckPasswordSrp {
+                srp_id,
+                a: g_a.to_vec(),
+                m1: m1.to_vec(),
+            }),
+    };
+    Ok((request, diag))
+}
+
+/// Client-generated SRP secret exponent `a`: 256 bytes from
+/// /dev/urandom, redrawn while g_a is too close to 0 or p
+/// (Telethon range 2^1984 < g_a < p - 2^1984, approximated by the
+/// top 8 bytes being neither all-zero nor all-0xff). Falls back to
+/// the server secure_random only if urandom is unreadable.
+#[cfg(feature = "telegram-mtproto")]
+fn generate_srp_a(
+    password_info: &grammers_client::grammers_tl_types::types::account::Password,
+    password: &str,
+) -> (Vec<u8>, &'static str) {
+    use grammers_client::grammers_tl_types as tl;
+    use std::io::Read;
+    if let (Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(algo)),
+            Some(srp_b)) = (&password_info.current_algo, &password_info.srp_b) {
+        for _ in 0..16 {
+            let mut a = vec![0u8; 256];
+            if std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut a)).is_err() { break; }
+            let (_m1, g_a) = grammers_crypto::two_factor_auth::calculate_2fa(
+                &algo.salt1, &algo.salt2, &algo.p, &algo.g,
+                srp_b.clone(), a.clone(), password.as_bytes().to_vec());
+            let head = &g_a[..8];
+            if head.iter().any(|b| *b != 0) && head.iter().any(|b| *b != 0xff) {
+                return (a, "client_random");
+            }
+        }
+    }
+    (password_info.secure_random.clone(), "secure_random_fallback")
+}
+
+/// Our own auth.checkPassword RPC, bypassing grammers
+/// check_password entirely: fresh account.getPassword parameters,
+/// client-generated `a`, self-built InputCheckPasswordSRP sent via
+/// client.invoke. On success we do the complete_login equivalents
+/// reachable through public API: session.set_user(id, dc, bot)
+/// (dc = most recently connected DC in the session, the one
+/// sign_in migrated to if any), best-effort updates.getState.
+/// The in-memory message_box/chat_hashes that grammers'
+/// complete_login also seeds self-correct on restore (signed-in +
+/// empty message_box triggers getState at connect) and as updates
+/// arrive. Password is used byte-for-byte, never logged.
+#[cfg(feature = "telegram-mtproto")]
+async fn own_check_password(
+    client: &grammers_client::Client, password: &str,
+) -> (Result<(), grammers_client::SignInError>, String) {
+    use grammers_client::grammers_tl_types as tl;
+    use grammers_client::SignInError;
+    let password_info: tl::types::account::Password = match client
+        .invoke(&tl::functions::account::GetPassword {}).await {
+        Ok(p) => p.into(),
+        Err(e) => return (Err(SignInError::Other(e)),
+                          "stage=get_password".into()),
+    };
+    let (a_bytes, a_source) = generate_srp_a(&password_info, password);
+    let (request, diag) = match build_check_password_request(
+        &password_info, password, a_bytes) {
+        Ok(r) => r,
+        Err(param_error) => {
+            let inv = grammers_client::InvocationError::Rpc(
+                grammers_mtsender::RpcError {
+                    code: 400, name: "SRP_PARAMS_INVALID".into(),
+                    value: None, caused_by: None });
+            return (Err(SignInError::Other(inv)),
+                    format!("stage=build_request {}", param_error));
+        }
+    };
+    let diag = format!("a_source={} {}", a_source, diag);
+    match client.invoke(&request).await {
+        Ok(tl::enums::auth::Authorization::Authorization(x)) => {
+            let (user_id, is_bot) = match &x.user {
+                tl::enums::User::User(u) => (u.id, u.bot),
+                tl::enums::User::Empty(u) => (u.id, false),
+            };
+            let dc_id = client.session().get_dcs().last()
+                .map(|dc| dc.id).unwrap_or(2);
+            client.session().set_user(user_id, dc_id, is_bot);
+            if let Err(e) = client
+                .invoke(&tl::functions::updates::GetState {}).await {
+                eprintln!("tg own_rpc getState after auth failed err={}",
+                    mtproto::describe_invocation_error(&e));
+            }
+            (Ok(()), diag)
+        }
+        Ok(tl::enums::auth::Authorization::SignUpRequired(_)) =>
+            (Err(SignInError::SignUpRequired { terms_of_service: None }),
+             diag),
+        Err(e) if e.is("PASSWORD_HASH_INVALID") =>
+            (Err(SignInError::InvalidPassword), diag),
+        Err(e) => (Err(SignInError::Other(e)), diag),
+    }
+}
+
+/// Check the 2FA password via our own auth.checkPassword RPC
+/// (path=own_rpc). Only an SRP_ID_INVALID answer with an unused
+/// original sign_in token still in hand falls back (once) to
+/// grammers check_password on that token (path=grammers_fallback),
+/// which also distinguishes our request construction from
+/// grammers'. PASSWORD_HASH_INVALID is never auto-retried.
+#[cfg(feature = "telegram-mtproto")]
+async fn check_password_own_rpc_first(
     client: &grammers_client::Client, session_id: Uuid, stage: &str,
     original: Option<grammers_client::types::PasswordToken>,
     password: &str,
-) -> (Result<grammers_client::types::User, grammers_client::SignInError>, String) {
+) -> (Result<(), grammers_client::SignInError>, String) {
     use grammers_client::SignInError;
     let pw_diag = format!("pw_bytes={} pw_chars={} edge_whitespace={}",
         password.len(), password.chars().count(),
         password.starts_with(char::is_whitespace)
             || password.ends_with(char::is_whitespace));
-    let path = initial_password_check_path(original.is_some());
-    eprintln!("tg check_password session={} stage={} path={} {}",
-        session_id, stage, path.as_str(), pw_diag);
-    if let Some(ptok) = original {
-        let hint = ptok.hint().unwrap_or("").to_string();
-        let diag = format!("path=original {} hint={:?}", pw_diag, hint);
-        match client.check_password(ptok, password.as_bytes().to_vec()).await {
-            Ok(user) => {
-                eprintln!("tg check_password session={} stage={} \
-                    path=original result=ok", session_id, stage);
-                return (Ok(user), diag);
-            }
-            Err(e @ SignInError::InvalidPassword) => {
-                eprintln!("tg check_password session={} stage={} \
-                    path=original rpc=PASSWORD_HASH_INVALID \
-                    (not retried with fresh: burns attempts)",
-                    session_id, stage);
-                return (Err(e), diag);
-            }
-            Err(SignInError::Other(inv))
-                if fresh_fallback_warranted(
-                    mtproto::rpc_name(&inv).as_deref()) =>
-            {
-                eprintln!("tg check_password session={} stage={} \
-                    path=original rpc=SRP_ID_INVALID \
-                    (falling back to fresh getPassword once)",
-                    session_id, stage);
-                // fall through to the fresh path below
-            }
-            Err(e) => {
-                eprintln!("tg check_password session={} stage={} \
-                    path=original result=err err={:?}",
-                    session_id, stage, e);
-                return (Err(e), diag);
-            }
-        }
-    }
-    // Fresh fallback (or direct fresh on a spent-token retry).
-    let (ptok, srp_diag) = match fresh_password_token(client).await {
-        Ok(t) => t,
-        Err(e) => return (Err(SignInError::Other(e)),
-                          format!("path=fresh {}", pw_diag)),
-    };
-    let diag = format!("path=fresh {} {}", pw_diag, srp_diag);
-    eprintln!("tg check_password session={} stage={} {}", session_id, stage, diag);
-    match client.check_password(ptok, password.as_bytes().to_vec()).await {
-        Ok(user) => {
+    eprintln!("tg check_password session={} stage={} path=own_rpc {}",
+        session_id, stage, pw_diag);
+    let (result, own_diag) = own_check_password(client, password).await;
+    let diag = format!("path=own_rpc {} {}", pw_diag, own_diag);
+    match &result {
+        Ok(()) => {
             eprintln!("tg check_password session={} stage={} \
-                path=fresh result=ok", session_id, stage);
-            (Ok(user), diag)
+                path=own_rpc result=ok {}", session_id, stage, diag);
+            return (result, diag);
+        }
+        Err(SignInError::InvalidPassword) => {
+            eprintln!("tg check_password session={} stage={} \
+                path=own_rpc rpc=PASSWORD_HASH_INVALID \
+                (not retried: burns attempts) {}",
+                session_id, stage, diag);
+            return (result, diag);
+        }
+        Err(SignInError::Other(inv))
+            if grammers_fallback_warranted(
+                mtproto::rpc_name(inv).as_deref(), original.is_some()) =>
+        {
+            eprintln!("tg check_password session={} stage={} \
+                path=own_rpc rpc=SRP_ID_INVALID \
+                (falling back to grammers original token once) {}",
+                session_id, stage, diag);
+            // fall through to grammers fallback below
         }
         Err(e) => {
             eprintln!("tg check_password session={} stage={} \
-                path=fresh result=err err={:?}", session_id, stage, e);
+                path=own_rpc result=err err={:?} {}",
+                session_id, stage, e, diag);
+            return (result, diag);
+        }
+    }
+    let ptok = original.expect("fallback checked original.is_some()");
+    let hint = ptok.hint().unwrap_or("").to_string();
+    let diag = format!(
+        "path=grammers_fallback after_own_rpc=SRP_ID_INVALID {} hint={:?}",
+        pw_diag, hint);
+    match client.check_password(ptok, password.as_bytes().to_vec()).await {
+        Ok(_user) => {
+            eprintln!("tg check_password session={} stage={} \
+                path=grammers_fallback result=ok", session_id, stage);
+            (Ok(()), diag)
+        }
+        Err(e) => {
+            eprintln!("tg check_password session={} stage={} \
+                path=grammers_fallback result=err err={:?}",
+                session_id, stage, e);
             (Err(e), diag)
         }
     }
@@ -577,7 +679,7 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
     // sign_in runs EXACTLY ONCE per verify request: re-running it
     // re-submits the code and burns auth attempts toward FLOOD_WAIT.
     // The only automatic retry is in the password stage, where
-    // check_password (original token first, fresh fallback) is safe
+    // check_password (own RPC, fresh parameters each attempt) is safe
     // to repeat after a network drop (FixedReconnect re-dials).
     let mut attempt = 0;
     // Password stage = the code already passed in a previous verify
@@ -593,17 +695,17 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
     let (result, srp_diag) = if password_stage {
         match password {
             Some(pw) if !pw.is_empty() => {
-                // Original sign_in token first, while its srp_id is
-                // unspent; mark it spent up front so any retry
-                // (network loop below, or the user retyping) goes
-                // fresh instead of replaying a single-use id. The
+                // Own auth.checkPassword RPC first; the unused
+                // original token is kept only as the SRP_ID_INVALID
+                // grammers fallback. Mark it spent up front so any
+                // retry does not replay it. The
                 // token stays in `pending` as the password-stage
                 // marker — taking it out would make the next verify
                 // re-run sign_in with the consumed code.
                 let original = if pending.password_token_used { None }
                     else { pending.password_token.clone() };
                 pending.password_token_used = true;
-                check_password_original_first(&pending.client, session.id,
+                check_password_own_rpc_first(&pending.client, session.id,
                     stage, original, pw).await
             }
             _ => {
@@ -625,22 +727,22 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                     PasswordRequiredAction::CheckPasswordNow => {
                         // Code+password arrived together: finish
                         // check_password in THIS request, no second
-                        // prompt. Check with the ORIGINAL token from
-                        // sign_in (no fresh getPassword, secure_random
-                        // untouched). Keep a marker clone so a failed
+                        // prompt, via our own auth.checkPassword RPC
+                        // (original token = SRP_ID_INVALID fallback
+                        // only). Keep a marker clone so a failed
                         // check stays in the password stage instead of
                         // re-running sign_in with the consumed code;
                         // its srp_id is spent by this attempt.
                         pending.password_token = Some(ptok.clone());
                         pending.password_token_used = true;
-                        check_password_original_first(&pending.client,
+                        check_password_own_rpc_first(&pending.client,
                             session.id, stage, Some(ptok),
                             password.unwrap()).await
                     }
                     PasswordRequiredAction::AwaitPassword => {
                         // Store the UNUSED original token: the later
-                        // password-only submit checks against it
-                        // directly, no fresh getPassword.
+                        // password-only submit uses it only as the
+                        // SRP_ID_INVALID grammers fallback.
                         pending.password_token = Some(ptok);
                         pending.password_token_used = false;
                         state.tg_pending.lock().unwrap().insert(session.id, pending);
@@ -651,7 +753,7 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                     }
                 }
             }
-            other => (other, String::new()),
+            other => (other.map(|_| ()), String::new()),
         }
     };
     match result {
@@ -689,7 +791,7 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
         }
         Err(SignInError::InvalidPassword) => {
             // PASSWORD_HASH_INVALID on the path recorded in srp_diag
-            // (original token first). Stay in the
+            // (own_rpc first). Stay in the
             // password stage: the code is consumed, re-running
             // sign_in with it cannot help and only muddies the state.
             // The user just retypes the 2FA password.
@@ -761,8 +863,8 @@ async fn verify_real(state: &AppState, session: &mut TgSession,
                         dc, detail)));
             }
             if mtproto::is_network_error(&inv) && attempt < 2 && password_stage {
-                // Only the password stage retries (original srp_id
-                // is spent by now, so the retry goes fresh). The
+                // Only the password stage retries (own RPC fetches
+                // fresh SRP parameters each attempt). The
                 // code stage never re-runs
                 // sign_in: that would re-submit the code and burn
                 // attempts toward FLOOD_WAIT. FixedReconnect inside
@@ -1151,19 +1253,17 @@ mod tests {
     }
 
     #[test]
-    fn password_check_original_token_first() {
-        // Unused original sign_in token always goes first (both
-        // code+password one-submit and code-then-password flows);
-        // fresh getPassword only when no unused original remains.
-        assert_eq!(initial_password_check_path(true),
-            PasswordCheckPath::Original);
-        assert_eq!(initial_password_check_path(false),
-            PasswordCheckPath::Fresh);
-        // Same-request fresh fallback only on explicit stale id.
-        assert!(fresh_fallback_warranted(Some("SRP_ID_INVALID")));
-        assert!(!fresh_fallback_warranted(Some("PASSWORD_HASH_INVALID")));
-        assert!(!fresh_fallback_warranted(Some("FLOOD_WAIT")));
-        assert!(!fresh_fallback_warranted(None));
+    fn password_check_own_rpc_first() {
+        // Own auth.checkPassword RPC always goes first; grammers
+        // check_password on the original token is only the
+        // SRP_ID_INVALID fallback, and only while that token's
+        // srp_id is still unused.
+        assert!(grammers_fallback_warranted(Some("SRP_ID_INVALID"), true));
+        assert!(!grammers_fallback_warranted(Some("SRP_ID_INVALID"), false));
+        assert!(!grammers_fallback_warranted(
+            Some("PASSWORD_HASH_INVALID"), true));
+        assert!(!grammers_fallback_warranted(Some("FLOOD_WAIT"), true));
+        assert!(!grammers_fallback_warranted(None, true));
     }
 
     #[test]
@@ -1529,6 +1629,68 @@ pub mod mtproto {
                 &salt1, &salt2, &p, &3, g_b, a, password);
             assert_eq!(expected_m1, m1.to_vec());
             assert_eq!(expected_g_a, g_a.to_vec());
+        }
+
+        /// Our own auth.checkPassword request construction:
+        /// InputCheckPasswordSRP carries srp_id verbatim, a = g_a
+        /// (256 bytes), m1 (32 bytes), both exactly the
+        /// calculate_2fa outputs for the given exponent — so a
+        /// PASSWORD_HASH_INVALID on path=own_rpc with these
+        /// fingerprints in the log isolates the rejection to the
+        /// password bytes / SRP parameters, not field construction.
+        #[test]
+        fn build_check_password_request_fields() {
+            use grammers_client::grammers_tl_types as tl;
+            let salt1 = vec![1u8; 40];
+            let salt2 = vec![2u8; 16];
+            let p = vec![3u8; 256];
+            let srp_b = vec![4u8; 256];
+            let a = vec![5u8; 256];
+            let info = tl::types::account::Password {
+                has_recovery: false,
+                has_secure_values: false,
+                has_password: true,
+                current_algo: Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
+                    tl::types::PasswordKdfAlgoSha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow {
+                        salt1: salt1.clone(), salt2: salt2.clone(),
+                        g: 3, p: p.clone() })),
+                srp_b: Some(srp_b.clone()),
+                srp_id: Some(424242),
+                hint: Some("tg".into()),
+                email_unconfirmed_pattern: None,
+                new_algo: tl::enums::PasswordKdfAlgo::Unknown,
+                new_secure_algo: tl::enums::SecurePasswordKdfAlgo::Unknown,
+                secure_random: vec![9u8; 256],
+                pending_reset_date: None,
+                login_email_pattern: None,
+            };
+            let (req, diag) = super::super::build_check_password_request(
+                &info, "1234567890123", a.clone()).unwrap();
+            let (expected_m1, expected_g_a) =
+                grammers_crypto::two_factor_auth::calculate_2fa(
+                    &salt1, &salt2, &p, &3, srp_b, a,
+                    b"1234567890123".to_vec());
+            match req.password {
+                tl::enums::InputCheckPasswordSrp::Srp(srp) => {
+                    assert_eq!(srp.srp_id, 424242);
+                    assert_eq!(srp.a, expected_g_a.to_vec());
+                    assert_eq!(srp.m1, expected_m1.to_vec());
+                    assert_eq!(srp.a.len(), 256);
+                    assert_eq!(srp.m1.len(), 32);
+                }
+                _ => panic!("expected InputCheckPasswordSrp::Srp"),
+            }
+            assert!(diag.contains("m1_fp=") && diag.contains("g_a_fp="),
+                "{}", diag);
+            assert!(diag.contains("req=auth.checkPassword#d18b4d16"),
+                "{}", diag);
+            // Missing SRP parameters are a construction-stage error,
+            // distinguishable from a Telegram rejection.
+            let mut broken = info.clone();
+            broken.srp_id = None;
+            assert_eq!(super::super::build_check_password_request(
+                &broken, "x", vec![5u8; 256]).unwrap_err(),
+                "param_error=missing_srp_id");
         }
 
         #[test]
