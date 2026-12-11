@@ -508,14 +508,31 @@ pub async fn qq_login_qrcode(State(state): State<AppState>, Auth(c): Auth,
 pub async fn qq_groups(State(state): State<AppState>, Auth(c): Auth,
     Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
     let inst = scoped_qq(&state, id, c.tid).await?;
-    // ask live instance for fresh list (result lands via echo handler)
-    if inst.state == "online" {
-        let _ = qq::dispatch_action(&state, &inst, "get_group_list", Some(c.sub)).await;
-    }
-    let communities: Vec<Community> = list_typed(&*state.store, "communities", Some(c.tid)).await;
-    Ok(Json(json!(communities.iter().filter(|cm| cm.source_id == inst.source_id)
-        .map(|cm| json!({"external_id": cm.external_id, "name": cm.name,
-            "enabled": cm.enabled, "id": cm.id})).collect::<Vec<_>>())))
+    Ok(Json(qq_groups_view(&state, c.tid, Some(c.sub), &inst, true).await))
+}
+
+/// Group whitelist view: {groups, synced, sync_timeout}. With sync=true
+/// and an online instance, waits up to 5s for the get_group_list echo to
+/// be persisted so newly joined groups appear in this same response;
+/// on timeout/send-failure the last known list is returned with
+/// sync_timeout=true. sync=false (after a whitelist save) never waits.
+async fn qq_groups_view(state: &AppState, tid: Uuid, actor: Option<Uuid>,
+                        inst: &QqInstance, sync: bool) -> Value {
+    let (synced, sync_timeout) = if sync && inst.state == "online" {
+        let ok = qq::sync_group_list(state, inst, actor,
+            std::time::Duration::from_secs(5)).await;
+        (ok, !ok)
+    } else {
+        (false, false)
+    };
+    let communities: Vec<Community> = list_typed(&*state.store, "communities", Some(tid)).await;
+    json!({
+        "groups": communities.iter().filter(|cm| cm.source_id == inst.source_id)
+            .map(|cm| json!({"external_id": cm.external_id, "name": cm.name,
+                "enabled": cm.enabled, "id": cm.id})).collect::<Vec<_>>(),
+        "synced": synced,
+        "sync_timeout": sync_timeout,
+    })
 }
 #[derive(Deserialize)]
 pub struct GroupsReq { pub groups: Vec<GroupItem> }
@@ -537,7 +554,8 @@ pub async fn qq_update_groups(State(state): State<AppState>, Auth(c): Auth,
     }
     pipeline::audit(&state, c.tid, Some(c.sub), "qq.whitelist_updated",
         json!({"instance_id": id, "groups": req.groups.len()})).await;
-    qq_groups(State(state), Auth(c), Path(id)).await
+    // No sync wait after a save: return the just-saved list immediately.
+    Ok(Json(qq_groups_view(&state, c.tid, Some(c.sub), &inst, false).await))
 }
 pub async fn qq_restart(State(state): State<AppState>, Auth(c): Auth,
     Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {

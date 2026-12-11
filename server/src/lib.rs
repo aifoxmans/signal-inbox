@@ -28,6 +28,11 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// live OneBot WS senders by instance id
     pub qq_ws: Arc<Mutex<HashMap<Uuid, tokio::sync::mpsc::UnboundedSender<String>>>>,
+    /// waiters for OneBot action responses, keyed by echo: registered
+    /// before dispatch so a fast echo response cannot race past the
+    /// waiter (qq::sync_group_list). Notified by handle_onebot_event
+    /// after the response has been persisted.
+    pub qq_pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
     /// telegram session leases: session_id -> (owner, expires_ts)
     pub tg_leases: Arc<Mutex<HashMap<Uuid, (String, i64)>>>,
     /// in-flight real TG logins (client + login token, memory only;
@@ -52,6 +57,7 @@ impl AppState {
                 .timeout(std::time::Duration::from_secs(10))
                 .build().expect("http client"),
             qq_ws: Arc::new(Mutex::new(HashMap::new())),
+            qq_pending: Arc::new(Mutex::new(HashMap::new())),
             tg_leases: Arc::new(Mutex::new(HashMap::new())),
             tg_pending: Arc::new(Mutex::new(HashMap::new())),
             tg_running: Arc::new(Mutex::new(HashSet::new())),

@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { api, showError, toast } from '../api';
-import { ConnBadge, Empty, ErrorBox, Loading, PageHead, Switch, useLoad } from '../components/ui';
+import { ConnBadge, Empty, ErrorBox, Loading, PageHead, useLoad } from '../components/ui';
 import { emptyProxy, ProxyBadge, ProxyEditor, ProxyFields, proxyPayload, ProxyForm } from '../components/ProxyFields';
+import { Whitelist } from '../components/Whitelist';
 
 export default function Telegram() {
   const { data, loading, error, reload } = useLoad<any[]>(() => api.get('/api/telegram/sessions'));
@@ -97,27 +98,29 @@ export default function Telegram() {
 function Chats({ id }: { id: string }) {
   const { data, setData, loading, error, reload } = useLoad<any[]>(() => api.get(`/api/telegram/sessions/${id}/chats`), [id]);
   const [busy, setBusy] = useState(false);
-  if (loading) return <Loading text="同步会话列表…" />;
-  if (error) return <ErrorBox msg={error} onRetry={reload} />;
-  if (!data?.length) return <Empty text="暂无群/频道" hint="会话上线后同步已加入的群/频道" />;
+  const note = '新加入的群/频道需重连会话后才会同步到这里（点上方「重连」，稍等片刻再点「刷新」）。';
   return (
     <div className="mt" style={{ borderTop: '1px solid #e2e8f0', paddingTop: 14 }}>
-      <div className="small muted mb">仅勾选的群/频道会被监听。</div>
-      <div style={{ maxHeight: 360, overflowY: 'auto' }}>
-        {data.map((c, i) => (
-          <div key={c.external_id} className="row" style={{ padding: '8px 0', borderBottom: '1px solid #eef2f7' }}>
-            <Switch checked={!!c.enabled} onChange={v => setData(data.map((x, j) => j === i ? { ...x, enabled: v } : x))} />
-            <div className="grow"><b>{c.name}</b><div className="small muted mono">{c.external_id}</div></div>
-          </div>
-        ))}
+      <div className="row mb" style={{ justifyContent: 'space-between' }}>
+        <h3 style={{ margin: 0 }}>群/频道白名单</h3>
+        <button className="btn sm" disabled={loading} onClick={reload}>{loading ? '刷新中…' : '↻ 刷新'}</button>
       </div>
-      <button className="btn primary mt" disabled={busy} onClick={async () => {
-        setBusy(true);
-        try {
-          await api.put(`/api/telegram/sessions/${id}/chats`, { chats: data.map(c => ({ external_id: c.external_id, name: c.name, enabled: !!c.enabled })) });
-          toast(`白名单已保存（监听 ${data.filter(c => c.enabled).length} 个会话）`, 'ok');
-        } catch (e) { showError(e); } finally { setBusy(false); }
-      }}>{busy ? '保存中…' : '保存白名单'}</button>
+      {loading && !data?.length ? <Loading text="加载会话列表…" />
+        : error ? <ErrorBox msg={error} onRetry={reload} />
+        : !data?.length ? <>
+            <div className="small muted mb">新群/频道默认关闭：打开开关并保存后才监听，未启用的消息直接丢弃。{note}</div>
+            <Empty text="暂无群/频道" hint="会话上线后同步已加入的群/频道" />
+          </>
+        : <>
+            <Whitelist items={data} onChange={setData} noun="群/频道" extraNote={note} />
+            <button className="btn primary mt" disabled={busy} onClick={async () => {
+              setBusy(true);
+              try {
+                await api.put(`/api/telegram/sessions/${id}/chats`, { chats: data.map(c => ({ external_id: c.external_id, name: c.name, enabled: !!c.enabled })) });
+                toast(`白名单已保存（监听 ${data.filter(c => c.enabled).length} 个会话）`, 'ok');
+              } catch (e) { showError(e); } finally { setBusy(false); }
+            }}>{busy ? '保存中…' : `保存白名单（已选 ${data.filter(c => c.enabled).length}/共 ${data.length}）`}</button>
+          </>}
     </div>
   );
 }

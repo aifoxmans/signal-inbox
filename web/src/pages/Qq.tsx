@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api, copyText, fmtTime, showError, toast } from '../api';
-import { Badge, ConnBadge, Empty, ErrorBox, Loading, PageHead, Switch, useLoad } from '../components/ui';
+import { Badge, ConnBadge, Empty, ErrorBox, Loading, PageHead, useLoad } from '../components/ui';
 import { emptyProxy, ProxyBadge, ProxyEditor, ProxyFields, proxyPayload, ProxyForm } from '../components/ProxyFields';
+import { Whitelist } from '../components/Whitelist';
 
 export default function Qq() {
   const { data, loading, error, reload } = useLoad<any[]>(() => api.get('/api/qq/instances'));
@@ -101,17 +102,23 @@ function InstanceDetail({ id, onStateChange }: { id: string; onStateChange: () =
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
+  const gLoadingRef = useRef(false);
   const loadGroups = async () => {
-    setGLoading(true);
-    try { setGroups(await api.get(`/api/qq/instances/${id}/groups`)); }
-    catch (e) { showError(e); } finally { setGLoading(false); }
+    if (gLoadingRef.current) return; // 防重复：同步等待期间不并发请求
+    gLoadingRef.current = true; setGLoading(true);
+    try {
+      const r = await api.get(`/api/qq/instances/${id}/groups`);
+      setGroups(Array.isArray(r) ? r : (r.groups ?? []));
+      if (r?.sync_timeout) toast('同步超时，显示的是上次列表，可重试', 'err');
+    } catch (e) { showError(e); } finally { gLoadingRef.current = false; setGLoading(false); }
   };
   useEffect(() => { if (inst?.state === 'online' && groups.length === 0) loadGroups(); /* eslint-disable-next-line */ }, [inst?.state]);
 
   const saveGroups = async () => {
     setBusy('save');
     try {
-      await api.put(`/api/qq/instances/${id}/groups`, { groups: groups.map(g => ({ external_id: g.external_id, name: g.name, enabled: !!g.enabled })) });
+      const r = await api.put(`/api/qq/instances/${id}/groups`, { groups: groups.map(g => ({ external_id: g.external_id, name: g.name, enabled: !!g.enabled })) });
+      if (Array.isArray(r?.groups)) setGroups(r.groups);
       toast(`白名单已保存（监听 ${groups.filter(g => g.enabled).length} 个群）`, 'ok');
     } catch (e) { showError(e); } finally { setBusy(''); }
   };
@@ -159,20 +166,15 @@ function InstanceDetail({ id, onStateChange }: { id: string; onStateChange: () =
             <h3 style={{ marginTop: 0 }}>群白名单</h3>
             <button className="btn sm" disabled={gLoading} onClick={loadGroups}>{gLoading ? '同步中…' : '同步群列表'}</button>
           </div>
-          <div className="small muted mb">仅勾选的群会被监听；未勾选群的消息直接丢弃。</div>
-          {gLoading ? <Loading text="向实例请求群列表…" />
-            : groups.length === 0 ? <Empty text="暂无群列表" hint={state === 'online' ? '点击「同步群列表」' : '登录在线后可同步群列表'} />
+          {gLoading && groups.length === 0 ? <Loading text="向实例请求群列表…" />
+            : groups.length === 0 ? <>
+                <div className="small muted mb">新群默认关闭：打开开关并保存后才监听，未启用的群消息直接丢弃。</div>
+                <Empty text="暂无群列表" hint={state === 'online' ? '点击「同步群列表」' : '登录在线后可同步群列表'} />
+              </>
             : <>
-                <div style={{ maxHeight: 380, overflowY: 'auto' }}>
-                  {groups.map((g, i) => (
-                    <div key={g.external_id} className="row" style={{ padding: '8px 0', borderBottom: '1px solid #eef2f7' }}>
-                      <Switch checked={!!g.enabled} onChange={v => setGroups(gs => gs.map((x, j) => j === i ? { ...x, enabled: v } : x))} />
-                      <div className="grow"><b>{g.name}</b><div className="small muted mono">{g.external_id}</div></div>
-                    </div>
-                  ))}
-                </div>
+                <Whitelist items={groups} onChange={setGroups} noun="群" />
                 <button className="btn primary mt" disabled={busy === 'save'} onClick={saveGroups}>
-                  {busy === 'save' ? '保存中…' : `保存白名单（已选 ${groups.filter(g => g.enabled).length}/${groups.length}）`}</button>
+                  {busy === 'save' ? '保存中…' : `保存白名单（已选 ${groups.filter(g => g.enabled).length}/共 ${groups.length}）`}</button>
               </>}
         </div>
       </div>

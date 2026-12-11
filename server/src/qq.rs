@@ -712,6 +712,12 @@ pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &se
                 put_typed(&*state.store, "qq_instances", inst.id, inst.tenant_id, &inst).await;
             }
         }
+        // Wake any waiter (sync_group_list) only after the response has
+        // been persisted above, so its follow-up read sees the new data.
+        // No waiter registered for this echo -> no-op.
+        if let Some(tx) = state.qq_pending.lock().unwrap().remove(echo) {
+            let _ = tx.send(());
+        }
         return serde_json::json!({"ok": true, "reason": "action_response"});
     }
 
@@ -813,13 +819,23 @@ pub async fn dispatch_action(state: &AppState, inst: &QqInstance, action: &str,
                              actor: Option<Uuid>)
     -> Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)>
 {
+    let echo = format!("{}:{}", action, Uuid::new_v4().simple());
+    dispatch_action_with_echo(state, inst, action, actor, &echo).await
+}
+
+/// dispatch_action with a caller-chosen echo, so the caller can register
+/// a qq_pending waiter for that echo *before* the frame goes out.
+async fn dispatch_action_with_echo(state: &AppState, inst: &QqInstance, action: &str,
+                             actor: Option<Uuid>, echo: &str)
+    -> Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)>
+{
     if !ALLOWED_ACTIONS.contains(&action) {
         pipeline::audit(state, inst.tenant_id, actor, "qq.action_forbidden",
             serde_json::json!({"instance_id": inst.id, "action": action})).await;
         return Err(forbidden("ACTION_FORBIDDEN",
             "only get_login_info/get_group_list are allowed; send actions are hard-rejected"));
     }
-    let echo = format!("{}:{}", action, Uuid::new_v4().simple());
+    let echo = echo.to_string();
     let frame = serde_json::json!({"action": action, "params": {}, "echo": echo}).to_string();
     let sent = {
         let reg = state.qq_ws.lock().unwrap();
@@ -839,6 +855,50 @@ pub async fn dispatch_action(state: &AppState, inst: &QqInstance, action: &str,
                 .map(|c| serde_json::json!({"group_id": c.external_id, "group_name": c.name,
                     "enabled": c.enabled})).collect();
             Ok(serde_json::json!({"ok": true, "dispatched": false, "mock": true, "data": groups}))
+        }
+    }
+}
+
+/// Ask a live instance for its group list and wait (up to `timeout`) for
+/// the echo response to land in the store, so a caller reading
+/// communities right after sees newly joined groups in the same request
+/// instead of only on the next one. Returns true iff the response
+/// arrived in time. Send failure (no live WS / mock fallback) and
+/// timeout both clean up the waiter registration and return false
+/// without hanging; a late response still upserts via the echo handler,
+/// it just finds no waiter.
+/// Removes a qq_pending registration on drop, so a cancelled waiter
+/// (client disconnect mid-wait) cannot leak its entry. Removal is a
+/// no-op when the echo handler / timeout path already removed it.
+struct PendingGuard { state: AppState, echo: String }
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = self.state.qq_pending.lock() {
+            reg.remove(&self.echo);
+        }
+    }
+}
+
+pub async fn sync_group_list(state: &AppState, inst: &QqInstance, actor: Option<Uuid>,
+                             timeout: std::time::Duration) -> bool {
+    let echo = format!("get_group_list:{}", Uuid::new_v4().simple());
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    // Register before dispatch: the response may come back immediately.
+    state.qq_pending.lock().unwrap().insert(echo.clone(), tx);
+    let _guard = PendingGuard { state: state.clone(), echo: echo.clone() };
+    let dispatched = dispatch_action_with_echo(state, inst, "get_group_list", actor, &echo)
+        .await
+        .map(|v| v["dispatched"].as_bool().unwrap_or(false))
+        .unwrap_or(false);
+    if !dispatched {
+        state.qq_pending.lock().unwrap().remove(&echo);
+        return false;
+    }
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(())) => true,
+        _ => {
+            state.qq_pending.lock().unwrap().remove(&echo);
+            false
         }
     }
 }

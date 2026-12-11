@@ -29,8 +29,8 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 - GET /api/qq/instances -> [instance 不含 token]
 - GET /api/qq/instances/{id} -> instance {state: provisioning|awaiting_qr|qr_scanned|needs_verify|online|degraded|offline|archived, qq_uin?, last_heartbeat_at, qr_expires_at}
 - GET /api/qq/instances/{id}/login-qrcode -> {qr_payload,expires_at,state}
-- GET /api/qq/instances/{id}/groups -> [{external_id,name,enabled}]（网关向实例下发 get_group_list，mock 返回模拟群）
-- PUT /api/qq/instances/{id}/groups {groups:[{external_id,name,enabled}]} -> 更新白名单
+- GET /api/qq/instances/{id}/groups -> {groups:[{external_id,name,enabled}],synced,sync_timeout}（实例 online 时下发 get_group_list 并等待 echo 落库最多 5 秒，新群同一次响应可见，synced=true；超时/发送失败返回上次列表且 sync_timeout=true；未 online 时 synced=false,sync_timeout=false。mock 无 WS 时快速返回模拟群且 sync_timeout=true）
+- PUT /api/qq/instances/{id}/groups {groups:[{external_id,name,enabled}]} -> 同上对象（保存后不等待同步，synced=false,sync_timeout=false）
 - POST /api/qq/instances/{id}/restart -> instance
 - DELETE /api/qq/instances/{id} -> {ok:true}（归档+销毁会话）
 - OneBot 反向 WS：GET /onebot/v11/ws?token=<onebot_token> （或 Authorization: Bearer token / X-Self-ID 头）

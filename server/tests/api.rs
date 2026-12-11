@@ -51,17 +51,27 @@ async fn qq_setup(app: &Router, token: &str) -> String {
         Some(token), Some(json!({}))).await;
     assert_eq!(s, StatusCode::OK, "mock-login: {}", v);
     assert_eq!(v["state"], "online");
-    let (s, groups) = call(app, "GET", &format!("/api/qq/instances/{}/groups", id),
+    let (s, resp) = call(app, "GET", &format!("/api/qq/instances/{}/groups", id),
         Some(token), None).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(groups.as_array().unwrap().len(), 3);
-    assert!(groups.as_array().unwrap().iter().all(|g| g["enabled"] == false));
-    let groups: Vec<Value> = groups.as_array().unwrap().iter().map(|g| json!({
+    // mock instance has no live WS: fast fallback to the seeded list,
+    // reported as not synced (sync_timeout) instead of hanging.
+    assert_eq!(resp["synced"], false, "{}", resp);
+    assert_eq!(resp["sync_timeout"], true, "{}", resp);
+    let groups = resp["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 3);
+    assert!(groups.iter().all(|g| g["enabled"] == false));
+    let groups: Vec<Value> = groups.iter().map(|g| json!({
         "external_id": g["external_id"], "name": g["name"],
         "enabled": g["external_id"] == "10001"})).collect();
-    let (s, _) = call(app, "PUT", &format!("/api/qq/instances/{}/groups", id),
+    let (s, resp) = call(app, "PUT", &format!("/api/qq/instances/{}/groups", id),
         Some(token), Some(json!({"groups": groups}))).await;
     assert_eq!(s, StatusCode::OK);
+    // save returns immediately without a sync wait
+    assert_eq!(resp["synced"], false);
+    assert_eq!(resp["sync_timeout"], false);
+    assert_eq!(resp["groups"].as_array().unwrap().iter()
+        .filter(|g| g["enabled"] == true).count(), 1);
     id
 }
 
@@ -383,17 +393,40 @@ async fn onebot_reverse_ws_real_socket() {
     let v: Value = http.get(format!("{}/api/qq/instances/{}", base, inst_id))
         .bearer_auth(&token).send().await.unwrap().json().await.unwrap();
     assert_eq!(v["state"], "online", "{}", v);
-    // enable group 10001
-    let groups: Value = http.get(format!("{}/api/qq/instances/{}/groups", base, inst_id))
-        .bearer_auth(&token).send().await.unwrap().json().await.unwrap();
-    let groups: Vec<Value> = groups.as_array().unwrap().iter().map(|g| json!({
+    // GET groups: server dispatches get_group_list over the WS and waits
+    // for the echo; reply as NapCat would, incl. a brand-new group 10009
+    // that must appear in this same response with synced=true.
+    let (http2, base2, inst2, token2) =
+        (http.clone(), base.clone(), inst_id.clone(), token.clone());
+    let get_task = tokio::spawn(async move {
+        http2.get(format!("{}/api/qq/instances/{}/groups", base2, inst2))
+            .bearer_auth(&token2).send().await.unwrap()
+            .json::<Value>().await.unwrap()
+    });
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        .await.expect("get_group_list frame").unwrap().unwrap();
+    let frame: Value = serde_json::from_str(&frame.to_text().unwrap()).unwrap();
+    assert_eq!(frame["action"], "get_group_list", "{}", frame);
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({
+        "status": "ok", "retcode": 0, "echo": frame["echo"],
+        "data": [
+            {"group_id": 10001, "group_name": "跨境卖家交流群"},
+            {"group_id": 10002, "group_name": "TikTok Shop运营群"},
+            {"group_id": 10003, "group_name": "海外仓物流群"},
+            {"group_id": 10009, "group_name": "新加入的群"},
+        ]}).to_string())).await.unwrap();
+    let resp = get_task.await.unwrap();
+    assert_eq!(resp["synced"], true, "{}", resp);
+    assert_eq!(resp["sync_timeout"], false, "{}", resp);
+    assert!(resp["groups"].as_array().unwrap().iter()
+        .any(|g| g["external_id"] == "10009" && g["enabled"] == false), "{}", resp);
+    // enable group 10001 (PUT must not wait for another sync)
+    let groups: Vec<Value> = resp["groups"].as_array().unwrap().iter().map(|g| json!({
         "external_id": g["external_id"], "name": g["name"],
         "enabled": g["external_id"] == "10001"})).collect();
     http.put(format!("{}/api/qq/instances/{}/groups", base, inst_id))
         .bearer_auth(&token).json(&json!({"groups": groups}))
         .send().await.unwrap();
-    // server may dispatch get_group_list over WS; drain with timeout
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), ws.next()).await;
     // group message -> lead (worker spawn inside gateway processes it)
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
         group_event(10001, 99, 500, "求推荐靠谱的海外仓，多少钱？急").to_string()))
@@ -716,4 +749,88 @@ async fn qq_archived_instance_purge_keeps_leads() {
     let (_, audit) = call(&app, "GET", "/api/audit-logs", Some(&token), None).await;
     assert!(audit.as_array().unwrap().iter()
         .any(|l| l["action"] == "qq.instance_purged"));
+}
+
+/// QQ group sync race: GET /groups on an online instance must wait for
+/// the get_group_list echo to be persisted, so a newly joined group is
+/// in the SAME response (previously it only appeared on the next GET).
+#[tokio::test]
+async fn qq_groups_waits_for_echo_and_returns_new_group() {
+    let (app, state) = test_app();
+    let token = register(&app, "sync@test.com").await;
+    let id = qq_setup(&app, &token).await;
+    let inst_id: uuid::Uuid = id.parse().unwrap();
+
+    // fake live WS sender captures the dispatched frame
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    state.qq_ws.lock().unwrap().insert(inst_id, tx);
+
+    let (app2, token2, uri) = (app.clone(), token.clone(),
+        format!("/api/qq/instances/{}/groups", id));
+    let req = tokio::spawn(async move {
+        call(&app2, "GET", &uri, Some(&token2), None).await
+    });
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await.expect("dispatch frame").expect("channel open");
+    let frame: Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(frame["action"], "get_group_list", "{}", frame);
+    let echo = frame["echo"].as_str().unwrap().to_string();
+    // waiter was registered before dispatch (no response-first race)
+    assert!(state.qq_pending.lock().unwrap().contains_key(&echo));
+
+    // NapCat answers with a brand-new group 20001
+    let out = signal_inbox::qq::handle_onebot_event(&state, inst_id, &json!({
+        "status": "ok", "retcode": 0, "echo": echo,
+        "data": [{"group_id": 20001, "group_name": "刚加入的新群"}],
+    })).await;
+    assert_eq!(out["reason"], "action_response");
+
+    let (s, resp) = tokio::time::timeout(std::time::Duration::from_secs(5), req)
+        .await.expect("GET must not hang").unwrap();
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(resp["synced"], true, "{}", resp);
+    assert_eq!(resp["sync_timeout"], false, "{}", resp);
+    let new = resp["groups"].as_array().unwrap().iter()
+        .find(|g| g["external_id"] == "20001")
+        .expect("new group in same response");
+    assert_eq!(new["name"], "刚加入的新群");
+    assert_eq!(new["enabled"], false); // new groups default to not listening
+    assert!(state.qq_pending.lock().unwrap().is_empty());
+}
+
+/// sync_group_list timeout / send-failure: returns false promptly and
+/// leaves no waiter registered (route maps false -> sync_timeout=true,
+/// covered by the mock no-WS path in qq_setup).
+#[tokio::test]
+async fn qq_sync_group_list_timeout_and_send_failure() {
+    let (app, state) = test_app();
+    let token = register(&app, "syncto@test.com").await;
+    let id = qq_setup(&app, &token).await;
+    let inst_id: uuid::Uuid = id.parse().unwrap();
+    let inst: signal_inbox::models::QqInstance = signal_inbox::store::get_typed(
+        &*state.store, "qq_instances", inst_id).await.unwrap();
+    assert_eq!(inst.state, "online");
+
+    // live sender that never replies -> short timeout, no hang
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    state.qq_ws.lock().unwrap().insert(inst_id, tx);
+    let started = std::time::Instant::now();
+    let ok = signal_inbox::qq::sync_group_list(&state, &inst, None,
+        std::time::Duration::from_millis(100)).await;
+    assert!(!ok);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2),
+        "timeout path took {:?}", started.elapsed());
+    assert!(rx.recv().await.is_some(), "frame was dispatched");
+    assert!(state.qq_pending.lock().unwrap().is_empty(),
+        "waiter cleaned up after timeout");
+
+    // no live WS -> send failure returns false immediately, no waiter left
+    state.qq_ws.lock().unwrap().remove(&inst_id);
+    let started = std::time::Instant::now();
+    let ok = signal_inbox::qq::sync_group_list(&state, &inst, None,
+        std::time::Duration::from_secs(5)).await;
+    assert!(!ok);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2),
+        "send-failure path took {:?}", started.elapsed());
+    assert!(state.qq_pending.lock().unwrap().is_empty());
 }
