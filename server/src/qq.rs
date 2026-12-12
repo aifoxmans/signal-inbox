@@ -871,6 +871,15 @@ pub async fn poll_docker_instances(state: &AppState) {
 // retried at most once per RECOVER_COOLDOWN_SECS, not in a loop.
 pub const RECOVER_GRACE_SECS: i64 = 90;
 pub const RECOVER_COOLDOWN_SECS: i64 = 600;
+pub const RECOVER_COOLDOWN_MAX_SECS: i64 = 3600;
+
+/// Exponential recovery cooldown: 10min, 20min, 40min, capped 1h.
+/// A container restart that doesn't bring the WS back (account kicked,
+/// quick-login dead) must not loop every 10 minutes for hours.
+pub fn recovery_cooldown_secs(consecutive_attempts: u32) -> i64 {
+    let shift = consecutive_attempts.saturating_sub(1).min(3);
+    (RECOVER_COOLDOWN_SECS << shift).min(RECOVER_COOLDOWN_MAX_SECS)
+}
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum RecoveryAction {
@@ -888,7 +897,8 @@ pub fn recovery_decision(state: &str, ws_connected: bool,
                          heartbeat_age_secs: i64,
                          container_running: Option<bool>,
                          webui_login: Option<bool>,
-                         secs_since_attempt: Option<i64>) -> RecoveryAction {
+                         secs_since_attempt: Option<i64>,
+                         cooldown_secs: i64) -> RecoveryAction {
     if !matches!(state, "online" | "degraded" | "offline") {
         return RecoveryAction::Noop;
     }
@@ -902,7 +912,7 @@ pub fn recovery_decision(state: &str, ws_connected: bool,
         return RecoveryAction::Noop;
     }
     if let Some(since) = secs_since_attempt {
-        if since < RECOVER_COOLDOWN_SECS {
+        if since < cooldown_secs {
             return RecoveryAction::Noop;
         }
     }
@@ -929,6 +939,7 @@ pub async fn mark_ws_connected(state: &AppState, instance_id: Uuid) {
         None => return,
     };
     if inst.state == "archived" { return; }
+    state.qq_recover_attempts.lock().unwrap().remove(&instance_id);
     inst.last_heartbeat_ts = now_ts();
     inst.last_heartbeat_at = Some(now_rfc3339());
     if inst.state != "online" {
@@ -946,6 +957,8 @@ pub async fn mark_ws_connected(state: &AppState, instance_id: Uuid) {
             return;
         }
     }
+    // already online: still clear any stale recovery error text
+    inst.last_error = None;
     put_typed(&*state.store, "qq_instances", inst.id, inst.tenant_id, &inst).await;
     touch_source(state, &inst, Some("online")).await;
 }
@@ -981,17 +994,21 @@ pub async fn recover_docker_instances(state: &AppState) {
         let hb_age = if inst.last_heartbeat_ts > 0 {
             now_ts() - inst.last_heartbeat_ts
         } else { i64::MAX / 2 };
-        let since_attempt = state.qq_recover_attempts.lock().unwrap()
-            .get(&inst.id).map(|t| now_ts() - t);
+        let (since_attempt, consecutive) = state.qq_recover_attempts.lock().unwrap()
+            .get(&inst.id).map(|(t, n)| (Some(now_ts() - t), *n))
+            .unwrap_or((None, 0));
+        let cooldown = recovery_cooldown_secs(consecutive);
         // Cheap pre-check before shelling out to docker: only probe
         // when the decision could actually act.
         let pre = recovery_decision(&inst.state, ws_connected, hb_age,
-                                    Some(true), None, since_attempt);
+                                    Some(true), None, since_attempt, cooldown);
         if pre == RecoveryAction::Noop && !ws_connected {
             continue;
         }
         if ws_connected {
-            if inst.state != "online" {
+            // WS is back: recovery succeeded, reset the backoff ladder
+            state.qq_recover_attempts.lock().unwrap().remove(&inst.id);
+            if inst.state != "online" || inst.last_error.is_some() {
                 mark_ws_connected(state, inst.id).await;
             }
             continue;
@@ -1001,9 +1018,11 @@ pub async fn recover_docker_instances(state: &AppState) {
             webui_is_login(state, &inst).await
         } else { None };
         let action = recovery_decision(&inst.state, false, hb_age,
-                                       running, login, since_attempt);
+                                       running, login, since_attempt, cooldown);
         if action == RecoveryAction::Noop { continue; }
-        state.qq_recover_attempts.lock().unwrap().insert(inst.id, now_ts());
+        let consecutive = consecutive + 1;
+        state.qq_recover_attempts.lock().unwrap()
+            .insert(inst.id, (now_ts(), consecutive));
         // A start/restart is already happening for recovery, so this is
         // the moment to (re)write o3Hook/bypass into both napcat config
         // files — a stock instance created before this feature picks it
@@ -1042,6 +1061,10 @@ pub async fn recover_docker_instances(state: &AppState) {
         }
         inst.last_error = Some(match (&result, login) {
             (Err(e), _) => format!("QQ 自动恢复失败（{:?}）：{e}", action),
+            (Ok(()), _) if consecutive >= 3 => format!(
+                "连接中断，自动恢复已重试 {} 次仍未连上（下次重试间隔 {} 分钟）；\
+                 账号可能已掉线，请重启实例重新扫码", consecutive,
+                recovery_cooldown_secs(consecutive) / 60),
             (Ok(()), Some(false)) =>
                 "QQ 已掉线，正在尝试快速登录恢复；若持续降级请重启实例重新扫码".into(),
             (Ok(()), _) =>
@@ -1052,7 +1075,7 @@ pub async fn recover_docker_instances(state: &AppState) {
         pipeline::audit(state, inst.tenant_id, None, "qq.recovery_attempt",
             serde_json::json!({"instance_id": inst.id, "action": format!("{:?}", action),
                 "container_running": running, "webui_login": login,
-                "heartbeat_age_secs": hb_age,
+                "heartbeat_age_secs": hb_age, "consecutive_attempts": consecutive,
                 "error": result.err()})).await;
     }
 }
@@ -1357,8 +1380,9 @@ pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &se
                 return serde_json::json!({"ok": true, "reason": "online"});
             }
         }
+        if was_online { inst.last_error = None; }
         put_typed(&*state.store, "qq_instances", inst.id, inst.tenant_id, &inst).await;
-        touch_source(state, &inst, None).await;
+        touch_source(state, &inst, if was_online { Some("online") } else { None }).await;
         return serde_json::json!({"ok": true, "reason": "heartbeat"});
     }
     if post_type != "message" {
@@ -1612,20 +1636,55 @@ pub async fn ws_handler(
         // offline (e.g. heartbeat went stale across a server restart)
         // immediately instead of waiting for the first heartbeat.
         mark_ws_connected(&state, instance_id).await;
-        let send_task = tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                if sink.send(axum::extract::ws::Message::Text(frame)).await.is_err() { break; }
-            }
-        });
-        while let Some(Ok(msg)) = stream.next().await {
-            match msg {
-                axum::extract::ws::Message::Text(text) => {
-                    if let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) {
-                        handle_onebot_event(&state, instance_id, &event).await;
+        // Keepalive: ping every 30s and drop the socket after 100s with
+        // no inbound frame (NapCat meta-heartbeats every 30s, pongs count
+        // too). Without this a half-open socket (container network /
+        // NAT silently dead after hours) stayed registered forever:
+        // recovery saw "WS connected" and never acted while no message
+        // or heartbeat ever arrived again. Closing here makes NapCat's
+        // reconnectInterval=5s redial a fresh socket.
+        let mut ping_tick = tokio::time::interval(
+            std::time::Duration::from_secs(30));
+        ping_tick.tick().await; // consume immediate first tick
+        let mut last_inbound = std::time::Instant::now();
+        loop {
+            tokio::select! {
+                frame = rx.recv() => {
+                    match frame {
+                        Some(f) => {
+                            if sink.send(axum::extract::ws::Message::Text(f))
+                                .await.is_err() { break; }
+                        }
+                        None => break,
                     }
                 }
-                axum::extract::ws::Message::Close(_) => break,
-                _ => {}
+                _ = ping_tick.tick() => {
+                    if last_inbound.elapsed()
+                        > std::time::Duration::from_secs(100) {
+                        eprintln!("qq ws idle timeout instance={} closing \
+                                   for reconnect", instance_id);
+                        break;
+                    }
+                    if sink.send(axum::extract::ws::Message::Ping(vec![]))
+                        .await.is_err() { break; }
+                }
+                msg = stream.next() => {
+                    match msg {
+                        Some(Ok(axum::extract::ws::Message::Text(text))) => {
+                            last_inbound = std::time::Instant::now();
+                            if let Ok(event) = serde_json::from_str::<
+                                serde_json::Value>(&text) {
+                                handle_onebot_event(
+                                    &state, instance_id, &event).await;
+                            }
+                        }
+                        Some(Ok(axum::extract::ws::Message::Close(_))) => break,
+                        Some(Ok(_)) => {
+                            last_inbound = std::time::Instant::now();
+                        }
+                        _ => break,
+                    }
+                }
             }
         }
         {
@@ -1634,7 +1693,6 @@ pub async fn ws_handler(
                 reg.remove(&instance_id);
             }
         }
-        send_task.abort();
     }).into_response()
 }
 
@@ -1666,25 +1724,32 @@ mod tests {
     fn recovery_decision_matrix() {
         use RecoveryAction::*;
         // WS back -> recover degraded/offline, leave online alone
-        assert_eq!(recovery_decision("degraded", true, 9999, Some(true), Some(true), None), EnsureOnline);
-        assert_eq!(recovery_decision("offline", true, 9999, Some(true), None, None), EnsureOnline);
-        assert_eq!(recovery_decision("online", true, 10, Some(true), Some(true), None), Noop);
+        assert_eq!(recovery_decision("degraded", true, 9999, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS), EnsureOnline);
+        assert_eq!(recovery_decision("offline", true, 9999, Some(true), None, None, RECOVER_COOLDOWN_SECS), EnsureOnline);
+        assert_eq!(recovery_decision("online", true, 10, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS), Noop);
         // grace window right after server restart: NapCat reconnects itself
-        assert_eq!(recovery_decision("online", false, 30, Some(true), Some(true), None), Noop);
+        assert_eq!(recovery_decision("online", false, 30, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS), Noop);
         // WS absent past grace, container running (logged in or not) -> restart
-        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(true), None), RestartContainer);
-        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false), None), RestartContainer);
-        assert_eq!(recovery_decision("online", false, 3600, Some(true), None, None), RestartContainer);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS), RestartContainer);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false), None, RECOVER_COOLDOWN_SECS), RestartContainer);
+        assert_eq!(recovery_decision("online", false, 3600, Some(true), None, None, RECOVER_COOLDOWN_SECS), RestartContainer);
         // container stopped / missing
-        assert_eq!(recovery_decision("degraded", false, 3600, Some(false), None, None), StartContainer);
-        assert_eq!(recovery_decision("offline", false, 3600, None, None, None), RecreateContainer);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(false), None, None, RECOVER_COOLDOWN_SECS), StartContainer);
+        assert_eq!(recovery_decision("offline", false, 3600, None, None, None, RECOVER_COOLDOWN_SECS), RecreateContainer);
         // cooldown bounds retries of a truly dead account
-        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false), Some(60)), Noop);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false), Some(60), RECOVER_COOLDOWN_SECS), Noop);
         assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false),
-            Some(RECOVER_COOLDOWN_SECS + 1)), RestartContainer);
+            Some(RECOVER_COOLDOWN_SECS + 1), RECOVER_COOLDOWN_SECS), RestartContainer);
+        // exponential cooldown: later attempts wait longer, capped at 1h
+        assert_eq!(recovery_cooldown_secs(1), 600);
+        assert_eq!(recovery_cooldown_secs(2), 1200);
+        assert_eq!(recovery_cooldown_secs(3), 2400);
+        assert_eq!(recovery_cooldown_secs(9), RECOVER_COOLDOWN_MAX_SECS);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false),
+            Some(900), recovery_cooldown_secs(2)), Noop);
         // non-online-expected states are not recovery's business
-        assert_eq!(recovery_decision("awaiting_qr", false, 3600, Some(true), Some(false), None), Noop);
-        assert_eq!(recovery_decision("archived", false, 3600, None, None, None), Noop);
+        assert_eq!(recovery_decision("awaiting_qr", false, 3600, Some(true), Some(false), None, RECOVER_COOLDOWN_SECS), Noop);
+        assert_eq!(recovery_decision("archived", false, 3600, None, None, None, RECOVER_COOLDOWN_SECS), Noop);
     }
     #[test]
     fn guild_parse_variants() {

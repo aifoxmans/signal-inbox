@@ -405,9 +405,35 @@ async fn mark_online(state: &AppState, session: &mut TgSession) {
     put_typed(&*state.store, "tg_sessions", session.id, session.tenant_id, session).await;
     if let Some(mut src) = get_typed::<Source>(&*state.store, "sources", session.source_id).await {
         src.status = "online".into();
+        src.error_code = None;
         src.last_heartbeat_at = Some(now_rfc3339());
         put_typed(&*state.store, "sources", src.id, src.tenant_id, &src).await;
     }
+}
+
+/// Idle heartbeat from the update loop: refresh BOTH the session row and
+/// its source row. health_check judges staleness from the SOURCE row, so
+/// touching only the session (the old behaviour) made an idle-but-alive
+/// TG session look HEARTBEAT_STALE after 15 min without messages, then
+/// offline after an hour. Returns false when the session is gone /
+/// destroyed / no longer expected online (caller stops the loop).
+pub async fn touch_heartbeat(state: &AppState, session_id: Uuid) -> bool {
+    if is_destroyed(state, session_id) { return false; }
+    let mut s: TgSession = match get_typed::<TgSession>(&*state.store, "tg_sessions", session_id).await {
+        Some(s) if matches!(s.state.as_str(), "online" | "degraded" | "offline") => s,
+        _ => return false,
+    };
+    s.state = "online".into();
+    s.last_heartbeat_ts = now_ts();
+    s.last_heartbeat_at = Some(now_rfc3339());
+    put_typed(&*state.store, "tg_sessions", s.id, s.tenant_id, &s).await;
+    if let Some(mut src) = get_typed::<Source>(&*state.store, "sources", s.source_id).await {
+        src.status = "online".into();
+        src.error_code = None;
+        src.last_heartbeat_at = Some(now_rfc3339());
+        put_typed(&*state.store, "sources", src.id, src.tenant_id, &src).await;
+    }
+    true
 }
 
 #[cfg(feature = "telegram-mtproto")]
@@ -1283,6 +1309,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_heartbeat_touches_session_and_source() {
+        // Regression: idle tick used to refresh only the session row,
+        // so health_check (reading the source) marked a live idle TG
+        // session HEARTBEAT_STALE -> degraded/offline within an hour.
+        let (state, mut session) = setup(true).await;
+        session.state = "degraded".into();
+        put_typed(&*state.store, "tg_sessions", session.id,
+            session.tenant_id, &session).await;
+        let src = Source { id: session.source_id, tenant_id: session.tenant_id,
+            kind: "telegram".into(), tier: 2, name: "TG".into(),
+            status: "degraded".into(), config: serde_json::json!({}),
+            authorized_by: None, authorized_at: None, risk_ack_version: None,
+            last_heartbeat_at: Some("2020-01-01T00:00:00Z".into()),
+            last_message_at: None, error_code: Some("HEARTBEAT_STALE".into()),
+            created_at: now_rfc3339() };
+        put_typed(&*state.store, "sources", src.id, src.tenant_id, &src).await;
+
+        assert!(touch_heartbeat(&state, session.id).await);
+        let s: TgSession = get_typed(&*state.store, "tg_sessions", session.id)
+            .await.unwrap();
+        assert_eq!(s.state, "online");
+        assert!(s.last_heartbeat_ts > 0);
+        let src: Source = get_typed(&*state.store, "sources", session.source_id)
+            .await.unwrap();
+        assert_eq!(src.status, "online");
+        assert_eq!(src.error_code, None);
+        assert_ne!(src.last_heartbeat_at.as_deref(),
+            Some("2020-01-01T00:00:00Z"));
+        // destroyed / unknown sessions are not resurrected
+        assert!(!touch_heartbeat(&state, new_id()).await);
+    }
+
+    #[tokio::test]
     async fn whitelisted_group_reaches_pipeline() {
         let (state, session) = setup(true).await;
         // bare MTProto id 1001 must match the seeded "-1001001" community
@@ -1480,11 +1539,22 @@ pub mod mtproto {
         client.request_login_code(phone).await
     }
 
-    /// Seconds to wait when Telegram answers FLOOD_WAIT, if that is the error.
+    /// Seconds to wait when Telegram rate-limits login, if that is
+    /// the error. FLOOD_WAIT carries the exact seconds in `value`.
+    /// PHONE_PASSWORD_FLOOD / PHONE_NUMBER_FLOOD (auth.sendCode)
+    /// carry no duration: official docs cap login attempts per
+    /// phone number per day, returning FLOOD until the next day
+    /// (core.telegram.org/api/auth), so default to a conservative
+    /// 24h local wait instead of surfacing a bare TG_LOGIN_FAILED
+    /// that invites an immediate retry.
     pub fn flood_wait_secs(e: &grammers_client::InvocationError) -> Option<i64> {
         if let grammers_client::InvocationError::Rpc(rpc) = e {
-            if rpc.name == "FLOOD_WAIT" {
-                return Some(rpc.value.map(|v| v as i64).unwrap_or(60));
+            match rpc.name.as_str() {
+                "FLOOD_WAIT" =>
+                    return Some(rpc.value.map(|v| v as i64).unwrap_or(60)),
+                "PHONE_PASSWORD_FLOOD" | "PHONE_NUMBER_FLOOD" =>
+                    return Some(rpc.value.map(|v| v as i64).unwrap_or(86_400)),
+                _ => {}
             }
         }
         None
@@ -1534,41 +1604,62 @@ pub mod mtproto {
         use grammers_client::Update;
         super::acquire_lease(&state, session.id, owner)?;
         let result = async {
+            let mut idle_ticks: u64 = 0;
+            let mut last_touch = std::time::Instant::now();
             loop {
                 let update = match tokio::time::timeout(
                     std::time::Duration::from_secs(30), client.next_update()).await
                 {
                     Ok(u) => u.map_err(|e| e.to_string())?,
                     Err(_) => {
-                        // idle tick: heartbeat lease + session row, persist
+                        // idle tick: heartbeat lease + session AND source
+                        // rows (health_check reads the source), persist
                         // MTProto state, stop if destroyed / reconnect asked
                         if state.tg_restart.lock().unwrap().remove(&session.id) {
                             return Ok(()); // caller reconnects with new proxy
                         }
                         super::heartbeat_lease(&state, session.id, owner)?;
-                        if super::is_destroyed(&state, session.id) {
+                        idle_ticks += 1;
+                        // Every ~5 min prove the connection is really alive
+                        // (half-open sockets otherwise heartbeat forever):
+                        // a failed/timed-out getState ends the loop and the
+                        // caller reconnects with backoff.
+                        if idle_ticks % 10 == 0 {
+                            use grammers_client::grammers_tl_types as tl;
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(20),
+                                client.invoke(&tl::functions::updates::GetState {}),
+                            ).await {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(e)) => return Err(format!(
+                                    "tg keepalive getState failed: {}",
+                                    describe_invocation_error(&e))),
+                                Err(_) => return Err(
+                                    "tg keepalive getState timed out".into()),
+                            }
+                        }
+                        // destroyed / row deleted: stop, and do NOT
+                        // save_to_file below (that resurrected the
+                        // deleted session file)
+                        if !super::touch_heartbeat(&state, session.id).await {
                             return Ok(());
                         }
-                        match super::get_typed::<super::TgSession>(
-                            &*state.store, "tg_sessions", session.id).await
-                        {
-                            Some(mut s) if s.state != "destroyed" => {
-                                s.last_heartbeat_ts = super::now_ts();
-                                s.last_heartbeat_at = Some(super::now_rfc3339());
-                                super::put_typed(&*state.store, "tg_sessions",
-                                    s.id, s.tenant_id, &s).await;
-                            }
-                            // destroyed / row deleted: stop, and do NOT
-                            // save_to_file below (that resurrected the
-                            // deleted session file)
-                            _ => return Ok(()),
-                        }
+                        last_touch = std::time::Instant::now();
                         if client.session().save_to_file(&session_path).is_ok() {
                             super::restrict_file(&session_path);
                         }
                         continue;
                     }
                 };
+                idle_ticks = 0;
+                // Any update proves liveness; refresh heartbeat at most
+                // once a minute so busy groups don't hammer the store.
+                if last_touch.elapsed() >= std::time::Duration::from_secs(60) {
+                    if !super::touch_heartbeat(&state, session.id).await {
+                        return Ok(());
+                    }
+                    last_touch = std::time::Instant::now();
+                }
                 if let Update::NewMessage(message) = update {
                     let chat = message.chat();
                     let sender = message.sender();
@@ -1629,6 +1720,19 @@ pub mod mtproto {
                 &salt1, &salt2, &p, &3, g_b, a, password);
             assert_eq!(expected_m1, m1.to_vec());
             assert_eq!(expected_g_a, g_a.to_vec());
+        }
+
+        #[test]
+        fn flood_wait_secs_covers_phone_floods() {
+            assert_eq!(flood_wait_secs(&rpc(420, "FLOOD_WAIT", Some(1521))),
+                Some(1521));
+            // No duration in the RPC: conservative next-day default.
+            assert_eq!(flood_wait_secs(&rpc(406, "PHONE_PASSWORD_FLOOD", None)),
+                Some(86_400));
+            assert_eq!(flood_wait_secs(&rpc(400, "PHONE_NUMBER_FLOOD", None)),
+                Some(86_400));
+            assert_eq!(flood_wait_secs(&rpc(400, "PASSWORD_HASH_INVALID", None)),
+                None);
         }
 
         /// Our own auth.checkPassword request construction:

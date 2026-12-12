@@ -31,9 +31,10 @@ pub struct AppState {
     /// generation so a stale socket's cleanup cannot evict the sender
     /// of a newer reconnected socket for the same instance
     pub qq_ws: Arc<Mutex<HashMap<Uuid, (u64, tokio::sync::mpsc::UnboundedSender<String>)>>>,
-    /// last QQ auto-recovery attempt per instance (cooldown guard so a
-    /// truly-offline account is not container-restarted in a loop)
-    pub qq_recover_attempts: Arc<Mutex<HashMap<Uuid, i64>>>,
+    /// last QQ auto-recovery attempt per instance: (ts, consecutive
+    /// attempts without a WS reconnect) — exponential cooldown guard so
+    /// a truly-offline account is not container-restarted in a loop
+    pub qq_recover_attempts: Arc<Mutex<HashMap<Uuid, (i64, u32)>>>,
     /// tombstones of destroyed TG sessions: update loop / heartbeat /
     /// mark_online check this before writing, so a destroyed session
     /// can never be resurrected by an in-flight task after its rows

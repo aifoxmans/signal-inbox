@@ -742,29 +742,56 @@ pub async fn audit(state: &AppState, tenant_id: Uuid, actor: Option<Uuid>,
 }
 
 // ---------- health ----------
+/// Health status from heartbeat age: >15min degraded, >1h offline.
+pub fn health_status_for_age(age_secs: i64) -> &'static str {
+    if age_secs > 3600 { "offline" } else if age_secs > 900 { "degraded" } else { "online" }
+}
+
+/// Effective heartbeat = freshest of source row and its QQ instance /
+/// TG session row. The instance/session is the truth; a source row that
+/// missed a touch must not make a live connection look stale.
+pub fn effective_heartbeat(source_ts: i64, instance_ts: i64) -> i64 {
+    source_ts.max(instance_ts)
+}
+
 /// Mark sources/instances degraded/offline based on heartbeat age and emit
 /// a health alert on transition. Returns number of transitions.
 pub async fn health_check(state: &AppState) -> usize {
     let mut transitions = 0;
     let sources: Vec<Source> = list_typed(&*state.store, "sources", None).await;
+    let qq_all: Vec<QqInstance> = list_typed(&*state.store, "qq_instances", None).await;
+    let tg_all: Vec<TgSession> = list_typed(&*state.store, "tg_sessions", None).await;
     for mut src in sources {
         if src.status != "online" && src.status != "degraded" { continue; }
-        let last = src.last_heartbeat_at.as_deref().and_then(parse_rfc3339).unwrap_or(0);
+        let src_last = src.last_heartbeat_at.as_deref().and_then(parse_rfc3339).unwrap_or(0);
+        let inst_last = qq_all.iter().filter(|i| i.source_id == src.id)
+            .map(|i| i.last_heartbeat_ts)
+            .chain(tg_all.iter().filter(|s| s.source_id == src.id)
+                .map(|s| s.last_heartbeat_ts))
+            .max().unwrap_or(0);
+        let last = effective_heartbeat(src_last, inst_last);
         if last == 0 { continue; }
         let age = now_ts() - last;
-        let new_status = if age > 3600 { "offline" } else if age > 900 { "degraded" } else { "online" };
+        let new_status = health_status_for_age(age);
         if new_status != src.status {
             src.status = new_status.into();
             src.error_code = if new_status == "online" { None }
                 else { Some("HEARTBEAT_STALE".into()) };
             let tid = src.tenant_id;
             put_typed(&*state.store, "sources", src.id, tid, &src).await;
-            // mirror onto qq instance / tg session
-            let instances: Vec<QqInstance> = list_typed(&*state.store, "qq_instances", Some(tid)).await;
-            for mut inst in instances.into_iter().filter(|i| i.source_id == src.id) {
+            // mirror onto qq instance / tg session so channel cards
+            // (keyed by instance/session) agree with the source row
+            for mut inst in qq_all.iter().filter(|i| i.source_id == src.id).cloned() {
                 if inst.state == "online" || inst.state == "degraded" {
                     inst.state = new_status.into();
+                    if new_status == "online" { inst.last_error = None; }
                     put_typed(&*state.store, "qq_instances", inst.id, tid, &inst).await;
+                }
+            }
+            for mut sess in tg_all.iter().filter(|s| s.source_id == src.id).cloned() {
+                if sess.state == "online" || sess.state == "degraded" {
+                    sess.state = new_status.into();
+                    put_typed(&*state.store, "tg_sessions", sess.id, tid, &sess).await;
                 }
             }
             let settings: Option<AlertSettings> =
@@ -860,6 +887,17 @@ mod tests {
             }
         }
         v
+    }
+    #[test]
+    fn health_age_and_effective_heartbeat() {
+        assert_eq!(health_status_for_age(60), "online");
+        assert_eq!(health_status_for_age(901), "degraded");
+        assert_eq!(health_status_for_age(3601), "offline");
+        // fresh instance heartbeat wins over a stale source row
+        // (idle TG session: source touch missed, session alive)
+        assert_eq!(effective_heartbeat(1000, 5000), 5000);
+        assert_eq!(effective_heartbeat(5000, 1000), 5000);
+        assert_eq!(effective_heartbeat(0, 0), 0);
     }
     #[test]
     fn prescreen_and_vendor_suppression() {
