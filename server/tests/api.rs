@@ -1077,6 +1077,40 @@ async fn qq_degraded_recovers_on_ws_reconnect_and_heartbeat() {
     assert_eq!(inst.state, "online");
 }
 
+/// Kicked QQ (degraded, previously logged in): manual restart must
+/// re-enter the QR flow, and an expired QR window must not archive a
+/// known-uin instance the owner simply has not rescanned yet.
+#[tokio::test]
+async fn qq_degraded_restart_rescan_and_reaper_keeps_known_uin() {
+    let (app, state) = test_app();
+    let token = register(&app, "qqrescan@test.com").await;
+    let id = qq_setup(&app, &token).await;
+    let inst_id: uuid::Uuid = id.parse().unwrap();
+    let mut inst: signal_inbox::models::QqInstance = signal_inbox::store::get_typed(
+        &*state.store, "qq_instances", inst_id).await.unwrap();
+    assert!(inst.qq_uin.is_some());
+    inst.state = "degraded".into();
+    signal_inbox::store::put_typed(&*state.store, "qq_instances",
+        inst.id, inst.tenant_id, &inst).await;
+
+    let (s, v) = call(&app, "POST", &format!("/api/qq/instances/{}/restart", id),
+        Some(&token), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "restart degraded: {}", v);
+    assert_eq!(v["state"], "awaiting_qr", "{}", v);
+
+    // QR window expires unscanned: known-uin instance stays awaiting_qr
+    let mut inst: signal_inbox::models::QqInstance = signal_inbox::store::get_typed(
+        &*state.store, "qq_instances", inst_id).await.unwrap();
+    inst.qr_expires_ts = 1;
+    signal_inbox::store::put_typed(&*state.store, "qq_instances",
+        inst.id, inst.tenant_id, &inst).await;
+    signal_inbox::qq::reap_expired_qr(&state).await;
+    let inst: signal_inbox::models::QqInstance = signal_inbox::store::get_typed(
+        &*state.store, "qq_instances", inst_id).await.unwrap();
+    assert_eq!(inst.state, "awaiting_qr");
+    assert!(inst.qr_expires_ts > 1);
+}
+
 #[tokio::test]
 async fn channels_llm_settings_and_audit_filter() {
     let (app, _state) = test_app();

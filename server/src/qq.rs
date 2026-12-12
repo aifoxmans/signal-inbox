@@ -55,6 +55,10 @@ pub fn valid_transition(from: &str, to: &str) -> bool {
         | ("needs_verify", "archived")
         | ("online", "degraded") | ("online", "offline") | ("online", "archived")
         | ("degraded", "online") | ("degraded", "offline") | ("degraded", "archived")
+        // manual restart / kicked-account rescan: degraded must be able
+        // to re-enter the QR flow (routes restart walks provisioning ->
+        // awaiting_qr; recovery surfaces the QR directly)
+        | ("degraded", "provisioning") | ("degraded", "awaiting_qr")
         | ("offline", "provisioning") | ("offline", "awaiting_qr")
         | ("offline", "online") | ("offline", "archived"))
         || from == to
@@ -663,12 +667,30 @@ async fn touch_source(state: &AppState, inst: &QqInstance, status: Option<&str>)
 }
 
 /// Reap instances whose QR window (5 min) expired without login.
+/// A previously-logged-in instance (qq_uin known) is NEVER reaped: the
+/// owner may rescan hours later, and archiving it would also block the
+/// restart button. Instead keep it in awaiting_qr, drop the stale QR
+/// payload and extend the window so the poller fetches a fresh QR.
 pub async fn reap_expired_qr(state: &AppState) -> usize {
     let instances: Vec<QqInstance> = list_typed(&*state.store, "qq_instances", None).await;
     let mut n = 0;
     for mut inst in instances {
         if matches!(inst.state.as_str(), "awaiting_qr" | "qr_scanned" | "needs_verify")
             && inst.qr_expires_ts > 0 && now_ts() > inst.qr_expires_ts {
+            if inst.qq_uin.is_some() {
+                inst.qr_payload = None;
+                inst.qr_expires_ts = now_ts() + 300;
+                inst.qr_expires_at = Some(rfc3339_of(inst.qr_expires_ts));
+                if inst.state != "awaiting_qr" {
+                    let _ = set_state(state, &mut inst, "awaiting_qr").await;
+                }
+                inst.last_error = Some(
+                    "QQ 已掉线，等待重新扫码登录（二维码自动刷新）".into());
+                put_typed(&*state.store, "qq_instances", inst.id,
+                    inst.tenant_id, &inst).await;
+                touch_source(state, &inst, Some("degraded")).await;
+                continue;
+            }
             let driver = pick_driver(&state.config);
             let _ = driver.destroy(&inst).await;
             if set_state(state, &mut inst, "archived").await.is_ok() {
@@ -888,7 +910,17 @@ pub enum RecoveryAction {
     RecreateContainer,
     StartContainer,
     RestartContainer,
+    /// Quick-login already tried and WebUI still says not logged in:
+    /// the account was kicked / login expired. Stop restarting the
+    /// container and surface the QR scan instead (awaiting_qr; the
+    /// poller fetches the QR, the reaper keeps known-uin instances
+    /// there until the owner rescans).
+    SurfaceQr,
 }
+
+/// After a recovery restart, give NapCat this long to quick-login
+/// before concluding the login is dead and surfacing the QR.
+pub const QUICK_LOGIN_WINDOW_SECS: i64 = 180;
 
 /// Pure recovery decision, unit-tested without docker.
 /// `container_running`: None = container does not exist.
@@ -898,7 +930,8 @@ pub fn recovery_decision(state: &str, ws_connected: bool,
                          container_running: Option<bool>,
                          webui_login: Option<bool>,
                          secs_since_attempt: Option<i64>,
-                         cooldown_secs: i64) -> RecoveryAction {
+                         cooldown_secs: i64,
+                         consecutive_attempts: u32) -> RecoveryAction {
     if !matches!(state, "online" | "degraded" | "offline") {
         return RecoveryAction::Noop;
     }
@@ -910,6 +943,16 @@ pub fn recovery_decision(state: &str, ws_connected: bool,
     // (covers the seconds right after a server restart).
     if heartbeat_age_secs < RECOVER_GRACE_SECS {
         return RecoveryAction::Noop;
+    }
+    // A recovery restart already happened and WebUI still reports not
+    // logged in past the quick-login window: kicked / expired login.
+    // Restarting again cannot fix it — surface the QR (this bypasses
+    // the restart cooldown; it is not another restart).
+    if consecutive_attempts >= 1 && webui_login == Some(false)
+        && container_running == Some(true)
+        && secs_since_attempt.map(|s| s >= QUICK_LOGIN_WINDOW_SECS)
+            .unwrap_or(false) {
+        return RecoveryAction::SurfaceQr;
     }
     if let Some(since) = secs_since_attempt {
         if since < cooldown_secs {
@@ -1001,8 +1044,15 @@ pub async fn recover_docker_instances(state: &AppState) {
         // Cheap pre-check before shelling out to docker: only probe
         // when the decision could actually act.
         let pre = recovery_decision(&inst.state, ws_connected, hb_age,
-                                    Some(true), None, since_attempt, cooldown);
-        if pre == RecoveryAction::Noop && !ws_connected {
+                                    Some(true), None, since_attempt, cooldown,
+                                    consecutive);
+        // Even inside the restart cooldown, probe once the quick-login
+        // window has passed: WebUI may prove the login is dead, which
+        // surfaces the QR instead of waiting out the cooldown.
+        let probe_for_qr = consecutive >= 1
+            && since_attempt.map(|s| s >= QUICK_LOGIN_WINDOW_SECS)
+                .unwrap_or(false);
+        if pre == RecoveryAction::Noop && !ws_connected && !probe_for_qr {
             continue;
         }
         if ws_connected {
@@ -1018,8 +1068,32 @@ pub async fn recover_docker_instances(state: &AppState) {
             webui_is_login(state, &inst).await
         } else { None };
         let action = recovery_decision(&inst.state, false, hb_age,
-                                       running, login, since_attempt, cooldown);
+                                       running, login, since_attempt, cooldown,
+                                       consecutive);
         if action == RecoveryAction::Noop { continue; }
+        if action == RecoveryAction::SurfaceQr {
+            // Login is dead; stop the restart ladder and hand over to
+            // the QR poller. Attempts reset so a later drop starts the
+            // quick-login try afresh.
+            state.qq_recover_attempts.lock().unwrap().remove(&inst.id);
+            if inst.state == "online" {
+                let _ = set_state(state, &mut inst, "degraded").await;
+            }
+            inst.qr_payload = None;
+            inst.qr_expires_ts = now_ts() + 300;
+            inst.qr_expires_at = Some(rfc3339_of(inst.qr_expires_ts));
+            inst.last_error = Some(
+                "QQ 已掉线（快速登录失败），请扫码重新登录".into());
+            let _ = set_state(state, &mut inst, "awaiting_qr").await;
+            put_typed(&*state.store, "qq_instances", inst.id,
+                inst.tenant_id, &inst).await;
+            touch_source(state, &inst, Some("degraded")).await;
+            pipeline::audit(state, inst.tenant_id, None, "qq.needs_qr_rescan",
+                serde_json::json!({"instance_id": inst.id,
+                    "consecutive_attempts": consecutive,
+                    "heartbeat_age_secs": hb_age})).await;
+            continue;
+        }
         let consecutive = consecutive + 1;
         state.qq_recover_attempts.lock().unwrap()
             .insert(inst.id, (now_ts(), consecutive));
@@ -1704,6 +1778,9 @@ mod tests {
         assert!(valid_transition("provisioning", "awaiting_qr"));
         assert!(valid_transition("awaiting_qr", "online"));
         assert!(valid_transition("online", "degraded"));
+        // kicked-account rescan paths
+        assert!(valid_transition("degraded", "provisioning"));
+        assert!(valid_transition("degraded", "awaiting_qr"));
         assert!(!valid_transition("archived", "online"));
         assert!(!valid_transition("provisioning", "online"));
         assert!(!valid_transition("online", "awaiting_qr"));
@@ -1724,32 +1801,42 @@ mod tests {
     fn recovery_decision_matrix() {
         use RecoveryAction::*;
         // WS back -> recover degraded/offline, leave online alone
-        assert_eq!(recovery_decision("degraded", true, 9999, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS), EnsureOnline);
-        assert_eq!(recovery_decision("offline", true, 9999, Some(true), None, None, RECOVER_COOLDOWN_SECS), EnsureOnline);
-        assert_eq!(recovery_decision("online", true, 10, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS), Noop);
+        assert_eq!(recovery_decision("degraded", true, 9999, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS, 0), EnsureOnline);
+        assert_eq!(recovery_decision("offline", true, 9999, Some(true), None, None, RECOVER_COOLDOWN_SECS, 0), EnsureOnline);
+        assert_eq!(recovery_decision("online", true, 10, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS, 0), Noop);
         // grace window right after server restart: NapCat reconnects itself
-        assert_eq!(recovery_decision("online", false, 30, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS), Noop);
+        assert_eq!(recovery_decision("online", false, 30, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS, 0), Noop);
         // WS absent past grace, container running (logged in or not) -> restart
-        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS), RestartContainer);
-        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false), None, RECOVER_COOLDOWN_SECS), RestartContainer);
-        assert_eq!(recovery_decision("online", false, 3600, Some(true), None, None, RECOVER_COOLDOWN_SECS), RestartContainer);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(true), None, RECOVER_COOLDOWN_SECS, 0), RestartContainer);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false), None, RECOVER_COOLDOWN_SECS, 0), RestartContainer);
+        assert_eq!(recovery_decision("online", false, 3600, Some(true), None, None, RECOVER_COOLDOWN_SECS, 0), RestartContainer);
         // container stopped / missing
-        assert_eq!(recovery_decision("degraded", false, 3600, Some(false), None, None, RECOVER_COOLDOWN_SECS), StartContainer);
-        assert_eq!(recovery_decision("offline", false, 3600, None, None, None, RECOVER_COOLDOWN_SECS), RecreateContainer);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(false), None, None, RECOVER_COOLDOWN_SECS, 0), StartContainer);
+        assert_eq!(recovery_decision("offline", false, 3600, None, None, None, RECOVER_COOLDOWN_SECS, 0), RecreateContainer);
         // cooldown bounds retries of a truly dead account
-        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false), Some(60), RECOVER_COOLDOWN_SECS), Noop);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false), Some(60), RECOVER_COOLDOWN_SECS, 1), Noop);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(true),
+            Some(RECOVER_COOLDOWN_SECS + 1), RECOVER_COOLDOWN_SECS, 1), RestartContainer);
+        // kicked / expired login: one restart tried, WebUI still not
+        // logged in past the quick-login window -> surface QR, even
+        // inside the restart cooldown; before the window, keep waiting
         assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false),
-            Some(RECOVER_COOLDOWN_SECS + 1), RECOVER_COOLDOWN_SECS), RestartContainer);
+            Some(QUICK_LOGIN_WINDOW_SECS), RECOVER_COOLDOWN_SECS, 1), SurfaceQr);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false),
+            Some(QUICK_LOGIN_WINDOW_SECS - 1), RECOVER_COOLDOWN_SECS, 1), Noop);
+        // first drop (no restart tried yet) still gets the quick-login try
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false),
+            Some(3600), RECOVER_COOLDOWN_SECS, 0), RestartContainer);
         // exponential cooldown: later attempts wait longer, capped at 1h
         assert_eq!(recovery_cooldown_secs(1), 600);
         assert_eq!(recovery_cooldown_secs(2), 1200);
         assert_eq!(recovery_cooldown_secs(3), 2400);
         assert_eq!(recovery_cooldown_secs(9), RECOVER_COOLDOWN_MAX_SECS);
-        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(false),
-            Some(900), recovery_cooldown_secs(2)), Noop);
+        assert_eq!(recovery_decision("degraded", false, 3600, Some(true), Some(true),
+            Some(900), recovery_cooldown_secs(2), 2), Noop);
         // non-online-expected states are not recovery's business
-        assert_eq!(recovery_decision("awaiting_qr", false, 3600, Some(true), Some(false), None, RECOVER_COOLDOWN_SECS), Noop);
-        assert_eq!(recovery_decision("archived", false, 3600, None, None, None, RECOVER_COOLDOWN_SECS), Noop);
+        assert_eq!(recovery_decision("awaiting_qr", false, 3600, Some(true), Some(false), None, RECOVER_COOLDOWN_SECS, 0), Noop);
+        assert_eq!(recovery_decision("archived", false, 3600, None, None, None, RECOVER_COOLDOWN_SECS, 0), Noop);
     }
     #[test]
     fn guild_parse_variants() {
