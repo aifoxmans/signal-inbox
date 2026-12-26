@@ -70,6 +70,14 @@ pub trait Store: Send + Sync {
     /// Atomic webchat mutations. An optional conversation revision guards concurrent claims.
     async fn commit_chat(&self, tid:Uuid, rows: Vec<ChatWrite>, guard:Option<(Uuid,i64)>)->Result<(),String>;
     async fn chat_find(&self, coll:&str, tid:Option<Uuid>, filter:serde_json::Value)->Result<Vec<serde_json::Value>,String>;
+    async fn chat_page(&self, tid:Uuid, filter:serde_json::Value, cursor:Option<Uuid>, after:bool, limit:usize)->Result<Vec<serde_json::Value>,String>{
+        let mut rows=self.chat_find("chat_messages",Some(tid),filter).await?;
+        rows.sort_by_key(|v|(v["ts_ms"].as_i64(),v["id"].as_str().unwrap_or_default().to_owned()));
+        let pos=cursor.and_then(|id|rows.iter().position(|v|v["id"]==serde_json::json!(id)));
+        let end=if after{rows.len()}else{pos.unwrap_or(rows.len())};
+        let start=if after{pos.map(|n|n+1).unwrap_or(0)}else{end.saturating_sub(limit)};
+        Ok(rows[start..end.min(start+limit)].to_vec())
+    }
     fn kind(&self) -> &'static str;
     async fn put(&self, coll: &str, id: Uuid, tenant_id: Uuid, data: serde_json::Value);
     async fn get(&self, coll: &str, id: Uuid) -> Option<serde_json::Value>;
@@ -204,10 +212,26 @@ impl Store for PostgresStore {
         let table=table_for(coll).ok_or("table")?;
         let mut tx=self.pool.begin().await.map_err(|_|"db")?;
         if let Some(t)=tid {Self::set_tenant_local(&mut tx,t).await.map_err(|_|"db")?;}
-        let sql=format!("SELECT payload FROM {table} WHERE ($1::uuid IS NULL OR tenant_id=$1) AND payload @> $2 AND ($2->>'id' IS NULL OR id=($2->>'id')::uuid)");
+        let sql=format!("SELECT payload FROM {table} WHERE ($1::uuid IS NULL OR tenant_id=$1) AND payload @> $2 AND ($2->>'hash' IS NULL OR payload->>'hash'=$2->>'hash') AND ($2->>'id' IS NULL OR id=($2->>'id')::uuid)");
         let data=sqlx::query_scalar(&sql).bind(tid).bind(filter).fetch_all(&mut *tx).await.map_err(|_|"db")?;
         tx.commit().await.map_err(|_|"db")?;
         Ok(data)
+    }
+    async fn chat_page(&self, tid:Uuid,filter:serde_json::Value,cursor:Option<Uuid>,after:bool,limit:usize)->Result<Vec<serde_json::Value>,String>{
+        let field=if filter.get("conversation").is_some(){"conversation"}else{"visitor"};
+        let scope=filter[field].as_str().ok_or("invalid scope")?;
+        let mut tx=self.pool.begin().await.map_err(|_|"db")?;
+        Self::set_tenant_local(&mut tx,tid).await.map_err(|_|"db")?;
+        let (op,order)=if after{(">","ASC")}else{("<","DESC")};
+        let sql=format!("SELECT payload FROM chat_messages WHERE tenant_id=$1 AND payload->>'{field}'=$2
+            AND ($3::uuid IS NULL OR ((payload->>'ts_ms')::bigint,id) {op}
+             (SELECT (payload->>'ts_ms')::bigint,id FROM chat_messages WHERE tenant_id=$1 AND id=$3 AND payload->>'{field}'=$2))
+            ORDER BY (payload->>'ts_ms')::bigint {order},id {order} LIMIT $4");
+        let mut rows=sqlx::query_scalar(&sql).bind(tid).bind(scope).bind(cursor).bind(limit as i64)
+            .fetch_all(&mut *tx).await.map_err(|_|"db")?;
+        tx.commit().await.map_err(|_|"db")?;
+        if !after{rows.reverse();}
+        Ok(rows)
     }
     fn kind(&self) -> &'static str { "postgres" }
     async fn put(&self, coll: &str, id: Uuid, tenant_id: Uuid, data: serde_json::Value) {

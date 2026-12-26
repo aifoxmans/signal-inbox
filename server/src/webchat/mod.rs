@@ -325,6 +325,9 @@ async fn visitor(st: &AppState, token: &str) -> ApiResult<V> {
     let deny = || unauthorized("invalid visitor session");
     let (tenant, secret) = token.split_once('.').ok_or_else(deny)?;
     let t = tenant.parse().map_err(|_| deny())?;
+    if secret.len() != 64 {
+        return Err(deny());
+    }
     let s = find(st, t, X, json!({"hash":sha256_hex(secret.as_bytes())}))
         .await?
         .pop()
@@ -372,7 +375,7 @@ async fn session(State(st): State<AppState>, Json(v): Json<V>) -> Reply {
         let member = val(&claims, "member");
         if member.is_empty()
             || claims["site"] != v["site"]
-            || !(1..=300).contains(&(number(&claims, "exp") - now_ts()))
+            || !((now_ts() + 1)..=(now_ts() + 300)).contains(&number(&claims, "exp"))
         {
             return Err(unauthorized("expired identity"));
         }
@@ -393,9 +396,23 @@ async fn session(State(st): State<AppState>, Json(v): Json<V>) -> Reply {
             }
         }
     } else if let Some(token) = v["resume"].as_str() {
-        let previous = visitor(&st, token).await?;
-        if previous["site"] != v["site"] {
+        let mut previous = visitor(&st, token).await?;
+        if previous["site"] != v["site"]
+            || previous["platform"] != v["platform"]
+            || val(&previous, "app_id") != val(&v, "app_id")
+        {
             return Err(unauthorized("wrong site"));
+        }
+        let page = json!(val(&v, "page")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(300)
+            .collect::<String>());
+        if previous["page"] != page {
+            previous["page"] = page;
+            commit(&st, t, vec![row(X, &previous)], None).await?;
         }
         return Ok(Json(
             json!({"token":token,"visitor":previous["visitor"],"site":public(&s)}),
@@ -415,6 +432,7 @@ async fn session(State(st): State<AppState>, Json(v): Json<V>) -> Reply {
 }
 async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Reply {
     let v = visitor(&st, bearer(&headers)).await?;
+    let _lock = st.chat.write.lock().await;
     let mut revoked = v.clone();
     revoked["expires"] = json!(now_ts() + 301);
     revoked["hash"] = V::Null;

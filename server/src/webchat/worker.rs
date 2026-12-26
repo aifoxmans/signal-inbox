@@ -87,15 +87,27 @@ async fn process(st: &AppState, t: Uuid, task: &V) -> ApiResult<()> {
     let c = load(st, t, C, key).await?;
     let text = val(&msg, "text");
     if s["enabled"] == true && c["status"] == "ai" && c["seq"] == task["seq"] {
-        let mut history = find(st, t, M, json!({"conversation":key,"role":"visitor"})).await?;
-        history.sort_by_key(|m| number(m, "seq"));
+        let mut history = st
+            .store
+            .chat_page(t, json!({"conversation":key}), None, false, 10)
+            .await
+            .map_err(db_error)?;
+        history.retain(|m| m["role"] == "visitor");
         let context = history
             .iter()
             .skip(history.len().saturating_sub(4))
             .map(|m| val(m, "text"))
             .collect::<Vec<_>>()
             .join("\n");
-        let reply = answer(st, t, site, &context).await;
+        let prompt = context
+            .chars()
+            .rev()
+            .take(1500)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<String>();
+        let reply = answer(st, t, site, &prompt).await;
         let _lock = st.chat.write.lock().await;
         let mut current = load(st, t, C, key).await?;
         if current["status"] == "ai"
@@ -150,11 +162,25 @@ async fn process(st: &AppState, t: Uuid, task: &V) -> ApiResult<()> {
 pub async fn run_tasks(st: &AppState, t: Uuid) {
     let mut jobs = find(st, t, T, json!({})).await.unwrap_or_default();
     jobs.sort_by_key(|j| number(j, "seq"));
+    // Process unrelated visitors concurrently but keep bursts in order per conversation.
+    use futures_util::{stream, StreamExt};
+    let mut groups: HashMap<String, Vec<V>> = HashMap::new();
     for task in jobs {
-        if process(st, t, &task).await.is_err() {
-            eprintln!("webchat task {} failed", rid(&task))
-        }
+        groups
+            .entry(val(&task, "conversation").into())
+            .or_default()
+            .push(task);
     }
+    stream::iter(groups.into_values())
+        .for_each_concurrent(8, |tasks| async move {
+            for task in tasks {
+                if process(st, t, &task).await.is_err() {
+                    eprintln!("webchat task {} failed", rid(&task));
+                    break;
+                }
+            }
+        })
+        .await;
 }
 pub fn start(st: AppState) {
     tokio::spawn(async move {
@@ -285,8 +311,8 @@ pub async fn lead(
         },
         &lead,
     );
+    pipeline::dispatch_high_score_alert(st, &lead).await;
     if !exists {
-        pipeline::dispatch_high_score_alert(st, &lead).await;
         pipeline::dispatch_webhooks(
             st,
             t,

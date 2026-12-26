@@ -506,3 +506,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS chat_member ON chat_visitors(tenant_id,(payloa
 CREATE UNIQUE INDEX IF NOT EXISTS chat_open ON chat_conversations(tenant_id,(payload->>'visitor')) WHERE payload->>'status' <> 'closed';
 CREATE UNIQUE INDEX IF NOT EXISTS chat_one_lead ON leads(tenant_id,(payload->>'community_external_id')) WHERE payload->>'platform'='webchat';
 CREATE INDEX IF NOT EXISTS chat_session_token ON chat_visitor_sessions((payload->>'hash'));
+CREATE UNIQUE INDEX IF NOT EXISTS chat_identity_once ON chat_visitor_sessions(tenant_id,(payload->>'nonce')) WHERE payload->>'nonce' IS NOT NULL;
+CREATE INDEX IF NOT EXISTS chat_thread_cursor ON chat_messages(tenant_id,(payload->>'conversation'),((payload->>'ts_ms')::bigint),id);
+CREATE INDEX IF NOT EXISTS chat_visitor_cursor ON chat_messages(tenant_id,(payload->>'visitor'),((payload->>'ts_ms')::bigint),id);
+CREATE INDEX IF NOT EXISTS chat_messages_filter ON chat_messages USING gin(payload jsonb_path_ops);
+CREATE INDEX IF NOT EXISTS chat_visitors_filter ON chat_visitors USING gin(payload jsonb_path_ops);

@@ -48,19 +48,12 @@ pub(super) async fn inbox(State(st): State<AppState>, Auth(c): Auth) -> Reply {
     Ok(Json(json!({"items":list,"agents":agents,"me":c.sub})))
 }
 async fn thread(st: &AppState, t: Uuid, filter: V, q: &V) -> ApiResult<Vec<V>> {
-    let mut rows = find(st, t, M, filter).await?;
-    rows.sort_by_key(|m| number(m, "ts_ms"));
-    let pos = |key| {
-        val(q, key)
-            .parse::<Uuid>()
-            .ok()
-            .and_then(|k| rows.iter().position(|m| rid(m) == k))
-    };
-    let end = pos("before").unwrap_or(rows.len());
-    let start = pos("after")
-        .map_or(end.saturating_sub(80), |i| i + 1)
-        .min(end);
-    Ok(rows[start..end].to_vec())
+    let after = !val(q, "after").is_empty();
+    let cursor = val(q, if after { "after" } else { "before" }).parse().ok();
+    st.store
+        .chat_page(t, filter, cursor, after, 80)
+        .await
+        .map_err(db_error)
 }
 pub(super) async fn history(
     State(st): State<AppState>,
@@ -85,7 +78,14 @@ pub(super) async fn visitor_history(
         .into_iter()
         .max_by_key(|v| number(v, "updated"))
         .unwrap_or_default();
-    let rows = thread(&st, t, f, &q).await?;
+    let mut rows = thread(&st, t, f, &q).await?;
+    for m in &mut rows {
+        if let Some(o) = m.as_object_mut() {
+            for k in ["visitor", "sender", "site", "client_id"] {
+                o.remove(k);
+            }
+        }
+    }
     Ok(Json(
         json!({"messages":rows,"conversation":conv["id"],"status":conv["status"],"online":!st.chat.online(t).is_empty(),
  "unread":number(&conv,"outgoing")-number(&conv,"seen"),"read":conv["agent_read"],"seq":conv["seq"]}),
@@ -167,6 +167,16 @@ pub(super) async fn append(
     if role == "visitor" {
         c["incoming"] = json!(number(&c, "incoming") + 1);
         c["last_text"] = c["preview"].clone();
+        if c["status"] == "human" {
+            if let Ok(assignee) = id(&c, "assignee") {
+                if !st.chat.online(t).contains(&assignee)
+                    && now - number(&c, "assigned_at") > 60_000
+                {
+                    c["assignee"] = V::Null;
+                    c["status"] = json!("waiting");
+                }
+            }
+        }
         let site = load(st, t, S, id(&c, "site")?).await?;
         let task = json!({"id":uid(),"conversation":c["id"],"site":c["site"],"message":msg["id"],"seq":seq,"binding":if site["bound"]==true{site["binding"].clone()}else{V::Null}});
         writes.push(row(T, &task));
@@ -271,6 +281,7 @@ pub(super) async fn action(State(st): State<AppState>, Auth(a): Auth, Json(v): J
         _ if c["status"] == "closed" => return Err(conflict("CLOSED", "会话已结束")),
         "claim" if free => {
             c["status"] = json!("human");
+            c["assigned_at"] = json!(chrono::Utc::now().timestamp_millis());
             c["assignee"] = json!(a.sub);
             c["handoff"] = json!(true)
         }
@@ -282,6 +293,7 @@ pub(super) async fn action(State(st): State<AppState>, Auth(a): Auth, Json(v): J
             if u.tenant_id != t {
                 return Err(not_found("agent"));
             }
+            c["assigned_at"] = json!(chrono::Utc::now().timestamp_millis());
             c["assignee"] = json!(target);
         }
         "close" if mine || free => {
