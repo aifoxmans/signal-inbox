@@ -31,14 +31,17 @@ fn secure(raw: &str) -> bool {
                     && u.host_str() == Some("127.0.0.1")))
     })
 }
+mod settings;
+pub(super) use settings::{probe, reset, save_settings, settings};
 struct Control {
+    tenant: bool,
     base: String,
     token: String,
     bucket: String,
     prefix: String,
 }
 impl Control {
-    fn config() -> ApiResult<Self> {
+    fn defaults() -> Self {
         let get = |name, default: &str| {
             env::var(name)
                 .unwrap_or_else(|_| default.to_owned())
@@ -53,6 +56,22 @@ impl Control {
             .trim_matches('/')
             .to_owned();
         let token = get("S3_CENTER_TOKEN", "");
+        Self {
+            base,
+            token,
+            bucket,
+            prefix,
+            tenant: false,
+        }
+    }
+    fn checked(self) -> ApiResult<Self> {
+        let Self {
+            base,
+            token,
+            bucket,
+            prefix,
+            ..
+        } = &self;
         if token.is_empty()
             || !secure(&base)
             || bucket.is_empty()
@@ -66,12 +85,7 @@ impl Control {
                 "未配置 S3C 附件存储",
             ));
         }
-        Ok(Self {
-            base,
-            token,
-            bucket,
-            prefix,
-        })
+        Ok(self)
     }
     async fn call(&self, method: Method, path: &str, body: V, idem: Option<&str>) -> ApiResult<V> {
         static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -191,7 +205,7 @@ pub(super) async fn create(
     if !(24..=MAX_BYTES).contains(&size) || !(8..=120).contains(&nonce.len()) {
         return Err(bad_request("IMAGE", "文件大小或上传编号不正确"));
     }
-    let ctrl = Control::config()?;
+    let mut ctrl = Control::config(&st, t).await?;
     st.chat.limit(format!("upload{owner}"), 12)?;
     let digest = sha256_hex(format!("{t}/{owner}/{nonce}").as_bytes());
     let file = Uuid::parse_str(&digest[..32]).map_err(|_| invalid())?;
@@ -208,11 +222,12 @@ pub(super) async fn create(
             {
                 return Err(conflict("UPLOAD_CONFLICT", "请重新选择文件"));
             }
+            ctrl = Control::for_file(&st, t, &existing).await?;
             existing
         } else {
             let a = json!({
                 "id":file, "idempotency":uid(), "owner":owner, "visitor":(!agent).then_some(owner),
-                "storage":"s3c", "bucket":ctrl.bucket, "key":format!("{}/{t}/{file}.{ext}",ctrl.prefix),
+                "storage":"s3c","tenant_storage":ctrl.tenant, "bucket":ctrl.bucket, "key":format!("{}/{t}/{file}.{ext}",ctrl.prefix),
                 "mime":mime, "size":size, "created":now_ts(), "state":"pending"
             });
             commit(&st, t, vec![row(A, &a)], None).await?;
@@ -265,7 +280,7 @@ pub(super) async fn complete(
         return Err(not_found("file"));
     }
     if a["state"] != "committed" {
-        let ctrl = Control::config()?;
+        let ctrl = Control::for_file(&st, t, &a).await?;
         let path = format!("uploads/{}", remote_id(&a)?);
         let response = match ctrl
             .call(Method::POST, &format!("{path}/complete"), V::Null, None)
@@ -299,7 +314,8 @@ pub(super) async fn access(
     if a["state"] != "committed" {
         return Err(not_found("file"));
     }
-    let r = Control::config()?
+    let r = Control::for_file(&st, t, &a)
+        .await?
         .call(
             Method::POST,
             "objects/presign",
@@ -327,7 +343,7 @@ pub(super) async fn abort(
     if a["owner"] != json!(owner) || a["storage"] != "s3c" || a["state"] != "pending" {
         return Err(not_found("upload"));
     }
-    let ctrl = Control::config()?;
+    let ctrl = Control::for_file(&st, t, &a).await?;
     let path = format!("uploads/{}", remote_id(&a)?);
     let info = ctrl.call(Method::GET, &path, V::Null, None).await?;
     if info["status"] == "committed" {
@@ -361,7 +377,7 @@ pub(super) async fn purge(st: &AppState, t: Uuid, file: Uuid) -> ApiResult<()> {
     if a["state"] != "deleting" {
         return Ok(());
     }
-    let ctrl = Control::config()?;
+    let ctrl = Control::for_file(st, t, &a).await?;
     if !a["remote_id"].is_null() && a["previous"] != "committed" {
         let path = format!("uploads/{}", remote_id(&a)?);
         match ctrl.call(Method::GET, &path, V::Null, None).await {
@@ -394,14 +410,14 @@ pub(super) async fn archive(
     data: Vec<u8>,
     mime: &str,
 ) -> ApiResult<V> {
-    let ctrl = Control::config()?;
+    let ctrl = Control::config(st, t).await?;
     let id = uid();
     let ext = match mime {
         "image/png" => "png",
         "image/webp" => "webp",
         _ => "jpg",
     };
-    let mut a = json!({"id":id,"storage":"s3c","bucket":ctrl.bucket,"idempotency":message,
+    let mut a = json!({"id":id,"storage":"s3c","tenant_storage":ctrl.tenant,"bucket":ctrl.bucket,"idempotency":message,
  "key":format!("{}/{t}/channels/{message}.{ext}",ctrl.prefix),"mime":mime,
  "size":data.len(),"created":now_ts(),"state":"pending"});
     {

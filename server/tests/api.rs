@@ -1633,3 +1633,76 @@ async fn telegram_enrolled_private_chat() {
     assert_eq!(call(&app,"POST",&path,auth,Some(json!({"action":"off"}))).await.0,200);
     assert_eq!(handle_inbound(&st,&s,msg(42)).await,"private_dropped");
 }
+
+#[tokio::test]
+async fn storage_and_audit_memory() {
+    let (app, st)=test_app();
+    settings_flow(app, st).await;
+}
+#[cfg(feature="postgres")]
+#[tokio::test]
+async fn storage_and_audit_postgres() {
+    if let Ok(url)=std::env::var("TEST_DATABASE_URL"){
+        let pg=signal_inbox::store::PostgresStore::connect(&url).await.unwrap();
+        let st=AppState::new(Config::default(),std::sync::Arc::new(pg));
+        settings_flow(build_app(st.clone()), st).await;
+    }
+}
+async fn settings_flow(app:Router, st:AppState) {
+    use signal_inbox::auth::{issue_token, verify_token};
+    use uuid::Uuid;
+    let token=register(&app,&format!("{}@example.test",Uuid::new_v4())).await;
+    let t=verify_token(&st.config.jwt_secret,&token).unwrap().tid;
+    let auth=Some(token.as_str());
+    let member=issue_token(&st.config.jwt_secret,Uuid::new_v4(),t,"member");
+    let other_id=Uuid::new_v4();
+    let other=issue_token(&st.config.jwt_secret,Uuid::new_v4(),other_id,"owner");
+    let path="/api/s3c-settings";
+    let (_,defaults)=call(&app,"GET",path,auth,None).await;
+    let mut body=json!({"base_url":defaults["base_url"],"bucket":"assets","prefix":"trial/","token":"private-storage-value"});
+    assert_eq!(call(&app,"PUT",path,Some(&member),Some(body.clone())).await.0,403);
+    assert_eq!(call(&app,"PUT",path,auth,Some(body.clone())).await.0,200);
+    let record=st.store.get("s3c_settings",t).await.unwrap();
+    assert!(record["secret"].as_str().unwrap().starts_with("v1:"));
+    assert!(!record.to_string().contains("private-storage-value"));
+    body["token"]=json!("");
+    assert_eq!(call(&app,"PUT",path,auth,Some(body.clone())).await.0,200);
+    body["base_url"]=json!("https://untrusted.invalid");
+    assert_eq!(call(&app,"PUT",path,auth,Some(body)).await.0,400);
+    let (_,view)=call(&app,"GET",path,auth,None).await;
+    assert_eq!(view["prefix"],"trial");
+    assert!(view["secret"].is_null() && view["token"].is_null());
+    assert_ne!(call(&app,"GET",path,Some(&other),None).await.1["source"],"tenant");
+    assert!(!call(&app,"GET","/api/audit-logs",auth,None).await.1.to_string().contains("private-storage-value"));
+    assert_eq!(call(&app,"DELETE",path,auth,None).await.0,200);
+    assert_eq!(call(&app,"GET",path,auth,None).await.1,defaults);
+    for tid in [t,t,t,other_id] {
+        let id=Uuid::new_v4();
+        st.store.put("audit_logs",id,tid,json!({"id":id,"tenant_id":tid,"action":"zz.event","detail":{"long":"x".repeat(300)},"created_at":"2020-01-02T12:00:00Z"})).await;
+    }
+    let page="/api/audit-logs?page=1&action=zz.&from=2020-01-02&to=2020-01-02&limit=2";
+    let (status,a)=call(&app,"GET",page,auth,None).await;
+    assert_eq!(status,200,"{a}");
+    let items=a["items"].as_array().unwrap();
+    assert_eq!(items.len(),2);
+    assert!(items[0]["detail"].is_null());
+    assert_eq!(items[0]["preview"].as_str().unwrap().len(),100);
+    let detail=format!("/api/audit-logs/{}",items[0]["id"].as_str().unwrap());
+    assert_eq!(call(&app,"GET",&detail,Some(&other),None).await.0,404);
+    let next=format!("{page}&cursor={}",a["next_cursor"].as_str().unwrap());
+    let b=call(&app,"GET",&next,auth,None).await.1;
+    assert_eq!(b["items"].as_array().unwrap().len(),1);
+    assert!(!items.contains(&b["items"][0]));
+    assert!(b["next_cursor"].is_null());
+    signal_inbox::audit::scheduled(&st,t).await.unwrap();
+    assert_eq!(call(&app,"GET",&detail,auth,None).await.1["detail"]["long"].as_str().unwrap().len(),300);
+    let rule=json!({"days":7,"enabled":true});
+    assert_eq!(call(&app,"PUT","/api/audit-settings",Some(&member),Some(rule.clone())).await.0,403);
+    assert_eq!(call(&app,"POST","/api/audit-cleanup",auth,Some(rule.clone())).await.0,400);
+    assert_eq!(call(&app,"PUT","/api/audit-settings",auth,Some(rule)).await.0,200);
+    signal_inbox::audit::scheduled(&st,t).await.unwrap();
+    assert_eq!(call(&app,"GET",&detail,auth,None).await.0,404);
+    assert_eq!(call(&app,"GET",page,Some(&other),None).await.1["items"].as_array().unwrap().len(),1);
+    assert_eq!(call(&app,"GET","/api/audit-logs?action=audit.cleaned",auth,None).await.1[0]["detail"]["deleted"],3);
+    assert_eq!(call(&app,"POST","/api/audit-cleanup",Some(&other),Some(json!({"days":1,"confirm":true}))).await.1["deleted"],1);
+}

@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod error;
@@ -172,7 +173,10 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/alert-settings", get(r::get_alert_settings).put(r::put_alert_settings))
         .route("/api/suppressions", get(r::list_suppressions).post(r::create_suppression))
         .route("/api/suppressions/:id", delete(r::delete_suppression))
-        .route("/api/audit-logs", get(r::list_audit_logs))
+        .route("/api/audit-logs", get(audit::list))
+        .route("/api/audit-logs/:id", get(audit::detail))
+        .route("/api/audit-settings", get(audit::settings).put(audit::save))
+        .route("/api/audit-cleanup", post(audit::manual))
         .route("/api/health/connections", get(r::health_connections))
         .route("/api/stats/roi", get(r::stats_roi))
         .route("/api/stats/weekly-report", get(r::stats_weekly_report))
@@ -201,6 +205,7 @@ pub fn build_app(state: AppState) -> Router {
 
 /// Background tasks: job worker, QR reaper, health check, hourly digest check.
 pub fn spawn_background(state: AppState) {
+    audit::start(state.clone());
     webchat::start(state.clone());
     pipeline::spawn_worker(state.clone());
     realtime::spawn_watcher(state.clone());

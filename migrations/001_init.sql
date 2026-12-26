@@ -466,6 +466,7 @@ CREATE INDEX IF NOT EXISTS idx_communities_source ON communities(source_id, exte
 CREATE INDEX IF NOT EXISTS idx_keywords_tenant_kind ON keywords(tenant_id, kind) WHERE enabled;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_tenant_links_erp ON tenant_links(erp_tenant_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON users(email);
+CREATE INDEX IF NOT EXISTS idx_audit_cursor ON audit_logs(tenant_id, (payload->>'created_at') DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_tenant_created ON audit_logs(tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_deliveries_tenant_created ON webhook_deliveries(tenant_id, created_at DESC);
 
@@ -490,7 +491,7 @@ CREATE POLICY tenant_isolation ON llm_settings
 DO $$
 DECLARE t text;
 BEGIN
- FOREACH t IN ARRAY ARRAY['channel_rooms','channel_events','chat_sites','chat_visitors','chat_visitor_sessions','chat_conversations',
+ FOREACH t IN ARRAY ARRAY['s3c_settings','audit_settings','channel_rooms','channel_events','chat_sites','chat_visitors','chat_visitor_sessions','chat_conversations',
  'chat_messages','chat_read_cursors','chat_knowledge','chat_quick_replies','chat_tasks','chat_attachments'] LOOP
    EXECUTE format('CREATE TABLE IF NOT EXISTS %I (id uuid PRIMARY KEY, tenant_id uuid NOT NULL,
      payload jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())',t);

@@ -1448,26 +1448,6 @@ pub async fn delete_suppression(State(state): State<AppState>, Auth(c): Auth,
     Ok(Json(json!({"ok": true})))
 }
 
-pub async fn list_audit_logs(State(state): State<AppState>, Auth(c): Auth,
-    Query(q): Query<HashMap<String, String>>) -> Json<Value> {
-    let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100).min(500);
-    let mut logs: Vec<AuditLog> = list_typed(&*state.store, "audit_logs", Some(c.tid)).await;
-    logs.retain(|l| audit_matches(l, q.get("action").map(|s| s.as_str()),
-        q.get("from").map(|s| s.as_str()), q.get("to").map(|s| s.as_str())));
-    logs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    logs.truncate(limit);
-    Json(json!(logs))
-}
-
-pub fn audit_matches(l: &AuditLog, action: Option<&str>, from: Option<&str>,
-    to: Option<&str>) -> bool {
-    if let Some(a) = action { if !a.is_empty() && !l.action.contains(a) { return false; } }
-    let day = l.created_at.get(..10).unwrap_or("");
-    if let Some(f) = from { if !f.is_empty() && day < &f[..10.min(f.len())] { return false; } }
-    if let Some(t) = to { if !t.is_empty() && day > &t[..10.min(t.len())] { return false; } }
-    true
-}
-
 pub async fn health_connections(State(state): State<AppState>, Auth(c): Auth) -> Json<Value> {
     let channels = build_channels(&state, c.tid).await;
     Json(json!(channels.iter().map(|ch| json!({
@@ -1622,18 +1602,12 @@ mod tests {
         assert!(!valid_lead_transition("replied", "new")); // backwards
     }
     #[test]
-    fn channel_status_and_audit_filter() {
+    fn channel_status_and_mask() {
         assert_eq!(normalize_status("online"), "online");
         assert_eq!(normalize_status("needs_verify"), "awaiting_verify");
         assert_eq!(normalize_status("login_expired"), "awaiting_verify");
         assert_eq!(normalize_status("archived"), "archived");
         assert_eq!(normalize_status("whatever"), "offline");
         assert_eq!(mask_api_key("sk-abcdef1234"), "sk-…1234");
-        let l = AuditLog { id: Uuid::new_v4(), tenant_id: Uuid::new_v4(),
-            actor_id: None, action: "qq.instance_created".into(),
-            detail: json!({}), created_at: "2026-12-11T10:00:00Z".into() };
-        assert!(audit_matches(&l, Some("qq."), Some("2026-12-11"), Some("2026-12-11")));
-        assert!(!audit_matches(&l, Some("lead."), None, None));
-        assert!(!audit_matches(&l, None, Some("2026-12-12"), None));
     }
 }

@@ -43,6 +43,8 @@ pub fn table_for(coll: &str) -> Option<&'static str> {
         "webhook_deliveries" => "webhook_deliveries",
         "billing_orders" => "billing_orders",
         "erp_tickets" => "erp_tickets",
+        "s3c_settings" => "s3c_settings",
+        "audit_settings" => "audit_settings",
         "channel_rooms" => "channel_rooms",
         "channel_events" => "channel_events",
         "chat_sites" => "chat_sites",
@@ -59,7 +61,7 @@ pub fn table_for(coll: &str) -> Option<&'static str> {
     })
 }
 pub const ALL_COLLECTIONS: &[&str] = &[
-    "channel_rooms", "channel_events", "chat_sites", "chat_visitors", "chat_visitor_sessions", "chat_conversations", "chat_messages", "chat_read_cursors", "chat_knowledge", "chat_quick_replies", "chat_tasks", "chat_attachments",
+    "s3c_settings", "audit_settings", "channel_rooms", "channel_events", "chat_sites", "chat_visitors", "chat_visitor_sessions", "chat_conversations", "chat_messages", "chat_read_cursors", "chat_knowledge", "chat_quick_replies", "chat_tasks", "chat_attachments",
     "tenants", "users", "memberships", "tenant_links", "entitlements", "sources",
     "communities", "keyword_packs", "keywords", "offer_profiles", "messages_seen",
     "leads", "lead_events", "lead_feedback", "jobs", "alerts", "alert_settings",
@@ -67,8 +69,9 @@ pub const ALL_COLLECTIONS: &[&str] = &[
     "webhooks", "webhook_deliveries", "billing_orders", "erp_tickets",
 ];
 
+pub mod audit;
 #[async_trait]
-pub trait Store: Send + Sync {
+pub trait Store: Send + Sync + audit::AuditStore {
     /// Atomic webchat mutations. An optional conversation revision guards concurrent claims.
     async fn commit_chat(&self, tid:Uuid, rows: Vec<ChatWrite>, guard:Option<(Uuid,i64)>)->Result<(),String>;
     async fn chat_find(&self, coll:&str, tid:Option<Uuid>, filter:serde_json::Value)->Result<Vec<serde_json::Value>,String>;

@@ -95,6 +95,13 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/chat/:site", get(chat_page))
         .merge(dialog::routes())
+        .route(
+            "/api/s3c-settings",
+            get(storage::settings)
+                .put(storage::save_settings)
+                .delete(storage::reset),
+        )
+        .route("/api/s3c-settings/test", post(storage::probe))
         .route("/api/webchat/sites", get(sites).post(save_site))
         .route("/api/webchat/sites/:site/apps", get(apps))
         .route("/api/webchat/sites/:site/signing-key", post(signing_key))
@@ -136,7 +143,7 @@ fn rid(v: &V) -> Uuid {
 fn uid() -> Uuid {
     Uuid::new_v4()
 }
-fn admin(c: &Claims) -> ApiResult<()> {
+pub(crate) fn admin(c: &Claims) -> ApiResult<()> {
     if !matches!(c.role.as_str(), "owner" | "admin" | "platform_admin") {
         return Err(forbidden("ADMIN", "需要管理员权限"));
     }
