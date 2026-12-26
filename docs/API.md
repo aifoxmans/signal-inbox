@@ -147,7 +147,7 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 
 | 方法和路径 | 行为 |
 |---|---|
-| GET / POST /api/webchat/sites | 列表、创建或依 id 更新。bound 控制绑定，enabled 控制对外开放，rotate 轮换密钥。保存接口仅在创建与轮换时返回 signing_key。logo 允许 HTTPS 或 WebP、PNG、JPEG、GIF 的 Base64 数据 URL，最大 256 KiB（解码后） |
+| GET / POST /api/webchat/sites | 列表、创建或依 id 更新。bound 控制绑定，enabled 控制对外开放，rotate 轮换密钥。保存接口仅在创建与轮换时返回 signing_key。logo 允许 HTTPS 或 WebP、PNG、JPEG、GIF 的 Base64（可省略数据 URL 前缀），最大 256 KiB（解码后） |
 | POST /api/webchat/sites/{id}/signing-key | 当前租户管理员读取 signing_key。响应禁止缓存并记录读取审计 |
 | GET /api/webchat/sites/{id}/apps | origins、wechat 和 alipay 接入配置 |
 | GET /api/webchat/conversations | 返回 items、agents 和 me |

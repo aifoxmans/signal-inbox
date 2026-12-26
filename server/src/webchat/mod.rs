@@ -282,34 +282,36 @@ fn site_logo(value: &str) -> ApiResult<String> {
     if raw.len() > MAX * 2 {
         return Err(invalid());
     }
-    let (head, data) = raw.split_once(',').ok_or_else(invalid)?;
+    let (declared, data) = match raw.split_once(',') {
+        Some((header, data)) => (Some(header), data),
+        None => (None, raw),
+    };
     let data: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let bytes = STANDARD
         .decode(&data)
         .or_else(|_| STANDARD_NO_PAD.decode(&data))
         .map_err(|_| invalid())?;
-    if bytes.len() > MAX || bytes.len() < 16 {
+    if !(16..=MAX).contains(&bytes.len()) {
         return Err(invalid());
     }
-    let kind = match head.to_ascii_lowercase().as_str() {
-        "data:image/webp;base64" if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" => {
-            "webp"
-        }
-        "data:image/png;base64"
-            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" =>
-        {
-            "png"
-        }
-        "data:image/jpeg;base64" | "data:image/jpg;base64"
-            if bytes.starts_with(b"\xff\xd8\xff") && bytes.ends_with(b"\xff\xd9") =>
-        {
-            "jpeg"
-        }
-        "data:image/gif;base64" if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") => {
-            "gif"
-        }
-        _ => return Err(invalid()),
+    let kind = if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        "png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") && bytes.ends_with(b"\xff\xd9") {
+        "jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "gif"
+    } else {
+        return Err(invalid());
     };
+    if let Some(header) = declared {
+        if !(header.eq_ignore_ascii_case(&format!("data:image/{kind};base64"))
+            || kind == "jpeg" && header.eq_ignore_ascii_case("data:image/jpg;base64"))
+        {
+            return Err(invalid());
+        }
+    }
     Ok(format!(
         "data:image/{kind};base64,{}",
         STANDARD.encode(bytes)

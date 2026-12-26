@@ -53,6 +53,22 @@ function useSites(all = false) {
   return { sites, key, picker, select, reload };
 }
 const blank = <Empty text="从创建客服站点开始" hint="进入站点管理，创建站点后即可接待访客。" />;
+function normalizeLogo(input: string) {
+  const value = input.trim();
+  if (/^https:\/\//i.test(value)) return value;
+  const data = value.replace(/\s/g, '');
+  // Identify common pasted raw Base64 prefixes for preview. The server verifies the decoded bytes.
+  const type = data.startsWith('UklGR')
+    ? 'webp'
+    : data.startsWith('iVBORw0KGgo')
+      ? 'png'
+      : data.startsWith('/9j/')
+        ? 'jpeg'
+        : data.startsWith('R0lGOD')
+          ? 'gif'
+          : '';
+  return type ? 'data:image/' + type + ';base64,' + data : data;
+}
 function snippet(site: any) {
   return '<script async src="' + location.origin + '/widget.js" data-site-id="' + site.id + '"></script>';
 }
@@ -217,11 +233,13 @@ export function Sites() {
                   placeholder="HTTPS 地址或 data:image/webp;base64,…"
                   value={site.logo || ''}
                   onChange={(e) => {
-                    const v = e.target.value;
-                    edit('logo', /^\s*data:/i.test(v) ? v.replace(/\s/g, '') : v.trim());
+                    edit('logo', normalizeLogo(e.target.value));
                   }}
                 />
-                <small>支持 WebP、PNG、JPEG 和 GIF，Base64 图片最大 256 KiB。留空使用默认头像。</small>
+                <small>
+                  可直接粘贴 WebP、PNG、JPEG 或 GIF 的 Base64，带或不带前缀均可。图片最大 256
+                  KiB，留空使用默认头像。
+                </small>
               </label>
               <div className="row">
                 <Switch checked={site.enabled} onChange={(v) => edit('enabled', v)} />

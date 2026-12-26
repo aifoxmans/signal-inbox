@@ -1396,6 +1396,10 @@ async fn webchat_flow(app:Router,st:AppState){
  let saved=call(&app,"POST","/api/webchat/sites",owner,Some(update)).await;
  assert_eq!(saved.0,200);
  assert_eq!(saved.1["logo"],format!("data:image/png;base64,{png}"));
+ let raw=call(&app,"POST","/api/webchat/sites",owner,Some(json!({"id":id,"logo":png}))).await;
+ assert_eq!(raw.1["logo"],saved.1["logo"]);
+ let mismatch=json!({"id":id,"logo":format!("data:image/webp;base64,{png}")});
+ assert_eq!(call(&app,"POST","/api/webchat/sites",owner,Some(mismatch)).await.0,400);
  let too_large=json!({"id":id,"logo":format!("data:image/png;base64,{}{}", &png[..32],"A".repeat(350000))});
  assert_eq!(call(&app,"POST","/api/webchat/sites",owner,Some(too_large)).await.0,400);
  let read_key=format!("/api/webchat/sites/{}/signing-key",id.as_str().unwrap());
