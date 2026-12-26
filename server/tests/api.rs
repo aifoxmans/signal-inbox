@@ -1388,6 +1388,19 @@ async fn webchat_flow(app:Router,st:AppState){
  let (status,site)=call(&app,"POST","/api/webchat/sites",owner,Some(json!({"name":"Shop","wechat":["wx123"]}))).await;
  assert_eq!(status,200,"{site}");
  let id=&site["id"];
+ for logo in ["data:image/svg+xml;base64,PHN2Zy8+", "data:image/webp;base64,broken", "javascript:example()"]{
+     assert_eq!(call(&app,"POST","/api/webchat/sites",owner,Some(json!({"id":id,"logo":logo}))).await.0,400);
+ }
+ let read_key=format!("/api/webchat/sites/{}/signing-key",id.as_str().unwrap());
+ let initial=site["signing_key"].as_str().unwrap();
+ let recovered=call(&app,"POST",&read_key,owner,None).await;
+ assert_eq!(recovered.0,200);
+ assert!(recovered.1["signing_key"]==initial);
+ assert_eq!(call(&app,"POST",&read_key,Some(&other),None).await.0,404);
+ let member=signal_inbox::auth::issue_token(&st.config.jwt_secret,uuid::Uuid::new_v4(),site["tenant"].as_str().unwrap().parse().unwrap(),"member");
+ assert_eq!(call(&app,"POST",&read_key,Some(&member),None).await.0,403);
+ assert!(!call(&app,"GET","/api/webchat/sites",owner,None).await.1.to_string().contains(initial));
+ assert!(!call(&app,"GET","/api/export",owner,None).await.1.to_string().contains(initial));
  let (_,me)=call(&app,"GET","/api/me",owner,None).await;
  let tid=me["tenant"]["id"].as_str().unwrap().parse().unwrap();
  let (_,guest)=call(&app,"POST","/api/public/chat/session",None,Some(json!({"site":id,"platform":"wechat","app_id":"wx123"}))).await;

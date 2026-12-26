@@ -23,6 +23,10 @@ services:
       dockerfile: Dockerfile
     environment:
       CHAT_FILE_DIR: /data/chat-files
+      S3_CENTER_BASE_URL: ${S3_CENTER_BASE_URL:-https://s3-api.aiid.qzz.io}
+      S3_CENTER_TOKEN: ${S3_CENTER_TOKEN:-}
+      S3_CENTER_BUCKET: ${S3_CENTER_BUCKET:-assets}
+      S3_CENTER_PREFIX: ${S3_CENTER_PREFIX:-signal-inbox/}
       PORT: "8080"
       STORE: ${STORE:-postgres}
       DATABASE_URL: postgres://${POSTGRES_USER:-signal}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-signal_inbox}

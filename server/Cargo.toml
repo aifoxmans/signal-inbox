@@ -21,12 +21,13 @@ postgres = ["dep:sqlx"]
 telegram-mtproto = ["dep:grammers-client", "dep:grammers-mtsender", "dep:grammers-crypto"]
 
 [dependencies]
-axum = { version = "0.7", features = ["ws", "macros", "multipart"] }
+axum = { version = "0.7", features = ["ws", "macros"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 aho-corasick = "1"
+base64 = "0.22"
 sha2 = "0.10"
 hmac = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

@@ -160,7 +160,7 @@ export function Sites() {
           )}
           {secret && (
             <div className="alert warn">
-              签名密钥仅显示一次，请交给网站后端妥善保存。
+              请将签名密钥交给业务后端妥善保存。管理员之后可在「会员签名」中再次复制。
               <Copy value={secret} />
             </div>
           )}
@@ -183,7 +183,6 @@ export function Sites() {
               <div className="grid2">
                 {[
                   ['name', '站点名称'],
-                  ['logo', '头像 HTTPS 地址'],
                   ['welcome', '欢迎语（留空自动翻译）'],
                   ['offline', '离线提示（留空使用默认文案）'],
                 ].map(([k, title]) => (
@@ -211,6 +210,19 @@ export function Sites() {
                   />
                 </label>
               </div>
+              <label>
+                站点头像
+                <textarea
+                  rows={2}
+                  placeholder="HTTPS 地址或 data:image/webp;base64,…"
+                  value={site.logo || ''}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    edit('logo', /^\s*data:/i.test(v) ? v.replace(/\s/g, '') : v.trim());
+                  }}
+                />
+                <small>支持 WebP、PNG、JPEG 和 GIF，Base64 图片最大 256 KiB。留空使用默认头像。</small>
+              </label>
               <div className="row">
                 <Switch checked={site.enabled} onChange={(v) => edit('enabled', v)} />
                 开放访客接入
@@ -222,7 +234,12 @@ export function Sites() {
                 )}
               </div>
               <div className="sc-preview">
-                <strong style={{ background: site.color }}>{site.name || '在线客服'}</strong>
+                <strong style={{ background: site.color }}>
+                  {/^(https:\/\/|data:image\/(webp|png|jpe?g|gif);base64,)/i.test(site.logo || '') && (
+                    <img src={site.logo} alt="头像预览" referrerPolicy="no-referrer" />
+                  )}
+                  {site.name || '在线客服'}
+                </strong>
                 <p>{site.welcome || '你好，有什么可以帮你？'}</p>
               </div>
             </>
@@ -262,7 +279,10 @@ export function Sites() {
                   onChange={(e) => edit(app, e.target.value.split('\n'))}
                 />
               </label>
-              <p>在平台后台配置请求、上传、下载域名及 WebSocket 域名。网页接入另需配置业务域名。</p>
+              <p>
+                配置客服 HTTPS 和 WSS 域名，并把 S3C
+                所有候选存储域名加入请求、下载白名单。网页接入另需配置业务域名。
+              </p>
               <Copy value={location.origin + '\n' + location.origin.replace('https:', 'wss:')} />
               <Copy
                 value={JSON.stringify({
@@ -279,6 +299,28 @@ export function Sites() {
           {tab === 5 && (
             <>
               <p>会员 ID 由业务后端签名。请勿在网页或小程序内保存签名密钥。</p>
+              <button
+                className="btn primary"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const result = await api.post(base + 'sites/' + site.id + '/signing-key');
+                    try {
+                      await navigator.clipboard.writeText(result.signing_key);
+                      toast('已复制当前密钥，原签名继续有效', 'ok');
+                    } catch {
+                      window.prompt('浏览器禁止自动复制，请手动复制当前签名密钥', result.signing_key);
+                    }
+                  } catch (e) {
+                    showError(e);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                复制当前签名密钥
+              </button>
               <Copy
                 value={`const payload = JSON.stringify({site:"${site.id}", member:String(user.id), name:user.name, nonce:crypto.randomUUID(), exp:Math.floor(Date.now()/1000)+120})
 const signature = crypto.createHmac("sha256", process.env.CHAT_SECRET).update(payload).digest("hex")

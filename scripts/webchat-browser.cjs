@@ -18,7 +18,11 @@ const root = 'http://127.0.0.1:8080';
     email: 'browser@example.test',
     password: 'testing-only',
   });
-  const { id } = await api('webchat/sites', { name: 'Store', origins: ['http://127.0.0.1:8089'] }, token);
+  const { id, signing_key } = await api(
+    'webchat/sites',
+    { name: 'Store', origins: ['http://127.0.0.1:8089'] },
+    token,
+  );
   const host = createServer((_, res) =>
     res.end('<script src="' + root + '/widget.js" data-site-id="' + id + '"></script>'),
   );
@@ -61,7 +65,9 @@ const root = 'http://127.0.0.1:8080';
     await admin.screenshot({ path: 'desk.png' });
     await guest.screenshot({ path: 'mobile.png' });
     await frame.locator('input[type=file]').setInputFiles('mobile.png');
-    await admin.locator('.sc-line img').waitFor();
+    await admin.waitForFunction(() => document.querySelector('.sc-line img')?.naturalWidth === 375);
+    await admin.locator('input[type=file]').setInputFiles('mobile.png');
+    await frame.locator('.sc-line img').nth(1).waitFor();
     await guest.reload();
     await guest.locator('button').click();
     await frame.getByText('From support').waitFor();
@@ -77,6 +83,26 @@ const root = 'http://127.0.0.1:8080';
     await admin.getByRole('button', { name: '发布', exact: true }).click();
     await admin.locator('.sc-item').filter({ hasText: 'Where?' }).waitFor();
     await admin.goto(root + '/#/sites');
+    const logo = await admin.evaluate(() => {
+      const c = document.createElement('canvas');
+      const ctx = c.getContext('2d');
+      for (let i = 0; i < 50; i++) ctx.fillText('客服' + i, i * 5, i * 3);
+      return c.toDataURL('image/webp');
+    });
+    assert.ok(logo.startsWith('data:image/webp;base64,') && logo.length > 500);
+    await admin.getByLabel('站点头像').fill(logo.replace(',', ', '));
+    await admin.getByRole('button', { name: '保存设置' }).click();
+    await admin.getByText('站点已保存').waitFor();
+    await guest.reload();
+    await guest.waitForFunction(() => document.querySelector('.sc-guest header img')?.naturalWidth === 300);
+    await admin.reload();
+    assert.equal(await admin.getByLabel('站点头像').inputValue(), logo);
+    await admin.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: root });
+    await admin.bringToFront();
+    await admin.getByRole('button', { name: '会员签名', exact: true }).click();
+    await admin.getByRole('button', { name: '复制当前签名密钥' }).click();
+    await admin.getByText(/已复制当前密钥/).waitFor();
+    assert.ok((await admin.evaluate(() => navigator.clipboard.readText())) === signing_key);
     await admin.getByRole('button', { name: 'H5 链接' }).click();
     await admin.getByText('下载二维码').waitFor();
     assert.deepEqual(errors, []);

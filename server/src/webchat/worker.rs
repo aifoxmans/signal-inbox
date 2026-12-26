@@ -330,7 +330,8 @@ pub async fn cleanup(st: &AppState, t: Uuid, all: bool) -> ApiResult<()> {
     let cutoff = now_ts() - ent.retention_days * 86400;
     let _lock = st.chat.write.lock().await;
     let mut remove = vec![];
-    let mut files = vec![];
+    let mut files = HashSet::new();
+    let mut remote = vec![];
     let mut keep = HashSet::new();
     let mut old = HashSet::new();
     for c in find(st, t, C, json!({})).await? {
@@ -345,19 +346,32 @@ pub async fn cleanup(st: &AppState, t: Uuid, all: bool) -> ApiResult<()> {
         for v in find(st, t, coll, json!({})).await? {
             if all || old.contains(&id(&v, "conversation")?) {
                 if let Ok(f) = id(&v, "file") {
-                    files.push(f)
+                    files.insert(f);
                 }
                 remove.push((coll, rid(&v), None));
             }
         }
     }
-    for v in find(st, t, A, json!({})).await? {
+    for mut v in find(st, t, A, json!({})).await? {
         let f = rid(&v);
-        if all || files.contains(&f) || v["used"] != true && number(&v, "created") < now_ts() - 3600
+        if all
+            || v["state"] == "deleting"
+            || files.contains(&f)
+            || v["used"] != true && number(&v, "created") < now_ts() - 3600
         {
-            remove.push((A, f, None));
-            if !files.contains(&f) {
-                files.push(f)
+            if v["storage"] == "s3c" {
+                files.remove(&f);
+                if v["state"] != "deleting" {
+                    v["previous"] = v["state"].clone();
+                    v["state"] = json!("deleting");
+                    v["visitor"] = V::Null;
+                    v["owner"] = V::Null;
+                    remove.push(row(A, &v));
+                }
+                remote.push(f);
+            } else {
+                remove.push((A, f, None));
+                files.insert(f);
             }
         }
     }
@@ -381,6 +395,17 @@ pub async fn cleanup(st: &AppState, t: Uuid, all: bool) -> ApiResult<()> {
         }
     }
     commit(st, t, remove, None).await?;
+    drop(_lock);
+    if !remote.is_empty() {
+        let state = st.clone();
+        tokio::spawn(async move {
+            for f in remote {
+                if storage::purge(&state, t, f).await.is_err() {
+                    eprintln!("attachment {f} scheduled for deletion retry")
+                }
+            }
+        });
+    }
     for f in files {
         let _ = tokio::fs::remove_file(file_path(t, f)).await;
     }

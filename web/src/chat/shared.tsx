@@ -1,50 +1,85 @@
 import React, { useEffect, useState } from 'react';
+import { downloadImage, uploadImage, headers, maxBytes, imageType, type Ticket } from './transfer';
 export const root = '/api/public/chat';
 export async function request(path: string, token = '', body?: any) {
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = 'Bearer ' + token;
-  if (body && !(body instanceof FormData)) headers['Content-Type'] = 'application/json';
+  if (body) headers['Content-Type'] = 'application/json';
   const res = await fetch(root + path, {
     headers,
     method: body ? 'POST' : 'GET',
-    body: body instanceof FormData ? body : JSON.stringify(body),
+    body: JSON.stringify(body),
   });
   const data = await res.json();
   if (!res.ok)
     throw Object.assign(new Error(data.error?.message || 'Request failed'), { status: res.status });
   return data;
 }
+async function direct(t: Ticket, body?: ArrayBuffer) {
+  const res = await fetch(t.url, {
+    method: t.method,
+    headers: headers(t),
+    body,
+    credentials: 'omit',
+    redirect: 'error',
+    referrerPolicy: 'no-referrer',
+    cache: 'no-store',
+  });
+  if (!res.ok) throw Error('Transfer failed');
+  return res;
+}
+const ids = new WeakMap<File, string>();
 export async function upload(file: File, token: string) {
-  if (file.size > 5242880) throw Error('Max 5 MB');
-  const f = new FormData();
-  f.append('file', file);
-  return (await request('/files', token, f)).id;
+  if (file.size > maxBytes) throw Error('Max 5 MiB');
+  const id = ids.get(file) || clientId();
+  ids.set(file, id);
+  return uploadImage(
+    (path, body) => request(path, token, body),
+    async (t, data) => {
+      await direct(t, data);
+    },
+    id,
+    await file.arrayBuffer(),
+  );
 }
 function FileImage({ id, token }: { id: string; token: string }) {
-  const [url, set] = useState('');
+  const [url, set] = useState(''),
+    [retry, reload] = useState(0);
   useEffect(() => {
     let alive = true,
       link = '';
-    fetch(root + '/files/' + id, { headers: { Authorization: 'Bearer ' + token } })
-      .then((r) => {
-        if (!r.ok) throw Error();
-        return r.blob();
-      })
+    set('');
+    downloadImage(
+      (path, body) => request(path, token, body),
+      id,
+      async (t, mime) => {
+        const res = t
+          ? await direct(t)
+          : await fetch(root + '/files/' + id, { headers: { Authorization: 'Bearer ' + token } });
+        if (!res.ok || Number(res.headers.get('content-length')) > maxBytes) throw Error();
+        const bytes = await res.arrayBuffer();
+        if (imageType(bytes) !== mime) throw Error();
+        return new Blob([bytes], { type: mime });
+      },
+    )
       .then((blob) => {
         if (alive) {
           link = URL.createObjectURL(blob);
           set(link);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (alive) set('failed');
+      });
     return () => {
       alive = false;
       if (link) URL.revokeObjectURL(link);
     };
-  }, [id, token]);
+  }, [id, token, retry]);
+  if (url === 'failed') return <button onClick={() => reload(retry + 1)}>↻ Image</button>;
   return url ? (
     <a href={url} target="_blank" rel="noreferrer">
-      <img src={url} alt="Image" />
+      <img src={url} alt="Image" onError={() => set('failed')} />
     </a>
   ) : (
     <span>…</span>

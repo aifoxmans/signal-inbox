@@ -36,8 +36,11 @@ jobs:
       - name: Exercise cross-origin widget, mobile guest and support desk
         run: |
           npm install --no-save --ignore-scripts playwright-core @fontsource/noto-sans-sc
-          WEB_DIST="$PWD/web/dist" DOCKER_ENABLED=false server/target/debug/signal-inbox-server &
-          trap 'kill $!' EXIT
+          node scripts/s3c-fixture.cjs &
+          fixture=$!
+          S3_CENTER_BASE_URL=http://127.0.0.1:8098 S3_CENTER_TOKEN=fixture WEB_DIST="$PWD/web/dist" DOCKER_ENABLED=false server/target/debug/signal-inbox-server &
+          server=$!
+          trap 'kill "$server" "$fixture"' EXIT
           curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/healthz
           (cd web && node sdk/check.mjs)
           node scripts/webchat-browser.cjs

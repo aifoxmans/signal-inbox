@@ -269,6 +269,14 @@
   color: white;
   padding: 12px;
 }
+.sc-preview img {
+  width: 36px;
+  height: 36px;
+  margin-right: 10px;
+  vertical-align: middle;
+  object-fit: cover;
+  border-radius: 50%;
+}
 .sc-preview p {
   margin: 16px;
   padding: 10px;

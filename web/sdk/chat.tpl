@@ -1,5 +1,5 @@
 <view class="chat">
- <view class="brand" style="background:{{site.color || '#126559'}}">{{site.name || l[0]}} · {{notice}}</view>
+ <view class="brand" style="background:{{site.color || '#126559'}}"><image IF="{{site.logo}}" src="{{site.logo}}" mode="aspectFill" style="height:64rpx;width:64rpx;border-radius:50%;vertical-align:middle;margin-right:16rpx"/>{{site.name || l[0]}} · {{notice}}</view>
  <scroll-view class="messages" scroll-y="{{true}}" scroll-into-view="{{end}}">
   <button size="mini" IF="{{more}}" TAP="earlier">{{l[7]}}</button>
   <view class="line"><text>{{site.welcome || l[1]}}</text></view>

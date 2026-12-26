@@ -1,3 +1,4 @@
+import ts from 'typescript';
 import { zipSync, strToU8 } from 'fflate';
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 const read = (f) => readFileSync(new URL(f, import.meta.url), 'utf8');
@@ -19,6 +20,9 @@ App({onShow(){chat.resume()},onHide(){chat.pause()}})`,
     'signal/config.js': `module.exports={siteId:'SITE_ID',appId:'APP_ID',baseUrl:'https://support.example.com'}`,
     'signal/index.js': `module.exports=require('./core')(${api},'${platform}',require('./config'))`,
     'signal/core.js': read('core.js'),
+    'signal/transfer.js': ts.transpileModule(read('../src/chat/transfer.ts'), {
+      compilerOptions: { target: ts.ScriptTarget.ES2017, module: ts.ModuleKind.CommonJS },
+    }).outputText,
     'signal/chat.js': read('chat.js').replace("typeof wx === 'undefined' ? my : wx", api),
     'signal/chat.json': '{}',
     ['signal/chat.' + ext]: read('chat.tpl')

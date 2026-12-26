@@ -11,7 +11,7 @@ use crate::{
 use axum::{
     extract::{
         ws::{Message, WebSocketUpgrade},
-        DefaultBodyLimit, Multipart, Path, Query, State,
+        Path, Query, State,
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -22,6 +22,7 @@ use serde_json::{json, Value as V};
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use uuid::Uuid;
+mod storage;
 mod worker;
 pub use messages::channels;
 pub use worker::{cleanup, lead, reserve, run_tasks, start};
@@ -41,6 +42,7 @@ const R: &str = "chat_read_cursors";
 
 pub struct Hub {
     write: AsyncMutex<()>,
+    uploads: [AsyncMutex<()>; 64],
     pub quota: AsyncMutex<()>,
     updates: broadcast::Sender<Uuid>,
     presence: Mutex<HashMap<(Uuid, Uuid), i64>>,
@@ -50,6 +52,7 @@ impl Default for Hub {
     fn default() -> Self {
         Self {
             write: AsyncMutex::new(()),
+            uploads: std::array::from_fn(|_| AsyncMutex::new(())),
             quota: AsyncMutex::new(()),
             updates: broadcast::channel(512).0,
             presence: Mutex::new(HashMap::new()),
@@ -88,6 +91,7 @@ pub fn router() -> Router<AppState> {
         .route("/chat/:site", get(chat_page))
         .route("/api/webchat/sites", get(sites).post(save_site))
         .route("/api/webchat/sites/:site/apps", get(apps))
+        .route("/api/webchat/sites/:site/signing-key", post(signing_key))
         .route("/api/webchat/knowledge", get(resources).post(resource))
         .route("/api/webchat/knowledge/test", post(worker::test_answer))
         .route("/api/webchat/conversations", get(inbox).post(action))
@@ -99,10 +103,13 @@ pub fn router() -> Router<AppState> {
         .route("/api/public/chat/logout", post(logout))
         .route("/api/public/chat/messages", get(visitor_history).post(send))
         .route("/api/public/chat/read", post(read))
+        .route("/api/public/chat/files", post(storage::create))
         .route(
-            "/api/public/chat/files",
-            post(upload).layer(DefaultBodyLimit::max(5 * 1024 * 1024 + 8192)),
+            "/api/public/chat/files/:id/complete",
+            post(storage::complete),
         )
+        .route("/api/public/chat/files/:id/abort", post(storage::abort))
+        .route("/api/public/chat/files/:id/access", post(storage::access))
         .route("/api/public/chat/files/:id", get(download))
         .route("/ws/webchat", get(socket))
 }
@@ -222,6 +229,87 @@ async fn apps(State(st): State<AppState>, Auth(c): Auth, Path(key): Path<Uuid>) 
         json!({"wechat":site["wechat"],"alipay":site["alipay"],"origins":site["origins"]}),
     ))
 }
+async fn signing_key(
+    State(st): State<AppState>,
+    Auth(c): Auth,
+    Path(site): Path<Uuid>,
+) -> ApiResult<Response> {
+    admin(&c)?;
+    st.chat.limit(format!("key:{}", c.sub), 15)?;
+    let s = load(&st, c.tid, S, site).await?;
+    let key = proxy::decrypt_password(&st.config.jwt_secret, val(&s, "secret"))
+        .map_err(|_| conflict("KEY_UNAVAILABLE", "密钥无法解密，请核查服务端密钥配置"))?;
+    pipeline::audit(
+        &st,
+        c.tid,
+        Some(c.sub),
+        "webchat.key_read",
+        json!({"site":site}),
+    )
+    .await;
+    Ok((
+        [("cache-control", "no-store")],
+        Json(json!({"signing_key":key})),
+    )
+        .into_response())
+}
+// Avatars are inline site settings. Never truncate a data URL like ordinary text.
+fn site_logo(value: &str) -> ApiResult<String> {
+    use base64::{
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+        Engine,
+    };
+    const MAX: usize = 256 * 1024;
+    let invalid = || {
+        bad_request(
+            "LOGO",
+            "头像需为 HTTPS 地址或有效的 WebP、PNG、JPEG、GIF Base64 图片，图片最大 256 KiB",
+        )
+    };
+    let raw = value.trim();
+    if raw.is_empty()
+        || (raw.len() <= 4096
+            && url::Url::parse(raw).is_ok_and(|u| {
+                u.scheme() == "https"
+                    && u.host().is_some()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            }))
+    {
+        return Ok(raw.to_owned());
+    }
+    if raw.len() > MAX * 2 {
+        return Err(invalid());
+    }
+    let (head, data) = raw.split_once(',').ok_or_else(invalid)?;
+    let data: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = STANDARD
+        .decode(&data)
+        .or_else(|_| STANDARD_NO_PAD.decode(&data))
+        .map_err(|_| invalid())?;
+    if bytes.len() > MAX || bytes.len() < 12 {
+        return Err(invalid());
+    }
+    let kind = match head.to_ascii_lowercase().as_str() {
+        "data:image/webp;base64" if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" => {
+            "webp"
+        }
+        "data:image/png;base64" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => "png",
+        "data:image/jpeg;base64" | "data:image/jpg;base64"
+            if bytes.starts_with(b"\xff\xd8\xff") =>
+        {
+            "jpeg"
+        }
+        "data:image/gif;base64" if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") => {
+            "gif"
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(format!(
+        "data:image/{kind};base64,{}",
+        STANDARD.encode(bytes)
+    ))
+}
 async fn save_site(State(st): State<AppState>, Auth(c): Auth, Json(v): Json<V>) -> Reply {
     admin(&c)?;
     let _lock = st.chat.write.lock().await;
@@ -232,7 +320,10 @@ async fn save_site(State(st): State<AppState>, Auth(c): Auth, Json(v): Json<V>) 
         load(&st, c.tid, S, id(&v, "id")?).await?
     };
     let old = s["bound"].clone();
-    for k in ["name", "welcome", "offline", "logo", "lang", "color"] {
+    if let Some(raw) = v["logo"].as_str() {
+        s["logo"] = json!(site_logo(raw)?);
+    }
+    for k in ["name", "welcome", "offline", "lang", "color"] {
         if let Some(text) = v[k].as_str() {
             s[k] = json!(text.trim().chars().take(500).collect::<String>())
         }
@@ -242,9 +333,8 @@ async fn save_site(State(st): State<AppState>, Auth(c): Auth, Json(v): Json<V>) 
         || !color.starts_with('#')
         || color.len() != 7
         || !color[1..].bytes().all(|b| b.is_ascii_hexdigit())
-        || (!val(&s, "logo").is_empty() && !val(&s, "logo").starts_with("https://"))
     {
-        return Err(bad_request("SITE", "请检查名称、主题色及 HTTPS 头像"));
+        return Err(bad_request("SITE", "请检查名称和主题色"));
     }
     for k in ["enabled", "bound"] {
         if v[k].is_boolean() {

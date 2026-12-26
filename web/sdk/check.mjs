@@ -32,7 +32,14 @@ for (const platform of ['wechat', 'alipay']) {
     if (file.endsWith('.json')) JSON.parse(strFromU8(data));
   }
   const mod = { exports: {} };
-  vm.runInNewContext(strFromU8(files['signal/core.js']), { module: mod, setInterval, clearInterval });
+  const transfer = {};
+  vm.runInNewContext(strFromU8(files['signal/transfer.js']), { exports: transfer });
+  vm.runInNewContext(strFromU8(files['signal/core.js']), {
+    module: mod,
+    require: () => transfer,
+    setInterval,
+    clearInterval,
+  });
   let cached = '',
     snapshot = {},
     received = 0;
@@ -43,13 +50,33 @@ for (const platform of ['wechat', 'alipay']) {
       cached = ali ? k.data : v;
     },
     getStorageSync: () => (ali ? { data: cached } : cached),
+    getFileSystemManager: () => ({
+      readFile: (o) =>
+        o.success({
+          data: Uint8Array.from(
+            Buffer.from(
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+              'base64',
+            ),
+          ).buffer,
+        }),
+    }),
+    downloadFile: async (o) => {
+      const res = await fetch(o.url, { headers: ali ? o.headers : o.header });
+      if (!res.ok) return o.fail();
+      assert.equal((await res.arrayBuffer()).byteLength, 68);
+      o.success({ [ali ? 'apFilePath' : 'tempFilePath']: 'test.png' });
+    },
     request: async (o) => {
       const r = await fetch(o.url, {
         method: o.method,
         headers: ali ? o.headers : o.header,
-        body: JSON.stringify(o.data),
+        body: o.method === 'PUT' ? o.data : JSON.stringify(o.data),
       });
-      o.success({ [ali ? 'status' : 'statusCode']: r.status, data: await r.json() });
+      o.success({
+        [ali ? 'status' : 'statusCode']: r.status,
+        data: o.method === 'PUT' ? await r.text() : await r.json(),
+      });
     },
     connectSocket: (o) => {
       const ws = new WebSocket(o.url);
@@ -92,6 +119,9 @@ for (const platform of ['wechat', 'alipay']) {
     if (ali) await until(() => snapshot.messages.some((m) => m.text === 'wechat'));
     await sdk.send({ text: platform, human: true });
     await until(() => snapshot.messages.some((m) => m.text === platform));
+    const pic = { path: 'test.png' };
+    await sdk.send(pic);
+    await until(() => snapshot.messages.some((m) => m.file === pic.file && m.src === 'test.png'));
     sdk.pause();
     sdk.resume();
     await sdk.logout();

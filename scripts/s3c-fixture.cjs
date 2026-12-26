@@ -1,0 +1,102 @@
+// Test-only control plane and cross-origin storage, on separate loopback ports.
+const { createServer } = require('node:http');
+const sessions = new Map(),
+  objects = new Map();
+async function read(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+function ticket(s, method) {
+  return {
+    url: 'http://127.0.0.1:8099/' + s.id + '?ticket=' + s.tickets++,
+    method,
+    headers: { 'X-Test': [s.id], ...(method === 'PUT' ? { 'Content-Type': [s.mime] } : {}) },
+    expires_at: new Date(Date.now() + 60000).toISOString(),
+  };
+}
+createServer(async (req, res) => {
+  const fail = (code) => res.writeHead(code).end();
+  const send = (v) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(v));
+  if (req.headers.authorization !== 'Bearer fixture') return fail(403);
+  const body = JSON.parse((await read(req)).toString() || '{}');
+  const [, v, resource, id, action] = req.url.split('/');
+  if (v !== 'v1') return fail(404);
+  if (resource === 'uploads') {
+    if (!id && req.method === 'POST') {
+      const key = req.headers['idempotency-key'];
+      if (
+        !key ||
+        body.bucket !== 'assets' ||
+        !body.key.startsWith('signal-inbox/') ||
+        !body.size ||
+        !body.content_type
+      )
+        return fail(400);
+      const id = 'du_' + key;
+      if (!sessions.has(id)) {
+        sessions.set(id, {
+          id,
+          status: 'url_issued',
+          declared_bytes: body.size,
+          logical_key: body.bucket + '/' + body.key,
+          mime: body.content_type,
+          tickets: 0,
+        });
+        return fail(503); // simulate a lost response after reservation
+      }
+      const s = sessions.get(id);
+      return send({ ...s, upload: ticket(s, 'PUT') });
+    }
+    const s = sessions.get(id);
+    if (!s) return fail(404);
+    if (req.method === 'GET') return send(s);
+    if (req.method === 'DELETE' && s.status === 'url_issued') {
+      sessions.delete(id);
+      objects.delete(id);
+      return fail(204);
+    }
+    if (action === 'complete' && req.method === 'POST') {
+      if (objects.get(id)?.length !== s.declared_bytes) return fail(409);
+      s.status = 'committed';
+      return fail(503); // lost completion acknowledgement, must query status
+    }
+  }
+  if (resource === 'objects' && req.method === 'POST') {
+    const s = Array.from(sessions.values()).find(
+      (s) => s.logical_key === body.bucket + '/' + body.key && s.status === 'committed',
+    );
+    if (!s) return fail(404);
+    if (id === 'presign' && body.method === 'GET') return send({ request: ticket(s, 'GET') });
+    if (id === 'delete') {
+      objects.delete(s.id);
+      sessions.delete(s.id);
+      return fail(204);
+    }
+  }
+  fail(400);
+}).listen(8098, '127.0.0.1');
+createServer(async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, PUT');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Test');
+  const fail = (code) => res.writeHead(code).end();
+  if (req.method === 'OPTIONS') return fail(204);
+  const url = new URL(req.url, 'http://localhost');
+  const s = sessions.get(url.pathname.slice(1));
+  if (!s) return fail(404);
+  if (req.headers.authorization || req.headers.cookie || req.headers['x-test'] !== s.id) return fail(401);
+  if (req.method === 'PUT' && s.status === 'url_issued') {
+    const bytes = await read(req);
+    if (bytes.length !== s.declared_bytes || req.headers['content-type'] !== s.mime) return fail(400);
+    objects.set(s.id, bytes);
+    return fail(200);
+  }
+  if (req.method === 'GET' && s.status === 'committed') {
+    // Force every client to re-sign its first expired request.
+    if (!s.expired) s.expired = req.url;
+    if (s.expired === req.url) return fail(403);
+    return res.writeHead(200, { 'Content-Type': s.mime }).end(objects.get(s.id));
+  }
+  fail(403);
+}).listen(8099, '127.0.0.1');

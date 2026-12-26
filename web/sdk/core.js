@@ -47,22 +47,57 @@ module.exports = function createChat(api, platform, options) {
       api.request(opts);
     });
   }
-  function photo(m) {
-    if (!m.file) return Promise.resolve(m);
-    if (files[m.file]) return Promise.resolve(Object.assign({}, m, { src: files[m.file] }));
-    return new Promise((resolve) => {
-      api.downloadFile({
-        url: path + '/files/' + m.file,
-        header: auth(),
-        headers: auth(),
+  const { headers, uploadImage, downloadImage } = require('./transfer');
+  const control = (current) => (endpoint, body) =>
+    current === version ? request(endpoint, body) : Promise.reject(Error('Session changed'));
+  const headerName = alipay ? 'headers' : 'header';
+  function put(t, data) {
+    return new Promise((resolve, reject) =>
+      api.request({
+        method: t.method,
+        url: t.url,
+        [headerName]: headers(t),
+        data,
+        dataType: 'text',
+        responseType: 'text',
         success: (r) => {
-          const src = r.tempFilePath || r.apFilePath;
-          files[m.file] = src;
-          resolve(Object.assign({}, m, { src }));
+          const code = r.statusCode || r.status;
+          if (code >= 200 && code < 300) resolve();
+          else reject(Error('Upload failed'));
         },
-        fail: () => resolve(m),
-      });
-    });
+        fail: () => reject(Error('Upload failed')),
+      }),
+    );
+  }
+  async function photo(m) {
+    if (!m.file) return m;
+    const current = version;
+    try {
+      const src =
+        files[m.file] ||
+        (await downloadImage(
+          control(current),
+          m.file,
+          (t) =>
+            new Promise((resolve, reject) => {
+              api.downloadFile({
+                url: t ? t.url : path + '/files/' + m.file,
+                [headerName]: t ? headers(t) : auth(),
+                success: (r) => {
+                  const code = r.statusCode || r.status;
+                  const tmp = r.tempFilePath || r.apFilePath;
+                  if (tmp && (!code || (code >= 200 && code < 300))) resolve(tmp);
+                  else reject(Error('Download failed'));
+                },
+                fail: () => reject(Error('Download failed')),
+              });
+            }),
+        ));
+      if (current === version) files[m.file] = src;
+      return Object.assign({}, m, { src });
+    } catch {
+      return m;
+    }
   }
   async function sync(before) {
     if (!token || paused) return;
@@ -150,6 +185,7 @@ module.exports = function createChat(api, platform, options) {
   async function start(identity, reset) {
     const current = ++version;
     stop();
+    Object.keys(files).forEach((k) => delete files[k]);
     const previous = token || storage();
     token = '';
     state = { messages: [], unread: 0 };
@@ -201,26 +237,18 @@ module.exports = function createChat(api, platform, options) {
   async function send(message) {
     if (!token) throw new Error('Session unavailable');
     const current = version;
+    message.client_id = message.client_id || Date.now() + '-' + Math.random().toString(36).slice(2);
     if (message.path && !message.file) {
-      const res = await new Promise((success, fail) =>
-        api.uploadFile({
-          url: path + '/files',
+      const bytes = await new Promise((resolve, reject) =>
+        api.getFileSystemManager().readFile({
           filePath: message.path,
-          fileType: 'image',
-          name: 'file',
-          fileName: 'file',
-          header: auth(),
-          headers: auth(),
-          success,
-          fail,
+          success: (r) => resolve(r.data),
+          fail: () => reject(Error('Image read failed')),
         }),
       );
-      const file = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
-      if (!file.id) throw new Error('Upload failed');
-      message.file = file.id;
+      message.file = await uploadImage(control(current), put, message.client_id, bytes);
     }
     if (current !== version) return;
-    message.client_id = message.client_id || Date.now() + '-' + Math.random().toString(36).slice(2);
     await request('/messages', {
       client_id: message.client_id,
       text: message.text || '',

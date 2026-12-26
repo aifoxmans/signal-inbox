@@ -141,7 +141,8 @@ pub(super) async fn append(
     let mut file = V::Null;
     if !v["file"].is_null() {
         let mut a = load(st, t, A, id(v, "file")?).await?;
-        if a["owner"] != sender
+        if a["storage"] == "s3c" && a["state"] != "committed"
+            || a["owner"] != sender
             || !a["visitor"].is_null() && a["visitor"] != c["visitor"]
             || a["used"] == true
         {
@@ -321,49 +322,13 @@ pub(super) fn file_path(t: Uuid, key: Uuid) -> std::path::PathBuf {
         .join(t.to_string())
         .join(key.to_string())
 }
-async fn principal(st: &AppState, h: &HeaderMap) -> ApiResult<(Uuid, Uuid, bool)> {
+pub(super) async fn principal(st: &AppState, h: &HeaderMap) -> ApiResult<(Uuid, Uuid, bool)> {
     let token = bearer(h);
     if let Some(a) = crate::auth::verify_token(&st.config.jwt_secret, token) {
         return Ok((a.tid, a.sub, true));
     }
     let s = visitor(st, token).await?;
     Ok((id(&s, "tenant")?, id(&s, "visitor")?, false))
-}
-pub(super) async fn upload(State(st): State<AppState>, h: HeaderMap, mut body: Multipart) -> Reply {
-    let (t, owner, agent) = principal(&st, &h).await?;
-    st.chat.limit(format!("upload{owner}"), 12)?;
-    let bad = || bad_request("IMAGE", "仅允许 5MB 内 JPEG、PNG、WebP");
-    let field = body
-        .next_field()
-        .await
-        .map_err(|_| bad())?
-        .ok_or_else(bad)?;
-    let bytes = field.bytes().await.map_err(|_| bad())?;
-    if bytes.len() > 5 * 1024 * 1024 || bytes.len() < 24 {
-        return Err(bad());
-    }
-    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
-        "image/png"
-    } else if bytes.starts_with(&[255, 216, 255]) && bytes.ends_with(&[255, 217]) {
-        "image/jpeg"
-    } else if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        return Err(bad());
-    };
-    let key = uid();
-    let path = file_path(t, key);
-    let fail = |_| db_error("file".into());
-    tokio::fs::create_dir_all(path.parent().unwrap())
-        .await
-        .map_err(fail)?;
-    tokio::fs::write(&path, bytes).await.map_err(fail)?;
-    let a = json!({"id":key,"owner":owner,"visitor":(!agent).then_some(owner),"mime":mime,"created":now_ts()});
-    if let Err(e) = commit(&st, t, vec![row(A, &a)], None).await {
-        let _ = tokio::fs::remove_file(path).await;
-        return Err(e);
-    }
-    Ok(Json(json!({"id":key})))
 }
 pub(super) async fn download(
     State(st): State<AppState>,
@@ -372,7 +337,7 @@ pub(super) async fn download(
 ) -> ApiResult<Response> {
     let (t, owner, agent) = principal(&st, &h).await?;
     let a = load(&st, t, A, key).await?;
-    if !agent && a["visitor"] != json!(owner) {
+    if a["storage"] == "s3c" || (!agent && a["visitor"] != json!(owner)) {
         return Err(not_found("file"));
     }
     let data = tokio::fs::read(file_path(t, key))
