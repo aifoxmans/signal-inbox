@@ -1346,3 +1346,70 @@ async fn settings_put_get_roundtrip() {
     assert_eq!(v["hook"], "私聊我报价");
     assert_eq!(v["forbidden_words"], json!(["最低价", "包过"]));
 }
+
+async fn webchat_flow(app:Router,st:AppState){
+ let token=register(&app,"support@example.test").await;
+ let other=register(&app,"other@example.test").await;
+ let owner=Some(token.as_str());
+ let (status,site)=call(&app,"POST","/api/webchat/sites",owner,Some(json!({"name":"Shop","wechat":["wx123"]}))).await;
+ assert_eq!(status,200,"{site}");
+ let id=&site["id"];
+ let (_,me)=call(&app,"GET","/api/me",owner,None).await;
+ let tid=me["tenant"]["id"].as_str().unwrap().parse().unwrap();
+ let (_,guest)=call(&app,"POST","/api/public/chat/session",None,Some(json!({"site":id,"platform":"wechat","app_id":"wx123"}))).await;
+ let auth=guest["token"].as_str();assert!(auth.is_some(),"{guest}");
+ let msg="/api/public/chat/messages";
+ let conv="/api/webchat/conversations";
+ let body=json!({"text":"求推荐 TikTok Shop ERP 预算5000元","client_id":"unique"});
+ let (s,m)=call(&app,"POST",msg,auth,Some(body.clone())).await;
+ assert_eq!(s,200,"{m}");
+ assert_eq!(call(&app,"POST",msg,auth,Some(body)).await.1["id"],m["id"]);
+ assert_eq!(call(&app,"GET",conv,auth,None).await.0,401);
+ assert_eq!(call(&app,"GET",msg,owner,None).await.0,401);
+ signal_inbox::webchat::run_tasks(&st,tid).await;
+ assert_eq!(call(&app,"GET",msg,auth,None).await.1["status"],"offline");
+ assert_eq!(call(&app,"GET","/api/leads",owner,None).await.1["total"],0);
+ let claim=json!({"action":"claim","conversation":m["conversation"]});
+ assert_eq!(call(&app,"POST",conv,Some(&other),Some(claim.clone())).await.0,404);
+ let (a,b)=tokio::join!(call(&app,"POST",conv,owner,Some(claim.clone())),call(&app,"POST",conv,owner,Some(claim)));
+ assert!(matches!((a.0.as_u16(),b.0.as_u16()),(200,409)|(409,200)),"{a:?}{b:?}");
+ assert_eq!(call(&app,"POST","/api/webchat/messages",owner,Some(json!({"conversation":m["conversation"],"client_id":"reply","text":"Hi"}))).await.0,200);
+ assert_eq!(call(&app,"GET",msg,auth,None).await.1["unread"],1);
+ let bind=|bound:bool|json!({"id":id,"bound":bound});
+ assert_eq!(call(&app,"POST","/api/webchat/sites",owner,Some(bind(true))).await.0,200);
+ assert_eq!(call(&app,"GET","/api/channels",owner,None).await.1[0]["kind"],"webchat");
+ call(&app,"POST",msg,auth,Some(json!({"text":"求推荐 TikTok Shop ERP 预算5000元","client_id":"second"}))).await;
+ signal_inbox::webchat::run_tasks(&st,tid).await;
+ signal_inbox::pipeline::process_pending(&st).await;
+ let leads=call(&app,"GET","/api/leads",owner,None).await.1;
+ assert_eq!(leads["items"][0]["platform"],"webchat","{leads}");
+ let action=json!({"action":"lead","conversation":m["conversation"]});
+ assert_eq!(call(&app,"POST",conv,owner,Some(action.clone())).await.1["lead_id"],leads["items"][0]["id"]);
+ call(&app,"POST","/api/webchat/sites",owner,Some(bind(false))).await;
+ assert_eq!(call(&app,"POST",conv,owner,Some(action)).await.0,409);
+ assert_eq!(call(&app,"GET",msg,auth,None).await.1["messages"].as_array().unwrap().len(),3);
+ let signed=|n:i64|{
+ let payload=json!({"site":id,"member":"alice","exp":signal_inbox::util::now_ts()+120,"nonce":n}).to_string();
+ let sig=signal_inbox::util::hmac_sha256_hex(site["signing_key"].as_str().unwrap(),payload.as_bytes());
+ json!({"site":id,"platform":"h5","identity":{"payload":payload,"signature":sig}})
+ };
+ let path="/api/public/chat/session";
+ let proof=signed(1);
+ let user=call(&app,"POST",path,None,Some(proof.clone())).await.1;
+ assert_eq!(call(&app,"POST",path,None,Some(proof)).await.0,401);
+ assert_eq!(call(&app,"POST",path,None,Some(signed(2))).await.1["visitor"],user["visitor"]);
+ assert_eq!(call(&app,"GET",msg,user["token"].as_str(),None).await.1["messages"],json!([]));
+ call(&app,"POST","/api/public/chat/logout",auth,Some(json!({}))).await;
+ assert_eq!(call(&app,"GET",msg,auth,None).await.0,401);
+}
+#[tokio::test]
+async fn webchat_memory(){let (app,state)=test_app();webchat_flow(app,state).await}
+#[cfg(feature="postgres")]
+#[tokio::test]
+async fn webchat_database(){
+ if let Ok(url)=std::env::var("TEST_DATABASE_URL"){
+ let pg=signal_inbox::store::PostgresStore::connect(&url).await.unwrap();
+ let state=AppState::new(Config::default(),std::sync::Arc::new(pg));
+ webchat_flow(build_app(state.clone()),state).await;
+ }
+}

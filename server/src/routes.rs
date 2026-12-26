@@ -1551,7 +1551,7 @@ pub async fn export_tenant(State(state): State<AppState>, Auth(c): Auth) -> Json
         "keywords": keywords, "feedback": feedback}))
 }
 
-pub async fn delete_tenant_data(State(state): State<AppState>, Auth(c): Auth) -> Json<Value> {
+pub async fn delete_tenant_data(State(state): State<AppState>, Auth(c): Auth) -> ApiResult<Json<Value>> {
     if !matches!(c.role.as_str(),"owner"|"admin"|"platform_admin"){return Err(forbidden("ADMIN","需要管理员权限"))}
     crate::webchat::cleanup(&state,c.tid,true).await?;
     // business data only; account/tenant/entitlements retained, audit kept
@@ -1560,7 +1560,7 @@ pub async fn delete_tenant_data(State(state): State<AppState>, Auth(c): Auth) ->
         state.store.delete_tenant(coll, c.tid).await;
     }
     pipeline::audit(&state, c.tid, Some(c.sub), "tenant.data_deleted", json!({})).await;
-    Json(json!({"ok": true}))
+    Ok(Json(json!({"ok": true})))
 }
 
 // ---------------- open webhooks ----------------
