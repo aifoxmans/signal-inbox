@@ -1413,3 +1413,52 @@ async fn webchat_database(){
  webchat_flow(build_app(state.clone()),state).await;
  }
 }
+
+#[tokio::test]
+async fn webchat_grounded_ai_and_takeover() {
+    use axum::{routing::post,Json};
+    use signal_inbox::webchat::run_tasks;
+    let port=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr=port.local_addr().unwrap();
+    let started=std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal=started.clone();
+    let llm=Router::new().route("/chat/completions",post(move |Json(req):Json<Value>|async move {
+        let content=req["messages"][1]["content"].as_str().unwrap();
+        assert!(content.contains("14 days"));
+        if content.contains("delay"){
+            signal.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        Json(json!({"choices":[{"message":{"content":r#"{"answer":"Returns within 14 days.","quote":"14 days"}"#}}]}))
+    }));
+    let server=tokio::spawn(async move{axum::serve(port,llm).await.unwrap()});
+    let mut cfg=Config::default();
+    cfg.llm_base_url=Some(format!("http://{addr}"));
+    cfg.llm_api_key=Some("fixture".into());
+    let st=AppState::memory(cfg);
+    let app=build_app(st.clone());
+    let token=register(&app,"grounded@example.test").await;
+    let auth=Some(token.as_str());
+    let site=call(&app,"POST","/api/webchat/sites",auth,Some(json!({"name":"Returns"}))).await.1;
+    let key=&site["id"];
+    let tid=site["tenant"].as_str().unwrap().parse().unwrap();
+    let kb=json!({"title":"Returns","text":"Returns allowed for 14 days","published":true,"site":key});
+    assert_eq!(call(&app,"POST","/api/webchat/knowledge",auth,Some(kb)).await.0,200);
+    let guest=call(&app,"POST","/api/public/chat/session",None,Some(json!({"site":key,"platform":"h5"}))).await.1;
+    let g=guest["token"].as_str();
+    let path="/api/public/chat/messages";
+    call(&app,"POST",path,g,Some(json!({"client_id":"a","text":"Returns?"}))).await;
+    run_tasks(&st,tid).await;
+    let chat=call(&app,"GET",path,g,None).await.1;
+    assert_eq!(chat["messages"][1]["role"],"ai","{chat}");
+    call(&app,"POST",path,g,Some(json!({"client_id":"b","text":"Returns delay?"}))).await;
+    let takeover=async{
+        tokio::time::timeout(std::time::Duration::from_secs(3),started.notified()).await.unwrap();
+        assert_eq!(call(&app,"POST","/api/webchat/conversations",auth,Some(json!({"conversation":chat["conversation"],"action":"claim"}))).await.0,200);
+    };
+    tokio::join!(run_tasks(&st,tid),takeover);
+    let after=call(&app,"GET",path,g,None).await.1;
+    assert_eq!(after["status"],"human");
+    assert_eq!(after["messages"].as_array().unwrap().len(),3);
+    server.abort();
+}

@@ -39,6 +39,7 @@ jobs:
           WEB_DIST="$PWD/web/dist" DOCKER_ENABLED=false server/target/debug/signal-inbox-server &
           trap 'kill $!' EXIT
           curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/healthz
+          (cd web && node sdk/check.mjs)
           node scripts/webchat-browser.cjs
       - uses: actions/upload-artifact@v4
         if: always()
