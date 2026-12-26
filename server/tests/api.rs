@@ -1573,3 +1573,31 @@ async fn channel_permission_quoted_send_and_revocation() {
  assert_eq!(call(&app,"POST","/api/dialogs",auth,Some(body)).await.0,409);
 }
 
+#[tokio::test]
+async fn telegram_enrolled_private_chat() {
+    use signal_inbox::telegram::{handle_inbound,TgInbound};
+    use signal_inbox::store::get_typed;
+    let (app,st)=test_app();
+    let token=register(&app,"tg-operator@test.local").await;
+    let auth=Some(token.as_str());
+    let session=call(&app,"POST","/api/telegram/sessions",auth,Some(json!({"phone":"+8613800000000","risk_ack":true}))).await.1;
+    let sid=session["id"].as_str().unwrap();
+    let path=format!("/api/telegram/sessions/{sid}/verify");
+    assert_eq!(call(&app,"POST",&path,auth,Some(json!({"code":"12345"}))).await.0,200);
+    let s=get_typed::<signal_inbox::models::TgSession>(&*st.store,"tg_sessions",sid.parse().unwrap()).await.unwrap();
+    let mut form=json!({"source":s.source_id,"kind":"private","peer":"42","mode":"assist","ack":true});
+    assert_eq!(call(&app,"POST","/api/dialogs",auth,Some(form.clone())).await.0,403);
+    form["mode"]=json!("manual");
+    let r=call(&app,"POST","/api/dialogs",auth,Some(form)).await.1;
+    let path=format!("/api/dialogs/{}",r["id"].as_str().unwrap());
+    let msg=|chat_id|TgInbound{chat_kind:"user".into(),chat_id,chat_name:"client".into(),author_external_id:chat_id.to_string(),author_name:"Anna".into(),text:"hello".into(),external_msg_id:"100".into(),occurred_at:1,outgoing:false};
+    let body=json!({"action":"send","text":"Hi","client_id":"tg-reply-1"});
+    assert_eq!(call(&app,"POST",&path,auth,Some(json!({"action":"claim"}))).await.0,200);
+    assert_eq!(call(&app,"POST",&path,auth,Some(body.clone())).await.0,403);
+    assert_eq!(handle_inbound(&st,&s,msg(43)).await,"private_dropped");
+    assert_eq!(handle_inbound(&st,&s,msg(42)).await,"dialog");
+    assert_eq!(call(&app,"POST",&path,auth,Some(body)).await.1["state"],"simulated");
+    assert_eq!(call(&app,"GET",&path,auth,None).await.1["messages"].as_array().unwrap().len(),2);
+    assert_eq!(call(&app,"POST",&path,auth,Some(json!({"action":"off"}))).await.0,200);
+    assert_eq!(handle_inbound(&st,&s,msg(42)).await,"private_dropped");
+}

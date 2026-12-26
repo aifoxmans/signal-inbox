@@ -113,6 +113,102 @@ const root = 'http://127.0.0.1:8080';
     assert.ok((await admin.evaluate(() => navigator.clipboard.readText())) === signing_key);
     await admin.getByRole('button', { name: 'H5 链接' }).click();
     await admin.getByText('下载二维码').waitFor();
+    const instance = await api('qq/instances', { name: '海外仓咨询' }, token);
+    const qq = 'qq/instances/' + instance.id;
+    await api(qq + '/mock-login', {}, token);
+    const inject = async (mid, message, privateChat = true) =>
+      api(
+        qq + '/mock-event',
+        {
+          event: {
+            post_type: 'message',
+            message_type: privateChat ? 'private' : 'group',
+            group_id: 10001,
+            user_id: 1234567,
+            self_id: 9999,
+            message_id: mid,
+            sender: { nickname: '小陈' },
+            message,
+            time: Math.floor(Date.now() / 1000),
+          },
+        },
+        token,
+      );
+    await admin.goto(root + '/#/dialogs');
+    await admin.getByRole('button', { name: /开通会话/ }).click();
+    const dialog = admin.getByRole('dialog');
+    await dialog.getByLabel('会话类型').selectOption('private');
+    await dialog.getByLabel('联系人数字 ID').fill('1234567');
+    await dialog.getByLabel('联系人备注').fill('小陈 · 深圳');
+    await dialog.getByLabel('接待模式').selectOption('assist');
+    await dialog.getByLabel(/识别图片文字/).check();
+    await dialog.getByLabel(/确认已获账号/).check();
+    await dialog.getByText('保存授权').click();
+    await admin.getByText('人工接管', { exact: true }).waitFor();
+    const img = fs.readFileSync('mobile.png').toString('base64');
+    await inject(44, [{ type: 'image', data: { url: 'base64://' + img } }]);
+    await admin.waitForFunction(() => document.querySelector('.dc-bubble img')?.naturalWidth === 375);
+    await admin.locator('.dc-ocr').filter({ hasText: '每天 300 单' }).waitFor();
+    await admin.getByText('人工接管', { exact: true }).click();
+    await admin.getByText('引用回复', { exact: true }).click();
+    await admin.getByText(/生成回复草稿/).click();
+    await admin.waitForFunction(() =>
+      document.querySelector('.dc-main textarea')?.value.includes('哪个地区'),
+    );
+    admin.once('dialog', (d) => d.accept());
+    await admin.getByText('确认发送', { exact: true }).click();
+    await admin.getByText(/模拟成功/).waitFor();
+    await admin.screenshot({ path: 'channel-desk.png' });
+    await admin.setViewportSize({ width: 390, height: 844 });
+    await admin.screenshot({ path: 'channel-mobile.png' });
+    const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token };
+    const groups = await fetch(root + '/api/' + qq + '/groups', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ groups: [{ external_id: '10001', name: '测试群', enabled: true }] }),
+    });
+    assert.ok(groups.ok);
+    const list = await (await fetch(root + '/api/dialogs', { headers })).json();
+    const kb = await api(
+      'webchat/knowledge',
+      { site: id, title: 'Returns', text: 'Returns within 14 days', published: true },
+      token,
+    );
+    const auto = await api(
+      'dialogs',
+      {
+        source: list.sources[0].id,
+        kind: 'group',
+        peer: '10001',
+        mode: 'auto',
+        site: id,
+        ack: true,
+        auto_ack: true,
+      },
+      token,
+    );
+    const history = async () => (await fetch(root + '/api/dialogs/' + auto.id, { headers })).json();
+    const text = { type: 'text', data: { text: 'Returns?' } };
+    await inject(45, [text], false);
+    assert.equal((await history()).messages.length, 1);
+    await inject(46, [{ type: 'at', data: { qq: '9999' } }, text], false);
+    for (let n = 0; n < 80; n++) {
+      if ((await history()).messages.some((m) => m.state === 'simulated')) break;
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+    const sent = (await history()).messages.filter((m) => m.role === 'ai');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].text, '退货期限为 14 天。');
+    await inject(
+      47,
+      [
+        { type: 'at', data: { qq: '9999' } },
+        { type: 'text', data: { text: '转人工' } },
+      ],
+      false,
+    );
+    await admin.getByText('待接管', { exact: true }).waitFor({ state: 'attached' });
+    assert.ok((await history()).room.waiting);
     assert.deepEqual(errors, []);
   } finally {
     console.log('Browser errors', errors);

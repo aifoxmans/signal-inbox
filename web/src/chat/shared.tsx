@@ -42,7 +42,7 @@ export async function upload(file: File, token: string) {
     await file.arrayBuffer(),
   );
 }
-function FileImage({ id, token }: { id: string; token: string }) {
+export function FileImage({ id, token }: { id: string; token: string }) {
   const [url, set] = useState(''),
     [retry, reload] = useState(0);
   useEffect(() => {

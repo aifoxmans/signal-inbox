@@ -4,6 +4,7 @@ import { Badge, Loading } from './components/ui';
 import { Desk, Sites, Library, Quick, Report } from './chat/Admin';
 import Inbox from './pages/Inbox';
 import Channels from './pages/Channels';
+import Dialogs from './chat/Dialogs';
 import { Icon } from './components/icons';
 import Keywords from './pages/Keywords';
 import Offer from './pages/Offer';
@@ -26,6 +27,7 @@ const NAV: { group: string; items: { path: string; label: string; icon: string }
   ]},
   { group: '渠道', items: [
     { path: 'channels', label: '渠道端', icon: 'channels' },
+    { path: 'dialogs', label: '渠道会话', icon: 'chat' },
   ]},
   { group: '配置', items: [
     { path: 'keywords', label: '关键词包', icon: 'key' },
@@ -36,7 +38,7 @@ const NAV: { group: string; items: { path: string; label: string; icon: string }
 ];
 const PAGES: Record<string, React.ComponentType> = {
   desk:Desk,sites:Sites,knowledge:Library,quick:Quick,'chat-stats':Report,
-  inbox: Inbox, roi: Roi, channels: Channels,
+  inbox: Inbox, roi: Roi, channels: Channels, dialogs: Dialogs,
   keywords: Keywords, offer: Offer,
   billing: Billing, settings: Settings,
   // legacy hashes land on the unified channel wall
@@ -209,7 +211,7 @@ function AuthPage({ onDone }: { onDone: () => void }) {
             onKeyDown={e => e.key === 'Enter' && submit()} /></div>
         <button className="btn primary" style={{ width: '100%', padding: 11 }} disabled={busy} onClick={submit}>
           {busy ? '处理中…' : mode === 'login' ? '登录' : '注册并开始使用'}</button>
-        <div className="small muted mt" style={{ textAlign: 'center' }}>仅监听已授权群 · 不自动发消息 · 人工确认回复</div>
+        <div className="small muted mt" style={{ textAlign: 'center' }}>默认只读监听 · 按会话授权接待 · 发送可审计</div>
       </div>
     </div>
   );

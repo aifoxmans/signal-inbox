@@ -106,3 +106,29 @@ createServer(async (req, res) => {
   }
   fail(403);
 }).listen(8099, '127.0.0.1');
+
+// Isolated OpenAI-compatible endpoint for image recognition and grounded replies.
+createServer(async (req, res) => {
+  if (req.url !== '/chat/completions' || req.headers.authorization !== 'Bearer fixture')
+    return res.writeHead(403).end();
+  const { messages } = JSON.parse((await read(req)).toString());
+  const user = messages[1].content;
+  let content = '请问希望发往哪个地区？';
+  if (Array.isArray(user)) {
+    if (!user[1]?.image_url?.url.startsWith('data:image/png;base64,')) return res.writeHead(400).end();
+    content = '求推荐美国海外仓，一件代发每天 300 单，预算 5000 元';
+  } else if (messages[0].content.includes('support')) {
+    content = JSON.stringify({ answer: '退货期限为 14 天。', quote: '14 days' });
+  } else if (messages[0].content.includes('评分器')) {
+    content = JSON.stringify({
+      score: 85,
+      category: '物流',
+      reason: '求推荐',
+      intent_type: 'recommendation',
+      urgency: 'high',
+    });
+  }
+  res
+    .writeHead(200, { 'Content-Type': 'application/json' })
+    .end(JSON.stringify({ choices: [{ message: { content } }] }));
+}).listen(8097, '127.0.0.1');

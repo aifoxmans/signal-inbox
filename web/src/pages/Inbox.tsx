@@ -207,6 +207,7 @@ function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
               {lead.erp_pushed && <Badge tone="cyan">已推 ERP</Badge>}
             </div>
 
+            {['qq','telegram'].includes(lead.platform) && lead.source_id && <a className="btn primary mb" href={'#/dialogs?source='+lead.source_id+'&peer='+encodeURIComponent(lead.community_external_id)}>进入渠道会话</a>}
             {lead.platform==='webchat' && <a className="btn primary mb" href={'#/desk?conversation='+lead.community_external_id}>返回客服会话</a>}
             {lc && (
               <div className="locate">

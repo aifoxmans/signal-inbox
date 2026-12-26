@@ -1,0 +1,256 @@
+.dc-shell.card {
+  display: grid;
+  grid-template-columns: clamp(245px, 28%, 350px) minmax(0, 1fr);
+  height: calc(100dvh - 168px);
+  min-height: 560px;
+  overflow: hidden;
+  padding: 0;
+}
+.dc-shell small,
+.dc-form small {
+  color: #607489;
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.dc-shell .row {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dc-list,
+.dc-main {
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  flex-direction: column;
+}
+.dc-list {
+  border-right: 1px solid #dce4e9;
+  padding: 16px 12px;
+  gap: 10px;
+}
+.dc-scroll,
+.dc-log {
+  overflow: auto;
+  overscroll-behavior: contain;
+  flex: 1;
+}
+.dc-row {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  padding: 14px 8px;
+  border-radius: 10px;
+  color: #22384c;
+}
+.dc-row:hover {
+  background: #f5f7fa;
+}
+.dc-row.chosen {
+  background: #e7f4f0;
+  box-shadow: inset 3px 0 #147763;
+}
+.dc-row b,
+.dc-row small {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.dc-row b {
+  font-size: 14px;
+  margin-bottom: 2px;
+}
+.dc-mark {
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  height: 36px;
+  background: #e6efff;
+  color: #224f92;
+  font-size: 13px;
+  font-weight: 700;
+}
+.dc-mark.telegram {
+  background: #dff4fc;
+  color: #146c91;
+}
+.dc-shell em,
+.dc-tag,
+.dc-row i {
+  display: inline-block;
+  font-size: 12px;
+  padding: 3px 7px;
+  border-radius: 8px;
+  background: #eef3f6;
+  font-style: normal;
+  color: #486173;
+}
+.dc-shell em {
+  background: #fff2db;
+  color: #914c10;
+}
+.dc-row i {
+  background: #166b61;
+  color: white;
+  border-radius: 20px;
+}
+.dc-main header,
+.dc-main footer {
+  padding: 16px 20px;
+  display: grid;
+  gap: 8px;
+  flex: none;
+}
+.dc-main header {
+  border-bottom: 1px solid #dce4e9;
+}
+.dc-main header strong {
+  font-size: 17px;
+  overflow-wrap: anywhere;
+}
+.dc-main header select {
+  width: auto;
+  max-width: 190px;
+  padding: 5px 8px;
+  font-size: 12px;
+  height: 32px;
+}
+.dc-log {
+  padding: 22px;
+  background: #f3f6f8;
+}
+.dc-event {
+  display: flex;
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 20px;
+}
+.dc-event.own {
+  align-items: flex-end;
+}
+.dc-bubble {
+  max-width: min(85%, 620px);
+  border: 1px solid #dee7ed;
+  background: white;
+  border-radius: 4px 15px 15px;
+  padding: 11px 15px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.dc-bubble img {
+  display: block;
+  width: auto;
+  max-width: min(100%, 240px);
+  max-height: 230px;
+  object-fit: contain;
+  border-radius: 6px;
+  margin-bottom: 6px;
+}
+.dc-event.own .dc-bubble {
+  background: #d8f2e9;
+  border-color: #cce8df;
+  border-radius: 15px 4px 15px 15px;
+  color: #173e36;
+}
+.dc-bubble blockquote,
+.dc-ocr {
+  padding: 7px 10px;
+  margin: 4px 0;
+  font-size: 13px;
+  background: #f4f7f9;
+  border-left: 3px solid #8eafbe;
+  color: #496177;
+}
+.dc-ocr b {
+  display: block;
+  color: #165e58;
+}
+.dc-event .row button {
+  color: #17655e;
+  font-size: 12px;
+  padding: 3px 2px;
+  background: none;
+  border: 0;
+}
+.dc-main footer {
+  border-top: 1px solid #dce4e9;
+}
+.dc-main textarea {
+  resize: vertical;
+  height: 74px;
+  min-height: 48px;
+  max-height: 170px;
+}
+.dc-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  height: 100%;
+  color: #64748b;
+  padding: 20px;
+  text-align: center;
+}
+.dc-form {
+  display: grid;
+  gap: 13px;
+}
+.dc-form label {
+  display: grid;
+  gap: 6px;
+}
+.dc-form .dc-check {
+  display: flex;
+  align-items: flex-start;
+  font-weight: 400;
+  gap: 8px;
+  line-height: 1.6;
+}
+.dc-form .dc-check input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin: 3px 0;
+}
+.dc-back.btn {
+  display: none;
+}
+@media (max-width: 760px) {
+  .dc-shell.card {
+    display: flex;
+    flex-direction: column;
+    min-height: 540px;
+    height: calc(100dvh - 168px);
+  }
+  .dc-shell .dc-list,
+  .dc-shell .dc-main {
+    flex: 1;
+  }
+  .dc-shell:not(.dc-focus) .dc-main,
+  .dc-focus .dc-list {
+    display: none;
+  }
+  .dc-shell:not(.dc-focus) > .dc-empty {
+    display: none;
+  }
+  .dc-back.btn {
+    display: inline-flex;
+  }
+  .dc-main header,
+  .dc-main footer,
+  .dc-log {
+    padding: 12px;
+  }
+  .dc-bubble {
+    max-width: 94%;
+  }
+}

@@ -39,7 +39,7 @@ export default function Channels() {
   const down = (data || []).filter((c: any) => ['offline', 'error', 'degraded'].includes(c.status));
   return (
     <div>
-      <PageHead title="渠道端" desc="统一管理在线客服与监听渠道 · QQ、Telegram 仅只读监听">
+      <PageHead title="渠道端" desc="统一管理接入账号与白名单 · QQ、Telegram 默认只读监听">
         <button className="btn" onClick={reload}><Icon name="refresh" size={15}/> 刷新</button>
         <button className="btn primary" onClick={() => setCreateOpen(true)}><Icon name="plus" size={15}/> 新增渠道</button>
       </PageHead>
@@ -91,6 +91,7 @@ function ChannelCard({ c, reload, open }: { c: any; reload: () => void; open: (c
       </div>
       {c.last_error && <div className="small" style={{ color: '#b91c1c', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={c.last_error}>{c.last_error}</div>}
       <div className="channel-actions">
+        {['qq','telegram'].includes(c.kind) && c.raw_state!=='archived' && <a className="btn sm" href={'#/dialogs?source='+c.source_id}>进入会话</a>}
         <button className="btn sm primary" onClick={() => open(c)}>
           {c.kind === 'qq' ? '登录 / 白名单' : c.kind === 'telegram' ? '验证 / 白名单' : '配置 / 白名单'}</button>
         {c.kind === 'qq' && c.raw_state !== 'archived' && <>
@@ -293,7 +294,7 @@ function CreateModal({ onClose, reload, open }: { onClose: () => void; reload: (
       {kind === 'manual' && <div className="alert info">手动提交渠道：在线索收件箱点「手动提交」粘贴文本评分入库，无需登录。</div>}
       {kind !== 'manual' && <ProxyFields value={proxy} onChange={setProxy} kind={kind} />}
       {tier2 && <div className="alert warn mt">
-        个人账号接入存在违反平台服务条款、账号被限制或封禁的风险。系统仅只读监听你显式启用的白名单群，不自动发送、不抓取成员名单。
+        个人账号接入存在违反平台服务条款、账号被限制或封禁的风险。默认只读监听已启用的群。私聊接入、发送与 AI 接待需在「渠道会话」中分别授权。
         <label className="check-line mt"><input name="si-channels-9" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="checkbox" checked={riskAck} onChange={e => setRiskAck(e.target.checked)} />
           <span>我已知晓风险并确认已获授权</span></label>
       </div>}

@@ -56,7 +56,7 @@ export function connectRealtime() {
   socket.on('disconnect', () => setConnected(false));
   socket.on('connect_error', () => setConnected(false));
   for (const ev of ['ready', 'channel.updated', 'channel.removed', 'qq.instance',
-    'chat.updated', 'lead.created', 'lead.updated', 'notify', 'system.status']) {
+    'dialog.updated', 'chat.updated', 'lead.created', 'lead.updated', 'notify', 'system.status']) {
     socket.on(ev, (payload: any) => dispatch(ev, payload));
   }
 }
