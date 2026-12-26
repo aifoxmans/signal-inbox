@@ -30,7 +30,8 @@
     const small = window.innerWidth <= 600;
     Object.assign(frame.style, {
       width: small ? '100%' : '390px',
-      height: small ? '100dvh' : 'min(690px, 90dvh)',
+      height: small ? (window.visualViewport?.height || window.innerHeight) + 'px' : 'min(690px, 90dvh)',
+      top: small ? (window.visualViewport?.offsetTop || 0) + 'px' : 'auto',
       bottom: small ? '0' : '20px',
       right: small ? '0' : '20px',
       borderRadius: small ? '0' : '20px',
@@ -56,6 +57,8 @@
   };
   button.onclick = () => toggle(true);
   window.addEventListener('resize', size);
+  window.visualViewport?.addEventListener('resize', size);
+  window.visualViewport?.addEventListener('scroll', size);
   window.addEventListener('message', (e) => {
     if (e.origin !== origin || e.source !== frame.contentWindow) return;
     const { type, data } = e.data || {};

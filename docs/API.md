@@ -140,3 +140,27 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 - REST 仍负责初始加载与所有操作；socket 只推增量。客户端断线自动
   重连，重连后做一次 REST 全量对账；socket 不通时前端低频轮询兜底。
 - nginx 需 websocket Upgrade 配置，见 docs/DEPLOY.md「实时推送」。
+
+## Web 在线客服
+
+接入示例和配置见 [WEBCHAT.md](WEBCHAT.md)。客服入口不需要线索渠道。后台调用使用现有租户 Bearer JWT，访客使用独立的不透明令牌。
+
+| 方法和路径 | 行为 |
+|---|---|
+| GET / POST /api/webchat/sites | 列表、创建或依 id 更新。bound 控制绑定，enabled 控制对外开放，rotate 轮换密钥。仅创建与轮换时返回 signing_key |
+| GET /api/webchat/sites/{id}/apps | origins、wechat 和 alipay 接入配置 |
+| GET /api/webchat/conversations | 返回 items、agents 和 me |
+| POST /api/webchat/conversations | conversation 与 action，支持 claim、transfer（agent）、close、read（seq）、lead（text） |
+| POST /api/webchat/presence | online 布尔值，值班时每 18 秒续约 |
+| GET / POST /api/webchat/messages | conversation 查询历史或发送 text、file、client_id |
+| GET / POST /api/webchat/knowledge | site 查询或管理条目。quick 表示快捷回复，published 控制发布，delete 删除 |
+| POST /api/webchat/knowledge/test | site、question，返回 answer 或 null |
+| GET /api/webchat/stats | 按 site、platform、assignee、from 和 to（毫秒，左闭右开）筛选统计明细 |
+| POST /api/public/chat/session | site、platform（web、h5、wechat、alipay）、origin 或 app_id，可附 identity 或 resume |
+| GET / POST /api/public/chat/messages | 历史和新消息，客户端生成稳定的 client_id，重试复用该值，支持 text、file、human、contact |
+| POST /api/public/chat/read | conversation 和 seq 标记最新已读 |
+| POST /api/public/chat/logout | 撤销访客凭证 |
+| POST /api/public/chat/files | multipart 表单第一个字段为图片，返回 id |
+| GET /api/public/chat/files/{id} | 客服 JWT 或该访客凭证读取私有附件 |
+
+消息查询按时间升序返回，默认最近 80 条。before 和 after 使用消息 UUID 游标。访客连接 /ws/webchat 后五秒内发送访客令牌作为首个文本帧，收到 sync 时通过 HTTP 增量补拉。后台继续通过 Socket.IO 接收 chat.updated。

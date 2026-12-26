@@ -154,6 +154,15 @@ export default function Guest() {
           if (!cancelled) setError(e.message);
         });
     }
+    function fitViewport() {
+      if (!embedded)
+        document.documentElement.style.setProperty(
+          '--chat-height',
+          (window.visualViewport?.height || innerHeight) + 'px',
+        );
+    }
+    fitViewport();
+    window.visualViewport?.addEventListener('resize', fitViewport);
     function receive(e: MessageEvent) {
       if (!embedded || e.origin !== parentOrigin || e.source !== window.parent) return;
       const { type, data } = e.data || {};
@@ -178,6 +187,7 @@ export default function Guest() {
     } else start();
     return () => {
       cancelled = true;
+      window.visualViewport?.removeEventListener('resize', fitViewport);
       window.removeEventListener('message', receive);
     };
   }, []);

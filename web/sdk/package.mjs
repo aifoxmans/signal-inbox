@@ -12,14 +12,14 @@ for (const platform of ['wechat', 'alipay']) {
   const files = {
     'app.json': JSON.stringify({
       pages: ['pages/home', 'signal/chat', 'signal/h5'],
-      window: { navigationBarTitleText: '在线客服', defaultTitle: '在线客服' },
+      window: wx ? { navigationBarTitleText: '在线客服' } : { defaultTitle: '在线客服' },
     }),
     'app.js': `const chat=require('./signal/index')
 App({onShow(){chat.resume()},onHide(){chat.pause()}})`,
     'signal/config.js': `module.exports={siteId:'SITE_ID',appId:'APP_ID',baseUrl:'https://support.example.com'}`,
     'signal/index.js': `module.exports=require('./core')(${api},'${platform}',require('./config'))`,
     'signal/core.js': read('core.js'),
-    'signal/chat.js': read('chat.js').replace("typeof wx==='undefined'?my:wx", api),
+    'signal/chat.js': read('chat.js').replace("typeof wx === 'undefined' ? my : wx", api),
     'signal/chat.json': '{}',
     ['signal/chat.' + ext]: read('chat.tpl')
       .replaceAll(' IF=', ' ' + prefix + ':if=')

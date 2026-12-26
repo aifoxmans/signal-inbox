@@ -103,7 +103,6 @@ pub fn build_app(state: AppState) -> Router {
     use integration as i;
     use routes as r;
     Router::new()
-        .merge(webchat::router())
         .route("/healthz", get(i::healthz))
         .route("/onebot/v11/ws", get(qq::ws_handler))
         .route("/webhooks/discord", post(i::discord_webhook))
@@ -191,6 +190,9 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/system/status", get(i::system_status))
         .fallback(i::static_fallback)
         .layer(CorsLayer::permissive()) // demo; tighten origins in production
+        // Visitors use a first-party iframe or native transport. Do not expose
+        // chat REST responses to arbitrary browser origins via the demo CORS layer.
+        .merge(webchat::router())
         .with_state(state.clone())
         // socket.io realtime layer (/socket.io, JWT handshake auth)
         .layer(realtime::layer(&state))

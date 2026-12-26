@@ -85,6 +85,7 @@ impl Hub {
 }
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/chat/:site", get(chat_page))
         .route("/api/webchat/sites", get(sites).post(save_site))
         .route("/api/webchat/sites/:site/apps", get(apps))
         .route("/api/webchat/knowledge", get(resources).post(resource))
@@ -175,6 +176,37 @@ async fn active(st: &AppState, key: Uuid) -> ApiResult<V> {
         .map_err(db_error)?
         .pop()
         .ok_or_else(|| not_found("site"))
+}
+async fn chat_page(
+    State(st): State<AppState>,
+    Path(site): Path<Uuid>,
+    uri: axum::http::Uri,
+) -> ApiResult<Response> {
+    let s = active(&st, site).await?;
+    let sources = s["origins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(V::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let policy = if sources.is_empty() {
+        "frame-ancestors 'none'".into()
+    } else {
+        format!("frame-ancestors {sources}")
+    };
+    let mut response = crate::integration::static_fallback(State(st), uri).await;
+    response.headers_mut().insert(
+        "content-security-policy",
+        policy
+            .parse()
+            .map_err(|_| bad_request("DOMAIN", "invalid frame origins"))?,
+    );
+    response.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }
 async fn config(State(st): State<AppState>, Path(key): Path<Uuid>) -> Reply {
     Ok(Json(public(&active(&st, key).await?)))
@@ -341,8 +373,8 @@ async fn visitor(st: &AppState, token: &str) -> ApiResult<V> {
 }
 async fn session(State(st): State<AppState>, Json(v): Json<V>) -> Reply {
     let site = id(&v, "site")?;
-    st.chat.limit(format!("start{site}"), 240)?;
     let s = active(&st, site).await?;
+    st.chat.limit(format!("start{site}"), 240)?;
     let t = id(&s, "tenant")?;
     let platform = val(&v, "platform");
     let allowed = match platform {

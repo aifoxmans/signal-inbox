@@ -16,7 +16,7 @@
 }
 .sc-guest {
   height: 100vh;
-  height: 100dvh;
+  height: var(--chat-height, 100dvh);
   max-width: 720px;
   margin: auto;
   box-shadow: 0 0 36px #1c3a4b12;

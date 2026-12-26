@@ -1370,6 +1370,8 @@ async fn webchat_flow(app:Router,st:AppState){
  assert_eq!(call(&app,"GET",msg,auth,None).await.1["status"],"offline");
  assert_eq!(call(&app,"GET","/api/leads",owner,None).await.1["total"],0);
  let claim=json!({"action":"claim","conversation":m["conversation"]});
+ let denied=call(&app,"POST","/api/public/chat/session",None,Some(json!({"site":id,"platform":"web","origin":"https://not-allowed.example"}))).await;
+ assert_eq!(denied.0,403);
  assert_eq!(call(&app,"POST",conv,Some(&other),Some(claim.clone())).await.0,404);
  let (a,b)=tokio::join!(call(&app,"POST",conv,owner,Some(claim.clone())),call(&app,"POST",conv,owner,Some(claim)));
  assert!(matches!((a.0.as_u16(),b.0.as_u16()),(200,409)|(409,200)),"{a:?}{b:?}");
@@ -1387,7 +1389,14 @@ async fn webchat_flow(app:Router,st:AppState){
  assert_eq!(call(&app,"POST",conv,owner,Some(action.clone())).await.1["lead_id"],leads["items"][0]["id"]);
  call(&app,"POST","/api/webchat/sites",owner,Some(bind(false))).await;
  assert_eq!(call(&app,"POST",conv,owner,Some(action)).await.0,409);
- assert_eq!(call(&app,"GET",msg,auth,None).await.1["messages"].as_array().unwrap().len(),3);
+ let history=call(&app,"GET",msg,auth,None).await.1;
+ let rows=history["messages"].as_array().unwrap();
+ assert_eq!(rows.len(),3);
+ let mid=rows[1]["id"].as_str().unwrap();
+ for (direction,expected) in [("before",0usize),("after",2usize)]{
+     let page=call(&app,"GET",&format!("{msg}?{direction}={mid}"),auth,None).await.1;
+     assert_eq!(page["messages"],json!([rows[expected]]));
+ }
  let signed=|n:i64|{
  let payload=json!({"site":id,"member":"alice","exp":signal_inbox::util::now_ts()+120,"nonce":n}).to_string();
  let sig=signal_inbox::util::hmac_sha256_hex(site["signing_key"].as_str().unwrap(),payload.as_bytes());
