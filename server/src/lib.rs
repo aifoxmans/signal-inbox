@@ -11,6 +11,7 @@ pub mod routes;
 pub mod store;
 pub mod telegram;
 pub mod util;
+pub mod webchat;
 
 use axum::{routing::{delete, get, post, put}, Router};
 use config::Config;
@@ -65,6 +66,7 @@ pub struct AppState {
     pub tg_restart: Arc<Mutex<HashSet<Uuid>>>,
     /// socket.io realtime push hub (tenant-room scoped)
     pub realtime: realtime::RealtimeHub,
+    pub chat: Arc<webchat::Hub>,
     pub started_ts: i64,
 }
 
@@ -88,6 +90,7 @@ impl AppState {
             tg_running: Arc::new(Mutex::new(HashSet::new())),
             tg_restart: Arc::new(Mutex::new(HashSet::new())),
             realtime: realtime::RealtimeHub::default(),
+            chat: Arc::new(webchat::Hub::default()),
             started_ts: util::now_ts(),
         }
     }
@@ -100,6 +103,7 @@ pub fn build_app(state: AppState) -> Router {
     use integration as i;
     use routes as r;
     Router::new()
+        .merge(webchat::router())
         .route("/healthz", get(i::healthz))
         .route("/onebot/v11/ws", get(qq::ws_handler))
         .route("/webhooks/discord", post(i::discord_webhook))
@@ -194,6 +198,7 @@ pub fn build_app(state: AppState) -> Router {
 
 /// Background tasks: job worker, QR reaper, health check, hourly digest check.
 pub fn spawn_background(state: AppState) {
+    webchat::start(state.clone());
     pipeline::spawn_worker(state.clone());
     realtime::spawn_watcher(state.clone());
     // Startup reconcile: source.status mirrors instance truth after

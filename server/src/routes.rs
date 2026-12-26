@@ -394,6 +394,7 @@ pub async fn build_channels(state: &AppState, tid: Uuid) -> Vec<Value> {
             "communities_total": total, "communities_enabled": enabled,
             "leads_today": today, "driver": "config", "created_at": s.created_at}));
     }
+    out.extend(crate::webchat::channels(state,tid,&leads).await);
     out.sort_by(|a, b| a["created_at"].as_str().cmp(&b["created_at"].as_str()));
     out
 }
@@ -1536,13 +1537,23 @@ pub async fn export_tenant(State(state): State<AppState>, Auth(c): Auth) -> Json
     let feedback: Vec<LeadFeedback> = list_typed(&*state.store, "lead_feedback", Some(c.tid)).await;
     pipeline::audit(&state, c.tid, Some(c.sub), "tenant.exported",
         json!({"leads": leads.len()})).await;
-    Json(json!({"exported_at": now_rfc3339(),
+    let mut chat=json!({});
+    if matches!(c.role.as_str(),"owner"|"admin"|"platform_admin"){
+        for coll in ["chat_sites","chat_visitors","chat_messages","chat_conversations","chat_knowledge","chat_quick_replies"] {
+            let mut rows=state.store.list(coll,Some(c.tid)).await;
+            for row in &mut rows {if let Some(obj)=row.as_object_mut(){obj.remove("secret");}}
+            chat[coll]=json!(rows);
+        }
+    }
+    Json(json!({"exported_at": now_rfc3339(),"webchat":chat,
         "leads": leads.iter().map(lead_view).collect::<Vec<_>>(),
         "sources": sources.iter().map(source_view).collect::<Vec<_>>(),
         "keywords": keywords, "feedback": feedback}))
 }
 
 pub async fn delete_tenant_data(State(state): State<AppState>, Auth(c): Auth) -> Json<Value> {
+    if !matches!(c.role.as_str(),"owner"|"admin"|"platform_admin"){return Err(forbidden("ADMIN","需要管理员权限"))}
+    crate::webchat::cleanup(&state,c.tid,true).await?;
     // business data only; account/tenant/entitlements retained, audit kept
     for coll in ["leads", "lead_events", "lead_feedback", "messages_seen", "jobs",
                  "alerts", "suppressions", "communities", "webhook_deliveries"] {

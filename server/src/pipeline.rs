@@ -455,6 +455,14 @@ async fn score_and_maybe_create_lead(state: &AppState, job: &Job)
         message_hash: hash,
         occurred_at: if msg.occurred_at > 0 { msg.occurred_at } else { now_ts() },
     };
+    if msg.platform=="webchat" {
+        let binding=msg.external_msg_id.split(':').next().unwrap_or_default();
+        return match crate::webchat::lead(state,lead,binding,None).await {
+            Ok(id)=>Ok(serde_json::json!({"lead_id":id,"is_lead":true})),
+            Err((status,_)) if status.is_client_error()=>Ok(serde_json::json!({"is_lead":false})),
+            _=>Err("webchat storage failure".into())
+        }
+    }
     put_typed(&*state.store, "leads", lead.id, lead.tenant_id, &lead).await;
     let ev = LeadEvent { id: new_id(), tenant_id: lead.tenant_id, lead_id: lead.id,
         event_type: "created".into(), from_status: None, to_status: Some("new".into()),
@@ -478,6 +486,7 @@ pub fn lead_view(lead: &Lead) -> serde_json::Value {
     let mut v = serde_json::to_value(lead).unwrap_or_default();
     if let Some(obj) = v.as_object_mut() {
         obj.remove("message_hash");
+        if lead.platform=="webchat" {return v;}
         obj.insert("locate_card".into(), serde_json::json!({
             "group_name": lead.community_name,
             "group_id": lead.community_external_id,
@@ -546,9 +555,7 @@ async fn llm_score(state: &AppState, msg: &InboundMessage, text: &str, context: 
     -> Option<ScoreResult>
 {
     // daily quota
-    let mut ent: Entitlements = get_typed(&*state.store, "entitlements", msg.tenant_id).await?;
-    if ent.llm_usage_date != today() { ent.llm_usage_date = today(); ent.llm_used_today = 0; }
-    if ent.llm_used_today >= ent.llm_daily_limit { return None; }
+    crate::webchat::reserve(state,msg.tenant_id).await?;
 
     // dynamic counterexamples: recent not_customer / vendor_pitch feedback,
     // sanitized + capped at 15 (feedback-driven calibration).
@@ -577,8 +584,7 @@ async fn llm_score(state: &AppState, msg: &InboundMessage, text: &str, context: 
     let intent_type = parsed["intent_type"].as_str().unwrap_or("sourcing").to_string();
     if intent_type == "vendor_pitch" { score = score.min(25); }
 
-    ent.llm_used_today += 1;
-    put_typed(&*state.store, "entitlements", ent.id, ent.tenant_id, &ent).await;
+
 
     Some(ScoreResult {
         is_lead: score >= 50, score, intent_type,

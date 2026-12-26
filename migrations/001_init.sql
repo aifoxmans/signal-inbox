@@ -485,3 +485,24 @@ DROP POLICY IF EXISTS tenant_isolation ON llm_settings;
 CREATE POLICY tenant_isolation ON llm_settings
     USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
     WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+-- Web chat: also executed on existing volumes by the production migrate job.
+DO $$
+DECLARE t text;
+BEGIN
+ FOREACH t IN ARRAY ARRAY['chat_sites','chat_visitors','chat_visitor_sessions','chat_conversations',
+ 'chat_messages','chat_read_cursors','chat_knowledge','chat_quick_replies','chat_tasks','chat_attachments'] LOOP
+   EXECUTE format('CREATE TABLE IF NOT EXISTS %I (id uuid PRIMARY KEY, tenant_id uuid NOT NULL,
+     payload jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())',t);
+   EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I(tenant_id, (payload->>''site''))',t||'_tenant_site',t);
+   EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY',t);
+   EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I',t);
+   EXECUTE format('CREATE POLICY tenant_isolation ON %I USING (tenant_id = nullif(current_setting(''app.current_tenant_id'',true),'''')::uuid)',t);
+ END LOOP;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS chat_seq ON chat_messages(tenant_id,(payload->>'conversation'),((payload->>'seq')::bigint));
+CREATE UNIQUE INDEX IF NOT EXISTS chat_retry ON chat_messages(tenant_id,(payload->>'visitor'),(payload->>'sender'),(payload->>'client_id'));
+CREATE UNIQUE INDEX IF NOT EXISTS chat_member ON chat_visitors(tenant_id,(payload->>'site'),(payload->>'member')) WHERE payload->>'member' IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS chat_open ON chat_conversations(tenant_id,(payload->>'visitor')) WHERE payload->>'status' <> 'closed';
+CREATE UNIQUE INDEX IF NOT EXISTS chat_one_lead ON leads(tenant_id,(payload->>'community_external_id')) WHERE payload->>'platform'='webchat';
+CREATE INDEX IF NOT EXISTS chat_session_token ON chat_visitor_sessions((payload->>'hash'));

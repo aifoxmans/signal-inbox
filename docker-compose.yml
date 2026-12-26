@@ -22,6 +22,7 @@ services:
       context: .
       dockerfile: Dockerfile
     environment:
+      CHAT_FILE_DIR: /data/chat-files
       PORT: "8080"
       STORE: ${STORE:-postgres}
       DATABASE_URL: postgres://${POSTGRES_USER:-signal}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-signal_inbox}
@@ -34,6 +35,8 @@ services:
       ERP_SHARED_SECRET: ${ERP_SHARED_SECRET:-}
       ALERT_WEBHOOK_ALLOWLIST: ${ALERT_WEBHOOK_ALLOWLIST:-}
       NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:v4.18.42}
+    volumes:
+      - webchat_files:/data/chat-files
     ports:
       - "${SERVER_PORT:-8080}:8080"
     depends_on:
@@ -63,5 +66,6 @@ services:
 
 volumes:
   pgdata:
+  webchat_files:
   napcat-config:
   napcat-qq:

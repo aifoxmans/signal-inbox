@@ -74,6 +74,7 @@ services:
       TG_API_ID: ${TG_API_ID:-}
       TG_API_HASH: ${TG_API_HASH:-}
       TG_SESSION_DIR: /data/tg-sessions
+      CHAT_FILE_DIR: /data/chat-files
     ports:
       - "127.0.0.1:18080:8080"
     networks:
