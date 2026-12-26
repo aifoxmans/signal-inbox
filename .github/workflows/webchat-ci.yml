@@ -1,0 +1,39 @@
+name: Webchat CI
+on:
+  push:
+    branches: ['feature/webchat*']
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: webchat-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test@localhost/postgres
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - run: psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_init.sql
+      - run: cargo test --manifest-path server/Cargo.toml --locked --features postgres,telegram-mtproto
+      - run: npm ci && npm run build
+        working-directory: web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webchat
+          path: web/dist
