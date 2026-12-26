@@ -247,6 +247,20 @@ jobs:
               if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
                 echo "signal-inbox is healthy (image: $IMAGE_REGISTRY/$IMAGE_NAMESPACE/$IMAGE_NAME:$IMAGE_TAG)"
                 docker compose ps
+                # Check the running container without logging environment values.
+                if docker exec signal-inbox sh -c 'test -n "$S3_CENTER_TOKEN"'; then
+                  echo "S3C token present in running server"
+                else
+                  echo "::warning::S3C token unavailable. New chat image uploads require S3_CENTER_TOKEN in the deployment .env."
+                fi
+                for sdk in wechat alipay; do
+                  magic=$(curl -fsS --max-time 5 "http://127.0.0.1:18080/sdk/$sdk.zip" | head -c 2)
+                  if [ "$magic" = PK ]; then
+                    echo "Webchat SDK available: $sdk"
+                  else
+                    echo "::warning::Webchat SDK unavailable: $sdk"
+                  fi
+                done
                 exit 0
               fi
               echo "Waiting for signal-inbox (attempt ${attempt}/30)"
