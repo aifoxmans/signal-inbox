@@ -61,18 +61,24 @@ impl Control {
         }
         .checked()
     }
-    async fn config(st: &AppState, t: Uuid) -> ApiResult<Self> {
+    pub(super) async fn config(st: &AppState, t: Uuid) -> ApiResult<Self> {
         match saved(st, t).await? {
             Some(v) => Self::tenant_config(st, &v, "").map_err(|_| unavailable()),
             None => Self::defaults().checked(),
         }
     }
-    async fn for_file(st: &AppState, t: Uuid, a: &V) -> ApiResult<Self> {
+    pub(super) async fn for_file(st: &AppState, t: Uuid, a: &V) -> ApiResult<Self> {
         // Environment-owned objects keep their original credentials after an override.
-        if a["tenant_storage"] != true && !Self::defaults().token.is_empty() {
-            return Self::defaults().checked();
+        let ctrl = if a["tenant_storage"] != true && !Self::defaults().token.is_empty() {
+            Self::defaults().checked()?
+        } else {
+            Self::config(st, t).await?
+        };
+        // Never send an old upload ID or delete request to a different provider.
+        if a["provider"].is_string() && a["provider"] != sha256_hex(ctrl.base.as_bytes()) {
+            return Err(unavailable());
         }
-        Self::config(st, t).await
+        Ok(ctrl)
     }
     async fn candidate(st: &AppState, t: Uuid, v: &V, testing: bool) -> ApiResult<Self> {
         let old = saved(st, t).await?;

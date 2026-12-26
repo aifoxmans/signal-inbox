@@ -227,7 +227,7 @@ pub(super) async fn create(
         } else {
             let a = json!({
                 "id":file, "idempotency":uid(), "owner":owner, "visitor":(!agent).then_some(owner),
-                "storage":"s3c","tenant_storage":ctrl.tenant, "bucket":ctrl.bucket, "key":format!("{}/{t}/{file}.{ext}",ctrl.prefix),
+                "storage":"s3c","tenant_storage":ctrl.tenant,"provider":sha256_hex(ctrl.base.as_bytes()), "bucket":ctrl.bucket, "key":format!("{}/{t}/{file}.{ext}",ctrl.prefix),
                 "mime":mime, "size":size, "created":now_ts(), "state":"pending"
             });
             commit(&st, t, vec![row(A, &a)], None).await?;
@@ -417,7 +417,7 @@ pub(super) async fn archive(
         "image/webp" => "webp",
         _ => "jpg",
     };
-    let mut a = json!({"id":id,"storage":"s3c","tenant_storage":ctrl.tenant,"bucket":ctrl.bucket,"idempotency":message,
+    let mut a = json!({"id":id,"storage":"s3c","tenant_storage":ctrl.tenant,"provider":sha256_hex(ctrl.base.as_bytes()),"bucket":ctrl.bucket,"idempotency":message,
  "key":format!("{}/{t}/channels/{message}.{ext}",ctrl.prefix),"mime":mime,
  "size":data.len(),"created":now_ts(),"state":"pending"});
     {
