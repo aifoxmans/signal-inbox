@@ -1,8 +1,6 @@
 //! Telegram user-account sessions (Tier 2).
-//! READ-ONLY BY CONSTRUCTION: this module contains no send/write function
-//! at all — only session lifecycle, lease locking, flood-wait backoff and
-//! whitelist management. Message ingestion (real MTProto) feeds the same
-//! pipeline as QQ; the mock driver seeds chats for demo/testing.
+//! Unenrolled chats retain the read-only pipeline. Account-scoped replies
+//! use the active leased client through webchat::dialog.
 
 use crate::error::*;
 use crate::models::*;
@@ -1108,6 +1106,12 @@ pub async fn restore_sessions(state: &AppState) {
 }
 
 
+#[cfg(feature="telegram-mtproto")]
+pub(crate) async fn record_dialog_flood(state:&AppState,id:Uuid,secs:i64){
+    if let Some(mut s)=get_typed::<TgSession>(&*state.store,"tg_sessions",id).await{
+        if !is_destroyed(state,id){set_flood_wait(state,&mut s,secs).await}
+    }
+}
 async fn set_flood_wait(state: &AppState, session: &mut TgSession, secs: i64) {
     session.flood_wait_ts = now_ts() + secs;
     session.flood_wait_until = Some(rfc3339_of(session.flood_wait_ts));
@@ -1170,12 +1174,29 @@ fn external_id_candidates(chat_id: i64) -> Vec<String> {
 /// Returns the outcome reason: private_dropped | outgoing_dropped |
 /// community_not_enabled | empty_text | <pipeline reason>.
 pub async fn handle_inbound(state: &AppState, session: &TgSession, msg: TgInbound) -> String {
+    handle_message(state,session,msg,None,false,None).await
+}
+async fn handle_message(state:&AppState,session:&TgSession,msg:TgInbound,photo:Option<crate::webchat::dialog::Photo>,mentioned:bool,reply:Option<String>)->String{
     if is_destroyed(state, session.id) {
         return "session_destroyed".into();
     }
     if msg.outgoing {
         state.pipeline.bump("tg_outgoing_dropped");
         return "outgoing_dropped".into();
+    }
+    if matches!(msg.chat_kind.as_str(),"user"|"group"){
+        use crate::webchat::dialog::{accept,Incoming};
+        let private=msg.chat_kind=="user";
+        let mut peer=msg.chat_id.to_string();
+        if !private {
+            let choices=external_id_candidates(msg.chat_id);
+            if let Some(group)=list_typed::<Community>(&*state.store,"communities",Some(session.tenant_id)).await.into_iter()
+                .find(|c|c.enabled && c.source_id==session.source_id && choices.contains(&c.external_id)){peer=group.external_id;}
+        }
+        let inbound=InboundMessage{tenant_id:session.tenant_id,source_id:Some(session.source_id),platform:"telegram".into(),community_external_id:peer,
+            community_name:msg.chat_name.clone(),author_external_id:msg.author_external_id.clone(),author_name:msg.author_name.clone(),
+            text:msg.text.clone(),occurred_at:msg.occurred_at,external_msg_id:msg.external_msg_id.clone(),preauthorized:false};
+        if accept(state,Incoming{msg:inbound,private,mentioned,reply,photo}).await{return "dialog".into()}
     }
     if msg.chat_kind == "user" {
         state.pipeline.bump("tg_private_dropped");
@@ -1377,8 +1398,7 @@ mod tests {
 }
 
 /// Real MTProto adapter (feature "telegram-mtproto"): client config, login,
-/// dialog sync and the read-only update loop feeding `handle_inbound`.
-/// There is deliberately no send/write wrapper anywhere in this module.
+/// dialog sync and live client registration for authorized conversations.
 #[cfg(feature = "telegram-mtproto")]
 pub mod mtproto {
     use grammers_client::{Client, Config, InitParams};
@@ -1603,6 +1623,7 @@ pub mod mtproto {
     {
         use grammers_client::Update;
         super::acquire_lease(&state, session.id, owner)?;
+        state.chat.dialogs.telegram.lock().unwrap().insert(session.id,client.clone());
         let result = async {
             let mut idle_ticks: u64 = 0;
             let mut last_touch = std::time::Instant::now();
@@ -1663,7 +1684,14 @@ pub mod mtproto {
                 if let Update::NewMessage(message) = update {
                     let chat = message.chat();
                     let sender = message.sender();
-                    super::handle_inbound(&state, &session, super::TgInbound {
+                    use grammers_client::types::Media;
+                    if message.raw.noforwards || message.raw.ttl_period.is_some(){continue;}
+                    let photo=match message.media(){
+                        Some(Media::Photo(p)) if p.ttl_seconds().is_none()=>Some(Media::Photo(p)),
+                        Some(Media::Document(d)) if d.raw.ttl_seconds.is_none() && d.mime_type().is_some_and(|m|m.starts_with("image/"))=>Some(Media::Document(d)),
+                        _=>None
+                    }.map(|m|crate::webchat::dialog::Photo::Telegram(client.clone(),m));
+                    super::handle_message(&state, &session, super::TgInbound {
                         chat_kind: chat_kind(&chat).to_string(),
                         chat_id: chat.id(),
                         chat_name: chat.name().to_string(),
@@ -1675,12 +1703,13 @@ pub mod mtproto {
                         external_msg_id: message.id().to_string(),
                         occurred_at: message.date().timestamp(),
                         outgoing: message.outgoing(),
-                    }).await;
+                    },photo,message.mentioned(),message.reply_to_message_id().map(|id|id.to_string())).await;
                 }
                 // all other update kinds (edits, deletes, callbacks) ignored:
                 // no history backfill, no read-state changes, no writes
             }
         }.await;
+        state.chat.dialogs.telegram.lock().unwrap().remove(&session.id);
         super::release_lease(&state, session.id);
         result
     }

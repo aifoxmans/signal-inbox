@@ -1529,3 +1529,47 @@ async fn webchat_grounded_ai_and_takeover() {
     assert_eq!(after["messages"].as_array().unwrap().len(),3);
     server.abort();
 }
+
+#[tokio::test]
+async fn channel_permission_quoted_send_and_revocation() {
+ let (app,st)=test_app();
+ let tok=register(&app,"operator@test.local").await;let auth=Some(tok.as_str());
+ let other=register(&app,"another@test.local").await;
+ let instance=qq_setup(&app,&tok).await;
+ let index=call(&app,"GET","/api/dialogs",auth,None).await.1;
+ let source=&index["sources"][0]["id"];
+ let mut body=json!({"source":source,"peer":"10001","kind":"group","mode":"manual"});
+ assert_eq!(call(&app,"POST","/api/dialogs",auth,Some(body.clone())).await.0,403);
+ body["ack"]=json!(true);
+ let (s,r)=call(&app,"POST","/api/dialogs",auth,Some(body.clone())).await;
+ assert_eq!(s,200,"{r}");
+ let path=format!("/api/dialogs/{}",r["id"].as_str().unwrap());
+ assert_eq!(call(&app,"GET",&path,Some(&other),None).await.0,404);
+ let event=group_event(10001,42,445,"在吗");
+ let iid=instance.parse().unwrap();
+ for _ in 0..2{assert_eq!(signal_inbox::qq::handle_onebot_event(&st,iid,&event).await["reason"],"dialog")}
+ let data=call(&app,"GET",&path,auth,None).await.1;
+ assert_eq!(data["messages"].as_array().unwrap().len(),1);
+ let response=json!({"action":"send","text":"[CQ:at,qq=all]","reply":data["messages"][0]["id"],"client_id":"first-reply"});
+ assert_eq!(call(&app,"POST",&path,auth,Some(response.clone())).await.0,403);
+ assert_eq!(call(&app,"POST",&path,auth,Some(json!({"action":"claim"}))).await.0,200);
+ let (sender,mut rx)=tokio::sync::mpsc::unbounded_channel();
+ st.qq_ws.lock().unwrap().insert(iid,(1,sender));
+ let gateway=async{
+    let frame=tokio::time::timeout(std::time::Duration::from_secs(3),rx.recv()).await.unwrap().unwrap();
+    let frame:Value=serde_json::from_str(&frame).unwrap();
+    assert_eq!(frame["action"],"send_group_msg");
+    assert_eq!(frame["params"]["group_id"],10001);
+    assert_eq!(frame["params"]["message"][0]["data"]["id"],"445");
+    assert_eq!(frame["params"]["message"][1]["type"],"text");
+    signal_inbox::qq::handle_onebot_event(&st,iid,&json!({"echo":frame["echo"],"status":"ok","retcode":0,"data":{"message_id":456}})).await;
+ };
+ let ((_,sent),_)=tokio::join!(call(&app,"POST",&path,auth,Some(response.clone())),gateway);
+ assert_eq!(sent["state"],"sent","{sent}");
+ assert_eq!(call(&app,"POST",&path,auth,Some(response)).await.1["id"],sent["id"]);
+ assert!(rx.try_recv().is_err());
+ assert_eq!(call(&app,"POST",&path,auth,Some(json!({"action":"off"}))).await.0,200);
+ assert_eq!(call(&app,"POST",&path,auth,Some(json!({"action":"claim"}))).await.0,403);
+ assert_eq!(call(&app,"POST","/api/dialogs",auth,Some(body)).await.0,409);
+}
+

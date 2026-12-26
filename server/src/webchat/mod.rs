@@ -22,6 +22,7 @@ use serde_json::{json, Value as V};
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use uuid::Uuid;
+pub(crate) mod dialog;
 mod storage;
 mod worker;
 pub use messages::channels;
@@ -41,6 +42,7 @@ const X: &str = "chat_visitor_sessions";
 const R: &str = "chat_read_cursors";
 
 pub struct Hub {
+    pub(crate) dialogs: dialog::Transport,
     write: AsyncMutex<()>,
     uploads: [AsyncMutex<()>; 64],
     pub quota: AsyncMutex<()>,
@@ -51,6 +53,7 @@ pub struct Hub {
 impl Default for Hub {
     fn default() -> Self {
         Self {
+            dialogs: dialog::Transport::default(),
             write: AsyncMutex::new(()),
             uploads: std::array::from_fn(|_| AsyncMutex::new(())),
             quota: AsyncMutex::new(()),
@@ -89,6 +92,7 @@ impl Hub {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/chat/:site", get(chat_page))
+        .merge(dialog::routes())
         .route("/api/webchat/sites", get(sites).post(save_site))
         .route("/api/webchat/sites/:site/apps", get(apps))
         .route("/api/webchat/sites/:site/signing-key", post(signing_key))

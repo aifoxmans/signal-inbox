@@ -29,7 +29,7 @@ fn terms(text: &str) -> HashSet<String> {
     }
     set
 }
-async fn answer(st: &AppState, t: Uuid, site: Uuid, question: &str) -> Option<String> {
+pub(super) async fn answer(st: &AppState, t: Uuid, site: Uuid, question: &str) -> Option<String> {
     let query = terms(question);
     let mut matches = vec![];
     for item in find(st, t, K, json!({"site":site,"published":true}))
@@ -192,6 +192,9 @@ pub fn start(st: AppState) {
             }
             for tenant in list_typed::<Tenant>(&*st.store, "tenants", None).await {
                 run_tasks(&st, tenant.id).await;
+                if now_ts() % 10 == 0 {
+                    let _ = dialog::reminders(&st, tenant.id).await;
+                }
                 if clean {
                     let _ = cleanup(&st, tenant.id, false).await;
                 }
@@ -352,6 +355,7 @@ pub async fn cleanup(st: &AppState, t: Uuid, all: bool) -> ApiResult<()> {
             }
         }
     }
+    dialog::cleanup(st, t, all, cutoff, &mut remove, &mut files).await?;
     for mut v in find(st, t, A, json!({})).await? {
         let f = rid(&v);
         if all

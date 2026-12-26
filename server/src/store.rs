@@ -43,6 +43,8 @@ pub fn table_for(coll: &str) -> Option<&'static str> {
         "webhook_deliveries" => "webhook_deliveries",
         "billing_orders" => "billing_orders",
         "erp_tickets" => "erp_tickets",
+        "channel_rooms" => "channel_rooms",
+        "channel_events" => "channel_events",
         "chat_sites" => "chat_sites",
         "chat_visitors" => "chat_visitors",
         "chat_visitor_sessions" => "chat_visitor_sessions",
@@ -57,7 +59,7 @@ pub fn table_for(coll: &str) -> Option<&'static str> {
     })
 }
 pub const ALL_COLLECTIONS: &[&str] = &[
-    "chat_sites", "chat_visitors", "chat_visitor_sessions", "chat_conversations", "chat_messages", "chat_read_cursors", "chat_knowledge", "chat_quick_replies", "chat_tasks", "chat_attachments",
+    "channel_rooms", "channel_events", "chat_sites", "chat_visitors", "chat_visitor_sessions", "chat_conversations", "chat_messages", "chat_read_cursors", "chat_knowledge", "chat_quick_replies", "chat_tasks", "chat_attachments",
     "tenants", "users", "memberships", "tenant_links", "entitlements", "sources",
     "communities", "keyword_packs", "keywords", "offer_profiles", "messages_seen",
     "leads", "lead_events", "lead_feedback", "jobs", "alerts", "alert_settings",
@@ -71,7 +73,8 @@ pub trait Store: Send + Sync {
     async fn commit_chat(&self, tid:Uuid, rows: Vec<ChatWrite>, guard:Option<(Uuid,i64)>)->Result<(),String>;
     async fn chat_find(&self, coll:&str, tid:Option<Uuid>, filter:serde_json::Value)->Result<Vec<serde_json::Value>,String>;
     async fn chat_page(&self, tid:Uuid, filter:serde_json::Value, cursor:Option<Uuid>, after:bool, limit:usize)->Result<Vec<serde_json::Value>,String>{
-        let mut rows=self.chat_find("chat_messages",Some(tid),filter).await?;
+        let table=if filter.get("room").is_some(){"channel_events"}else{"chat_messages"};
+        let mut rows=self.chat_find(table,Some(tid),filter).await?;
         rows.sort_by_key(|v|(v["ts_ms"].as_i64(),v["id"].as_str().unwrap_or_default().to_owned()));
         let pos=cursor.and_then(|id|rows.iter().position(|v|v["id"]==serde_json::json!(id)));
         let end=if after{rows.len()}else{pos.unwrap_or(rows.len())};
@@ -218,14 +221,15 @@ impl Store for PostgresStore {
         Ok(data)
     }
     async fn chat_page(&self, tid:Uuid,filter:serde_json::Value,cursor:Option<Uuid>,after:bool,limit:usize)->Result<Vec<serde_json::Value>,String>{
-        let field=if filter.get("conversation").is_some(){"conversation"}else{"visitor"};
+        let table=if filter.get("room").is_some(){"channel_events"}else{"chat_messages"};
+        let field=if table=="channel_events"{"room"}else if filter.get("conversation").is_some(){"conversation"}else{"visitor"};
         let scope=filter[field].as_str().ok_or("invalid scope")?;
         let mut tx=self.pool.begin().await.map_err(|_|"db")?;
         Self::set_tenant_local(&mut tx,tid).await.map_err(|_|"db")?;
         let (op,order)=if after{(">","ASC")}else{("<","DESC")};
-        let sql=format!("SELECT payload FROM chat_messages WHERE tenant_id=$1 AND payload->>'{field}'=$2
+        let sql=format!("SELECT payload FROM {table} WHERE tenant_id=$1 AND payload->>'{field}'=$2
             AND ($3::uuid IS NULL OR ((payload->>'ts_ms')::bigint,id) {op}
-             (SELECT (payload->>'ts_ms')::bigint,id FROM chat_messages WHERE tenant_id=$1 AND id=$3 AND payload->>'{field}'=$2))
+             (SELECT (payload->>'ts_ms')::bigint,id FROM {table} WHERE tenant_id=$1 AND id=$3 AND payload->>'{field}'=$2))
             ORDER BY (payload->>'ts_ms')::bigint {order},id {order} LIMIT $4");
         let mut rows=sqlx::query_scalar(&sql).bind(tid).bind(scope).bind(cursor).bind(limit as i64)
             .fetch_all(&mut *tx).await.map_err(|_|"db")?;

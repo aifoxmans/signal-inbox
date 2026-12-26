@@ -1,8 +1,6 @@
 //! QQ Mode-B: OneBot v11 reverse-WS gateway + instance manager.
-//! Read-only by construction: the gateway only ever dispatches
-//! get_login_info / get_group_list / get_guild_list /
-//! get_guild_channel_list; any send-class action is hard-rejected
-//! (403 ACTION_FORBIDDEN) and audited. Private messages are dropped.
+//! The general action API remains read-only. Explicitly enrolled conversations
+//! have a separate scoped, audited reply path in webchat::dialog.
 //!
 //! QQ频道 (guild): verified against the pinned NapCat v4.18.42 image
 //! bundle (napcat.mjs inside NapCat.Shell.zip): get_guild_list and
@@ -1388,6 +1386,7 @@ pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &se
     // action response (echo)
     if event.get("echo").is_some() && (event.get("status").is_some() || event.get("retcode").is_some()) {
         let echo = event["echo"].as_str().unwrap_or("");
+        if echo.starts_with("dialog:"){state.chat.dialogs.ack(inst.id,echo,event);return serde_json::json!({"ok":true,"reason":"dialog_ack"})}
         if echo.starts_with("get_group_list") {
             if let Some(groups) = event["data"].as_array() {
                 let parsed: Vec<(String, String)> = groups.iter().filter_map(|g| {
@@ -1462,9 +1461,39 @@ pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &se
     if post_type != "message" {
         return serde_json::json!({"ok": true, "reason": "ignored"});
     }
-    // Guild (QQ频道) messages: message_type guild/channel, or any
-    // message carrying guild_id+channel_id. Everything else that is
-    // not a group message is private chat: dropped, never stored.
+    // Only the account-bound gateway can supply sender, peer and message IDs.
+    if !is_guild_message(event) && matches!(event["message_type"].as_str(),Some("group"|"private")) {
+        use crate::webchat::dialog::{accept,Incoming,Photo};
+        let user=id_field(event,&["user_id"]).unwrap_or_default();
+        let me=id_field(event,&["self_id"]).or_else(||inst.qq_uin.clone()).unwrap_or_default();
+        if !me.is_empty() && user==me{return serde_json::json!({"ok":true,"reason":"outgoing_dropped"})}
+        let private=event["message_type"]=="private";
+        let peer=if private{user.clone()}else{id_field(event,&["group_id"]).unwrap_or_default()};
+        let parts=event["message"].as_array();
+        let mut mentions=false;
+        let mut reply=None;
+        let mut photo=None;
+        let mut text=String::new();
+        if let Some(parts)=parts {
+            for p in parts {
+                let d=&p["data"];
+                match p["type"].as_str(){
+                    Some("text")=>text.push_str(d["text"].as_str().unwrap_or("")),
+                    Some("at")=>mentions|=!me.is_empty() && id_field(d,&["qq"]).as_ref()==Some(&me),
+                    Some("reply")=>reply=id_field(d,&["id"]),
+                    Some("image") if photo.is_none()=>photo=Some(Photo::Qq(d["url"].as_str().unwrap_or_default().into())),
+                    _=>{}
+                }
+            }
+        }else{text=extract_text(event)}
+        let msg=InboundMessage{tenant_id:inst.tenant_id,source_id:Some(inst.source_id),platform:"qq".into(),
+          community_external_id:peer,community_name:String::new(),author_external_id:user,author_name:name_field(&event["sender"],&["card","nickname"]),
+          text,occurred_at:event["time"].as_i64().unwrap_or_else(now_ts),external_msg_id:id_field(event,&["message_id"]).unwrap_or_default(),preauthorized:false};
+        if accept(state,Incoming{msg,private,mentioned:mentions,reply,photo}).await{
+            return serde_json::json!({"ok":true,"reason":"dialog"})
+        }
+    }
+    // Unenrolled private chats remain excluded.
     let guild_ids = if is_guild_message(event) { guild_event_ids(event) } else { None };
     if guild_ids.is_none() && event["message_type"].as_str() != Some("group") {
         // private chat: dropped, counted, never stored

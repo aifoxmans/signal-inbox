@@ -213,6 +213,9 @@ pub struct IngestOutcome {
 }
 
 pub fn message_hash(msg: &InboundMessage) -> String {
+    if let Some(source)=msg.source_id.filter(|_| matches!(msg.platform.as_str(),"qq"|"telegram") && !msg.external_msg_id.is_empty()){
+        return sha256_hex(format!("{}|{}|{}|{}|{}",msg.tenant_id,source,msg.platform,msg.community_external_id,msg.external_msg_id).as_bytes());
+    }
     if !msg.external_msg_id.is_empty() {
         return sha256_hex(format!("{}|{}|{}|{}", msg.tenant_id, msg.platform,
             msg.community_external_id, msg.external_msg_id).as_bytes());
@@ -234,7 +237,7 @@ pub async fn ingest(state: &AppState, msg: InboundMessage) -> IngestOutcome {
         return IngestOutcome { accepted: false, reason: "suppressed".into(), job_id: None, degraded_community: false };
     }
 
-    let key = (msg.tenant_id, msg.platform.clone(), msg.community_external_id.clone());
+    let key = (msg.tenant_id, format!("{}:{:?}",msg.platform,msg.source_id), msg.community_external_id.clone());
     let now = if msg.occurred_at > 0 { msg.occurred_at } else { now_ts() };
 
     // 2. ring buffer (context) + 3. burst merge (same author, 20s)
@@ -420,7 +423,7 @@ async fn score_and_maybe_create_lead(state: &AppState, job: &Job)
 
     // LLM scoring when configured + within daily quota; else rule fallback.
     let mut result: Option<ScoreResult> = None;
-    if resolve_llm(state, msg.tenant_id).await.is_some() {
+    if msg.platform!="telegram" && !msg.community_external_id.starts_with("private:") && resolve_llm(state, msg.tenant_id).await.is_some() {
         if let Some(r) = llm_score(state, &msg, &effective_text, &context_before).await {
             result = Some(r);
         }
@@ -523,6 +526,9 @@ pub async fn resolve_llm(state: &AppState, tenant_id: Uuid) -> Option<LlmConfig>
 pub async fn llm_chat_cfg(state: &AppState, cfg: &LlmConfig, system: &str, user: &str)
     -> Result<String, String>
 {
+    llm_content(state,cfg,system,serde_json::json!(user)).await
+}
+pub(crate) async fn llm_content(state:&AppState,cfg:&LlmConfig,system:&str,user:serde_json::Value)->Result<String,String>{
     let resp = state.http.post(format!("{}/chat/completions", cfg.base_url))
         .bearer_auth(&cfg.api_key)
         .json(&serde_json::json!({
@@ -561,7 +567,7 @@ async fn llm_score(state: &AppState, msg: &InboundMessage, text: &str, context: 
     // sanitized + capped at 15 (feedback-driven calibration).
     let leads: Vec<Lead> = list_typed(&*state.store, "leads", Some(msg.tenant_id)).await;
     let mut counterexamples: Vec<String> = leads.iter()
-        .filter(|l| matches!(l.feedback.as_deref(), Some("not_customer") | Some("vendor_pitch")))
+        .filter(|l| l.platform!="telegram" && !l.community_external_id.starts_with("private:") && matches!(l.feedback.as_deref(), Some("not_customer") | Some("vendor_pitch")))
         .rev().take(15)
         .map(|l| sanitize_for_llm(&l.text, 120)).collect();
     counterexamples.reverse();

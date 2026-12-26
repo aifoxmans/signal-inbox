@@ -384,3 +384,76 @@ pub(super) async fn purge(st: &AppState, t: Uuid, file: Uuid) -> ApiResult<()> {
         Err(e) => Err(e),
     }
 }
+
+// Platform webhook media has no browser uploader. The gateway is the S3C client
+// and transfers the bounded bytes directly to the signed upstream URL.
+pub(super) async fn archive(
+    st: &AppState,
+    t: Uuid,
+    message: Uuid,
+    data: Vec<u8>,
+    mime: &str,
+) -> ApiResult<V> {
+    let ctrl = Control::config()?;
+    let id = uid();
+    let ext = match mime {
+        "image/png" => "png",
+        "image/webp" => "webp",
+        _ => "jpg",
+    };
+    let mut a = json!({"id":id,"storage":"s3c","bucket":ctrl.bucket,"idempotency":message,
+ "key":format!("{}/{t}/channels/{message}.{ext}",ctrl.prefix),"mime":mime,
+ "size":data.len(),"created":now_ts(),"state":"pending"});
+    {
+        let _guard = st.chat.write.lock().await;
+        load(st, t, "channel_events", message).await?;
+        commit(st, t, vec![row(A, &a)], None).await?;
+    }
+    let issued = issue(&ctrl, &a).await?;
+    if issued["declared_bytes"] != a["size"] {
+        return Err(invalid());
+    }
+    a["remote_id"] = issued["id"].clone();
+    let path = format!("uploads/{}", remote_id(&a)?);
+    persist(st, t, &a).await?;
+    let ticket = signed(&issued["upload"], "PUT")?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(25))
+        .build()
+        .map_err(|_| unavailable())?;
+    let mut put = client.put(val(&ticket, "url"));
+    for (name, values) in ticket["headers"].as_object().ok_or_else(invalid)? {
+        if let Some(arr) = values.as_array() {
+            for value in arr {
+                put = put.header(name, value.as_str().ok_or_else(invalid)?);
+            }
+        } else {
+            put = put.header(name, values.as_str().ok_or_else(invalid)?);
+        }
+    }
+    let sent = put
+        .body(data)
+        .send()
+        .await
+        .is_ok_and(|res| res.status().is_success());
+    if !sent {
+        if let Ok(info) = ctrl.call(Method::GET, &path, V::Null, None).await {
+            if matches!(val(&info, "status"), "reserved" | "url_issued") {
+                let _ = cancel_pending(&ctrl, &path, &info).await;
+            }
+        }
+        return Err(unavailable());
+    }
+    let receipt = match ctrl
+        .call(Method::POST, &format!("{path}/complete"), V::Null, None)
+        .await
+    {
+        Ok(v) => v,
+        Err(_) => ctrl.call(Method::GET, &path, V::Null, None).await?,
+    };
+    verified(&a, &receipt)?;
+    a["state"] = json!("committed");
+    persist(st, t, &a).await?;
+    Ok(a)
+}

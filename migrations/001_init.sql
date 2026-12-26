@@ -490,7 +490,7 @@ CREATE POLICY tenant_isolation ON llm_settings
 DO $$
 DECLARE t text;
 BEGIN
- FOREACH t IN ARRAY ARRAY['chat_sites','chat_visitors','chat_visitor_sessions','chat_conversations',
+ FOREACH t IN ARRAY ARRAY['channel_rooms','channel_events','chat_sites','chat_visitors','chat_visitor_sessions','chat_conversations',
  'chat_messages','chat_read_cursors','chat_knowledge','chat_quick_replies','chat_tasks','chat_attachments'] LOOP
    EXECUTE format('CREATE TABLE IF NOT EXISTS %I (id uuid PRIMARY KEY, tenant_id uuid NOT NULL,
      payload jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())',t);
@@ -500,6 +500,10 @@ BEGIN
    EXECUTE format('CREATE POLICY tenant_isolation ON %I USING (tenant_id = nullif(current_setting(''app.current_tenant_id'',true),'''')::uuid)',t);
  END LOOP;
 END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS channel_target ON channel_rooms(tenant_id,(payload->>'source'),(payload->>'kind'),(payload->>'peer'));
+CREATE UNIQUE INDEX IF NOT EXISTS channel_delivery ON channel_events(tenant_id,(payload->>'room'),(payload->>'nonce'));
+CREATE INDEX IF NOT EXISTS channel_cursor ON channel_events(tenant_id,(payload->>'room'),((payload->>'ts_ms')::bigint),id);
+CREATE INDEX IF NOT EXISTS channel_event_find ON channel_events USING gin(payload jsonb_path_ops);
 CREATE UNIQUE INDEX IF NOT EXISTS chat_seq ON chat_messages(tenant_id,(payload->>'conversation'),((payload->>'seq')::bigint));
 CREATE UNIQUE INDEX IF NOT EXISTS chat_retry ON chat_messages(tenant_id,(payload->>'visitor'),(payload->>'sender'),(payload->>'client_id'));
 CREATE UNIQUE INDEX IF NOT EXISTS chat_member ON chat_visitors(tenant_id,(payload->>'site'),(payload->>'member')) WHERE payload->>'member' IS NOT NULL;
