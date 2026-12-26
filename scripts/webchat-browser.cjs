@@ -16,7 +16,7 @@ const root='http://127.0.0.1:8080'
  const admin=await browser.newPage({viewport:{width:1440,height:900}})
  const guest=await browser.newPage({viewport:{width:375,height:740},locale:'en-US'})
  const errors=[]
- for(const p of [admin,guest]){p.on('pageerror',e=>errors.push(e.message));p.setDefaultTimeout(12000)}
+ for(const p of [admin,guest]){p.on('pageerror',e=>{console.error(e.stack);errors.push(e.message)});p.setDefaultTimeout(12000)}
  try{
  await admin.addInitScript(t=>localStorage.setItem('si_token',t),token)
  await admin.goto(root+'/#/desk')
@@ -45,7 +45,7 @@ const root='http://127.0.0.1:8080'
  await admin.getByText('下载二维码').waitFor()
  assert.deepEqual(errors,[])
  }finally{
- console.log('Browser errors',errors)
+ console.log('Browser errors',errors);await admin.screenshot({path:'admin-final.png'});await guest.screenshot({path:'guest-final.png'})
  await browser.close()
  host.close()
  }

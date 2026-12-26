@@ -33,7 +33,7 @@ export function Sites(){
  async function save(patch:any={}){
  setBusy(true)
  try{
- const result=await api.post(base+'sites',{...site,...patch})
+ const result=await api.post(base+'sites',{...site,origins:site.origins.filter((s:string)=>s.trim()),...patch})
  setSecret(result.signing_key||'');select(result.id);set(result);await reload();toast('站点已保存','ok')
  if(!site.id)tabTo(1)
  }catch(e){showError(e)}finally{setBusy(false)}
@@ -153,7 +153,7 @@ function Thread({c,mine,refresh}:any){
  if(!before&&c.unread&&!document.hidden)api.post(base+'conversations',{action:'read',conversation:c.id,seq:r.conversation.seq}).catch(showError)
  }).catch(showError)
  useEffect(()=>{load();const onShow=()=>{if(!document.hidden)load()};document.addEventListener('visibilitychange',onShow);return()=>document.removeEventListener('visibilitychange',onShow)},[c.seq,c.unread])
- useEffect(()=>end.current?.scrollIntoView({block:'nearest'}),[rows.at(-1)?.id])
+ useEffect(()=>{end.current?.scrollIntoView({block:'nearest'})},[rows.at(-1)?.id])
  async function send(file?:File){
  if(busy||!mine||(!file&&!body.trim()))return
  sending(true)
