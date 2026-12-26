@@ -7,6 +7,10 @@ push `main` → GitHub Actions 构建镜像推 GHCR → 镜像到腾讯云 TCR
 服务器上只放 `docker-compose.yml` + `.env`，不放源码。
 回滚：Actions 手动触发 workflow，`deploy_existing_sha` 填旧 commit 全 SHA。
 
+## 客服附件
+
+部署前在服务器的 .env 中配置 S3_CENTER_TOKEN，按 [客服运行说明](WEBCHAT.md#运行与数据边界) 配置专用桶前缀、上游 CORS 和小程序域名。未配置时无法上传新图片。保留旧附件数据卷。发布时同步升级原生 SDK。
+
 ## GitHub Secrets（仓库 Settings → Secrets and variables → Actions）
 与 ERP 仓库同名同义，TCR 五项可直接复制 ERP 的值：
 - `TCR_REGISTRY` / `TCR_NAMESPACE` / `TCR_REPOSITORY` / `TCR_USERNAME` / `TCR_PASSWORD`

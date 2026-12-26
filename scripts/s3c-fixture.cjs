@@ -67,7 +67,13 @@ createServer(async (req, res) => {
       (s) => s.logical_key === body.bucket + '/' + body.key && s.status === 'committed',
     );
     if (!s) return fail(404);
-    if (id === 'presign' && body.method === 'GET') return send({ request: ticket(s, 'GET') });
+    if (id === 'presign' && body.method === 'GET')
+      return send({
+        bucket: body.bucket,
+        key: body.key,
+        size_bytes: s.declared_bytes,
+        request: ticket(s, 'GET'),
+      });
     if (id === 'delete') {
       objects.delete(s.id);
       sessions.delete(s.id);

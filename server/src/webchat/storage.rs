@@ -210,8 +210,11 @@ pub(super) async fn create(
             }
             existing
         } else {
-            let a = json!({"id":file,"idempotency":uid(),"owner":owner,"visitor":(!agent).then_some(owner),"storage":"s3c","bucket":ctrl.bucket,
- "key":format!("{}/{t}/{file}.{ext}",ctrl.prefix),"mime":mime,"size":size,"created":now_ts(),"state":"pending"});
+            let a = json!({
+                "id":file, "idempotency":uid(), "owner":owner, "visitor":(!agent).then_some(owner),
+                "storage":"s3c", "bucket":ctrl.bucket, "key":format!("{}/{t}/{file}.{ext}",ctrl.prefix),
+                "mime":mime, "size":size, "created":now_ts(), "state":"pending"
+            });
             commit(&st, t, vec![row(A, &a)], None).await?;
             a
         }
@@ -304,6 +307,9 @@ pub(super) async fn access(
             None,
         )
         .await?;
+    if r["bucket"] != a["bucket"] || r["key"] != a["key"] || r["size_bytes"] != a["size"] {
+        return Err(invalid());
+    }
     Ok(output(
         json!({"request":signed(&r["request"],"GET")?,"mime":a["mime"]}),
     ))
@@ -330,11 +336,21 @@ pub(super) async fn abort(
         persist(&st, t, &a).await?;
         return Err(conflict("COMMITTED", "文件已提交"));
     }
-    if matches!(val(&info, "status"), "url_issued" | "reserved") {
-        ctrl.call(Method::DELETE, &path, V::Null, None).await?;
-    }
+    cancel_pending(&ctrl, &path, &info).await?;
+    let _guard = st.chat.write.lock().await;
     commit(&st, t, vec![(A, file, None)], None).await?;
     Ok(Json(json!({"ok":true})))
+}
+// A concurrent or uncertain commit must be reconciled before removing any local record.
+async fn cancel_pending(ctrl: &Control, path: &str, info: &V) -> ApiResult<()> {
+    match val(info, "status") {
+        "url_issued" | "reserved" => {
+            ctrl.call(Method::DELETE, path, V::Null, None).await?;
+        }
+        "aborted" | "expired" | "failed" => {}
+        _ => return Err(conflict("UPLOAD_PENDING", "正在确认上传结果，请稍后重试")),
+    }
+    Ok(())
 }
 /// The tombstone is durable. Retry after restart, without holding the chat write lock during HTTP.
 pub(super) async fn purge(st: &AppState, t: Uuid, file: Uuid) -> ApiResult<()> {
@@ -349,11 +365,8 @@ pub(super) async fn purge(st: &AppState, t: Uuid, file: Uuid) -> ApiResult<()> {
     if !a["remote_id"].is_null() && a["previous"] != "committed" {
         let path = format!("uploads/{}", remote_id(&a)?);
         match ctrl.call(Method::GET, &path, V::Null, None).await {
-            Ok(info) if matches!(val(&info, "status"), "url_issued" | "reserved") => {
-                ctrl.call(Method::DELETE, &path, V::Null, None).await?;
-            }
             Ok(info) if info["status"] == "committed" => verified(&a, &info)?,
-            Ok(_) => {}
+            Ok(info) => cancel_pending(&ctrl, &path, &info).await?,
             Err((StatusCode::NOT_FOUND | StatusCode::GONE, _)) => {}
             Err(e) => return Err(e),
         }

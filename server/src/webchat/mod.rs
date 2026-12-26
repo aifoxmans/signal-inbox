@@ -268,7 +268,8 @@ fn site_logo(value: &str) -> ApiResult<String> {
     };
     let raw = value.trim();
     if raw.is_empty()
-        || (raw.len() <= 4096
+        || (raw.starts_with("https://")
+            && raw.len() <= 4096
             && url::Url::parse(raw).is_ok_and(|u| {
                 u.scheme() == "https"
                     && u.host().is_some()
@@ -287,16 +288,20 @@ fn site_logo(value: &str) -> ApiResult<String> {
         .decode(&data)
         .or_else(|_| STANDARD_NO_PAD.decode(&data))
         .map_err(|_| invalid())?;
-    if bytes.len() > MAX || bytes.len() < 12 {
+    if bytes.len() > MAX || bytes.len() < 16 {
         return Err(invalid());
     }
     let kind = match head.to_ascii_lowercase().as_str() {
         "data:image/webp;base64" if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" => {
             "webp"
         }
-        "data:image/png;base64" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => "png",
+        "data:image/png;base64"
+            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" =>
+        {
+            "png"
+        }
         "data:image/jpeg;base64" | "data:image/jpg;base64"
-            if bytes.starts_with(b"\xff\xd8\xff") =>
+            if bytes.starts_with(b"\xff\xd8\xff") && bytes.ends_with(b"\xff\xd9") =>
         {
             "jpeg"
         }

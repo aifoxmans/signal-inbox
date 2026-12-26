@@ -147,7 +147,8 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 
 | 方法和路径 | 行为 |
 |---|---|
-| GET / POST /api/webchat/sites | 列表、创建或依 id 更新。bound 控制绑定，enabled 控制对外开放，rotate 轮换密钥。仅创建与轮换时返回 signing_key |
+| GET / POST /api/webchat/sites | 列表、创建或依 id 更新。bound 控制绑定，enabled 控制对外开放，rotate 轮换密钥。保存接口仅在创建与轮换时返回 signing_key。logo 允许 HTTPS 或 WebP、PNG、JPEG、GIF 的 Base64 数据 URL，最大 256 KiB（解码后） |
+| POST /api/webchat/sites/{id}/signing-key | 当前租户管理员读取 signing_key。响应禁止缓存并记录读取审计 |
 | GET /api/webchat/sites/{id}/apps | origins、wechat 和 alipay 接入配置 |
 | GET /api/webchat/conversations | 返回 items、agents 和 me |
 | POST /api/webchat/conversations | conversation 与 action，支持 claim、transfer（agent）、close、read（seq）、lead（text） |
@@ -160,7 +161,12 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 | GET / POST /api/public/chat/messages | 历史和新消息，客户端生成稳定的 client_id，重试复用该值，支持 text、file、human、contact |
 | POST /api/public/chat/read | conversation 和 seq 标记最新已读 |
 | POST /api/public/chat/logout | 撤销访客凭证 |
-| POST /api/public/chat/files | multipart 表单第一个字段为图片，返回 id |
-| GET /api/public/chat/files/{id} | 客服 JWT 或该访客凭证读取私有附件 |
+| POST /api/public/chat/files | 凭客服 JWT 或访客凭证提交 JSON，含稳定的 client_id（8–120 字节）、size（24–5242880 字节）、content_type（image/png、image/jpeg、image/webp）。返回 id 及 upload，已完成的幂等请求返回 id 和 committed |
+| POST /api/public/chat/files/{id}/complete | 上传者在 PUT 成功后确认。仅 committed 为 true 后方可把 id 作为消息 file |
+| POST /api/public/chat/files/{id}/abort | 上传者放弃未提交的上传。提交结果未知时重试 complete |
+| POST /api/public/chat/files/{id}/access | 同租户客服或关联访客获取临时 GET request 及 mime。旧文件返回 legacy 为 true |
+| GET /api/public/chat/files/{id} | 仅凭客服 JWT 或该访客凭证读取旧版私有附件 |
+
+upload 和 request 中的 method、url、headers 必须原样使用，headers 的值可能是数组。上传直接 PUT 文件原始字节。向存储域名发请求时不要附加业务凭证、Cookie 或表单包装。签名过期后重新申请，禁止持久化或记录签名 URL。
 
 消息查询按时间升序返回，默认最近 80 条。before 和 after 使用消息 UUID 游标。访客连接 /ws/webchat 后五秒内发送访客令牌作为首个文本帧，收到 sync 时通过 HTTP 增量补拉。后台继续通过 Socket.IO 接收 chat.updated。

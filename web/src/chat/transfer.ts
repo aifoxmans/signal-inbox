@@ -11,8 +11,8 @@ export function imageType(data: ArrayBuffer) {
   if (data.byteLength < 24 || data.byteLength > maxBytes) throw Error('Invalid image size (max 5 MiB)');
   const b = new Uint8Array(data);
   const has = (offset: number, ...parts: number[]) => parts.every((x, i) => b[i + offset] === x);
-  if (has(0, 137, 80, 78, 71, 13, 10, 26, 10)) return 'image/png';
-  if (has(0, 255, 216, 255)) return 'image/jpeg';
+  if (has(0, 137, 80, 78, 71, 13, 10, 26, 10) && has(12, 73, 72, 68, 82)) return 'image/png';
+  if (has(0, 255, 216, 255) && has(b.length - 2, 255, 217)) return 'image/jpeg';
   if (has(0, 82, 73, 70, 70) && has(8, 87, 69, 66, 80)) return 'image/webp';
   throw Error('Choose JPEG, PNG or WebP');
 }

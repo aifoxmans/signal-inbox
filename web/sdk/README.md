@@ -1,6 +1,6 @@
 # Signal Chat 接入
 
-将此目录导入对应平台开发者工具。修改 signal/config.js，填入站点 ID、实际 AppID 和 HTTPS 客服地址（不带尾部斜杠）。在站点配置中登记 AppID。在平台侧配置 request、uploadFile、downloadFile 及 socket 的合法域名（HTTPS 及 WSS）。发布前在自有 AppID 下关闭调试并真机验证。
+将此目录导入对应平台开发者工具。修改 signal/config.js，填入站点 ID、实际 AppID 和 HTTPS 客服地址（不带尾部斜杠）。在站点配置中登记 AppID。配置客服 HTTPS 请求域名及 WSS 域名。将 S3C 所有候选上游域名加入 request 和 downloadFile 白名单，外部头像域名也需允许下载。原生发图依赖文件系统读取 ArrayBuffer 和 request 的二进制 PUT。请同步更新整个 signal 目录，包含 transfer.js。禁止向存储域名附加业务凭证或记录签名地址。不支持二进制 PUT 时可使用具备权限的网页入口。发布前在自有 AppID 下关闭调试并真机验证。
 
 已有项目可复制 signal 目录，注册 signal/chat 和 signal/h5 两个页面。参照 pages/home.json 注册组件，在业务页面放置 <signal-chat/>。示例 app.js 展示如何在前后台切换时调用 resume / pause。也可以直接调用 sdk.open()，用 sdk.subscribe(state => ...) 订阅 unread，返回值是取消订阅函数。
 

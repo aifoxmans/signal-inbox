@@ -42,6 +42,7 @@ jobs:
           server=$!
           trap 'kill "$server" "$fixture"' EXIT
           curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/healthz
+          node scripts/s3c-check.cjs
           (cd web && node sdk/check.mjs)
           node scripts/webchat-browser.cjs
       - uses: actions/upload-artifact@v4
