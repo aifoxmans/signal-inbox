@@ -1,13 +1,16 @@
+import StorageSettings from './StorageSettings';
+import AuditLogs from './AuditLogs';
 import React, { useEffect, useState } from 'react';
-import { api, fmtTime, showError, toast } from '../api';
-import { Badge, Empty, ErrorBox, Loading, Modal, PageHead, RelTime, Switch, useLoad } from '../components/ui';
+import { api, showError, toast } from '../api';
+import { Badge, Empty, ErrorBox, Loading, PageHead, RelTime, Switch, useLoad } from '../components/ui';
 import { Icon } from '../components/icons';
 
 export default function Settings() {
   return (
     <div>
-      <PageHead title="设置" desc="LLM 评分、企业微信告警、开放 Webhook、数据与审计" />
+      <PageHead title="设置" desc="LLM 评分、S3C 附件存储、企业微信告警、开放 Webhook、数据与审计" />
       <LlmSettings />
+      <StorageSettings />
       <AlertSettings />
       <Webhooks />
       <Suppressions />
@@ -208,49 +211,6 @@ function DataSection() {
         <button className="btn danger" disabled={!!busy} onClick={wipe}>{busy === 'wipe' ? '删除中…' : '删除租户业务数据'}</button>
       </div>
       <div className="small muted mt">导出包含线索、渠道、关键词与反馈。管理员还可导出客服站点、知识库及聊天记录。删除保留账号与审计记录。</div>
-    </div>
-  );
-}
-
-function AuditLogs() {
-  const [action, setAction] = useState(''); const [from, setFrom] = useState(''); const [to, setTo] = useState('');
-  const [applied, setApplied] = useState({ action: '', from: '', to: '' });
-  const [detail, setDetail] = useState<any>(null);
-  const qs = new URLSearchParams({ limit: '200',
-    ...(applied.action ? { action: applied.action } : {}),
-    ...(applied.from ? { from: applied.from } : {}),
-    ...(applied.to ? { to: applied.to } : {}) }).toString();
-  const { data, loading, error, reload } = useLoad<any[]>(() => api.get(`/api/audit-logs?${qs}`),
-    [applied.action, applied.from, applied.to]);
-  return (
-    <div className="card"><div className="row" style={{ justifyContent: 'space-between' }}>
-        <h3 style={{ margin: 0 }}><Icon name="list" size={17}/> 审计日志</h3>
-        <button className="btn sm" onClick={reload}><Icon name="refresh" size={14}/> 刷新</button></div>
-      <div className="toolbar mt">
-        <div className="field wide"><label>动作类型（包含）</label>
-          <input name="si-settings-11" autoComplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="如 qq. / lead. / telegram." value={action} onChange={e => setAction(e.target.value)} /></div>
-        <div className="field"><label>起始日期</label><input name="si-settings-12" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="date" value={from} onChange={e => setFrom(e.target.value)} /></div>
-        <div className="field"><label>结束日期</label><input name="si-settings-13" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="date" value={to} onChange={e => setTo(e.target.value)} /></div>
-        <button className="btn primary" onClick={() => setApplied({ action: action.trim(), from, to })}>筛选</button>
-        <button className="btn" onClick={() => { setAction(''); setFrom(''); setTo(''); setApplied({ action: '', from: '', to: '' }); }}>重置</button>
-      </div>
-      {loading ? <Loading /> : error ? <ErrorBox msg={error} onRetry={reload} />
-        : !data?.length ? <Empty text="暂无审计日志" />
-        : <div>{data.map((l: any) => (
-            <div key={l.id} className="audit-row" onClick={() => setDetail(l)} title="点击查看详情">
-              <span className="a-time"><RelTime v={l.created_at} /></span>
-              <span className="a-action">{l.action}</span>
-              <span className="a-detail">{JSON.stringify(l.detail ?? {})}</span>
-            </div>))}</div>}
-      {detail && <Modal title="审计详情" onClose={() => setDetail(null)} wide>
-        <dl className="kv mb">
-          <dt>时间</dt><dd>{fmtTime(detail.created_at)}</dd>
-          <dt>动作</dt><dd className="mono">{detail.action}</dd>
-          <dt>操作者</dt><dd className="mono">{detail.actor_id || '系统'}</dd>
-          <dt>记录 ID</dt><dd className="mono">{detail.id}</dd>
-        </dl>
-        <pre className="json">{JSON.stringify(detail.detail ?? {}, null, 2)}</pre>
-      </Modal>}
     </div>
   );
 }

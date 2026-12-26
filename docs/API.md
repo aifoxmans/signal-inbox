@@ -120,7 +120,10 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 - GET /api/alert-settings
 - POST /api/alerts/test -> {ok,delivered:[..]}
 - GET/POST/DELETE /api/suppressions （{platform,external_id,kind:author|community,note}）
-- GET /api/audit-logs?limit=&action=&from=YYYY-MM-DD&to=YYYY-MM-DD -> [log]
+- GET /api/audit-logs?limit=&action=&from=YYYY-MM-DD&to=YYYY-MM-DD 延续数组格式。按 UTC 日期过滤，含起止日。动作按包含匹配。
+- GET /api/audit-logs?page=1&limit=25&cursor= 按时间、ID 倒序读取摘要，沿用上述筛选，返回 items 和 next_cursor。游标为空即末页。GET /api/audit-logs/{id} 仅返回本租户的指定详情。
+- GET、PUT /api/audit-settings 读取、保存本租户的 enabled 和 days。定期清理默认关闭，建议值 90 天，可选 1 至 3650 天。启用后服务启动时和此后每小时清理到期记录。POST /api/audit-cleanup 提交 days 和 confirm=true，单次清理不修改策略。仅管理员可保存或清理，每次最多删除 10000 条，按每批 1000 条执行。策略变更和有效清理记入审计日志。
+- GET、PUT、DELETE /api/s3c-settings 查看、保存、恢复默认存储配置。管理员提交 base_url、bucket、prefix、token，控制地址从 base_urls 选择。首次保存和换地址需填写 Token。POST /api/s3c-settings/test 接受相同的字段，申请并取消签名，不保存设置。详见 [S3C 配置](WEBCHAT.md#运行与数据边界)。
 - GET /api/health/connections -> [{source_id,kind,name,status,last_heartbeat_at,last_message_at,error_code}]
 - GET /api/stats/roi?days=30 -> {funnel:{leads,replied,connected,negotiating,won,lost,invalid},deal_amount_cny,by_platform:[],by_category:[],median_first_response_minutes,feedback_marked_ratio}
 - GET /api/stats/weekly-report -> {text,metrics:{...}}

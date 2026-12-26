@@ -39,6 +39,28 @@ const root = 'http://127.0.0.1:8080';
   }
   try {
     await admin.addInitScript((t) => localStorage.setItem('si_token', t), token);
+    let auditQueries = 0;
+    admin.on('request', (r) => {
+      if (r.url().includes('/api/audit-logs')) auditQueries++;
+    });
+    await admin.goto(root + '/#/settings');
+    const storage = admin.getByRole('region', { name: 'S3C 附件存储' });
+    await storage.getByText('服务器默认', { exact: true }).waitFor();
+    assert.equal(auditQueries, 0);
+    await storage.getByLabel('S3C Token').fill('tenant-fixture');
+    await storage.getByLabel('对象前缀').fill('signal-inbox/browser');
+    await storage.getByText('测试签名').click();
+    await storage.getByText(/签名测试通过/).waitFor();
+    await storage.getByText('保存 S3C').click();
+    await storage.getByText('租户配置', { exact: true }).waitFor();
+    await admin.reload();
+    await storage.getByText('租户配置', { exact: true }).waitFor();
+    assert.equal(await storage.getByLabel('S3C Token').inputValue(), '');
+    assert.equal(await storage.getByLabel('对象前缀').inputValue(), 'signal-inbox/browser');
+    assert.equal(auditQueries, 0);
+    // A saved override must serve both widget and channel transfers.
+    await storage.getByText('测试签名').click();
+    await storage.getByText(/签名测试通过/).waitFor();
     await admin.goto(root + '/#/desk');
     await admin.getByText('接待在线').waitFor();
     const fs = require('node:fs');
@@ -232,6 +254,54 @@ const root = 'http://127.0.0.1:8080';
     );
     await admin.getByText('待接管', { exact: true }).waitFor({ state: 'attached' });
     assert.ok((await history()).room.waiting);
+    await admin.setViewportSize({ width: 1280, height: 900 });
+    await admin.goto(root + '/#/settings');
+    await storage.getByText('租户配置', { exact: true }).waitFor();
+    await admin.addStyleTag({
+      content: css + "body,button,input,textarea,select{font-family:'Noto Sans SC',sans-serif!important}",
+    });
+    await admin.evaluate(() => document.fonts.ready);
+    await storage.screenshot({ path: 's3c-settings.png' });
+    const audit = admin.getByRole('region', { name: '审计日志' });
+    assert.equal(auditQueries, 0);
+    await audit.getByText('清理设置', { exact: true }).click();
+    const policy = admin.getByRole('dialog', { name: '审计日志清理' });
+    await policy.getByRole('switch').click();
+    await policy.getByLabel('保留天数').fill('30');
+    admin.once('dialog', (d) => d.accept());
+    await policy.getByText('保存清理设置').click();
+    await audit.getByText('自动保留 30 天').waitFor();
+    for (let i = 0; i < 26; i++)
+      assert.equal(
+        (
+          await fetch(root + '/api/audit-settings', {
+            method: 'PUT',
+            headers,
+            body: JSON.stringify({ days: 30, enabled: true }),
+          })
+        ).status,
+        200,
+      );
+    await audit.getByText('查看日志').click();
+    await audit.locator('.audit-row').first().waitFor();
+    assert.equal(await audit.locator('.audit-row').count(), 25);
+    await audit.getByText('下一页').click();
+    await audit.getByText(/第 2 页/).waitFor();
+    await audit.getByText('上一页').click();
+    await audit.getByLabel('动作类型（包含）').fill('s3c.');
+    await audit.getByText('筛选', { exact: true }).click();
+    await audit.getByText('s3c.updated', { exact: true }).click();
+    await admin
+      .getByRole('dialog', { name: '审计详情' })
+      .getByText(/token_changed/)
+      .waitFor();
+    await admin.keyboard.press('Escape');
+    await audit.getByText('清理设置', { exact: true }).click();
+    admin.once('dialog', (d) => d.accept());
+    await policy.getByText('立即清理过期日志').click();
+    await admin.getByText('已清理 0 条日志', { exact: true }).waitFor();
+    await audit.getByText('清理设置', { exact: true }).click();
+    await policy.screenshot({ path: 'audit-settings.png' });
     assert.deepEqual(errors, []);
   } finally {
     console.log('Browser errors', errors);

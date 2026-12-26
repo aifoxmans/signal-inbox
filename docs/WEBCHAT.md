@@ -59,7 +59,8 @@ export function identity(user) {
 ## 运行与数据边界
 
 - 生产使用 PostgreSQL，沿用镜像内的幂等迁移。CHAT_FILE_DIR 保留给旧版附件读取和清理，备份现有 /data/chat-files 数据卷，不能挂到静态资源路径。
-- 新图片采用 S3 Center 索引模式。部署前在服务端 .env 配置 S3_CENTER_TOKEN。默认 S3_CENTER_BASE_URL 为 https://s3-api.aiid.qzz.io，S3_CENTER_BUCKET 为 assets，S3_CENTER_PREFIX 为 signal-inbox/。专用 Token 限定到该桶、前缀、私有存储池，授予 uploads:write、uploads:read、objects:read、objects:delete。服务端未配置时新上传返回 503，文字和旧版附件可用。不要把 Token 写入前端、SDK 或日志。
+- 新图片采用 S3 Center 索引模式。租户管理员在「设置 → S3C 附件存储」选择控制地址，填写专用 Token、逻辑桶和对象前缀。点击「测试签名」会申请并取消一次上传，不上传文件，不测试上游 CORS、下载和删除。保存后立即生效，覆盖服务器默认值。Token 通过服务端 JWT_SECRET 加密，接口不回显。更新时留空保留现有租户 Token，切换控制地址时需重新输入。默认 S3_CENTER_BASE_URL 为 https://s3-api.aiid.qzz.io，S3_CENTER_BUCKET 为 assets，S3_CENTER_PREFIX 为 signal-inbox/。专用 Token 限定到该桶、前缀、私有存储池，授予 uploads:write、uploads:read、objects:read、objects:delete。没有租户配置时回退到服务端 .env 中的 S3_CENTER_TOKEN。均未配置时新上传返回 503，文字和旧版附件可用。不要把 Token 写入前端代码、SDK 或日志。
+- 如有多个可信控制端，可设置 S3_CENTER_ALLOWED_BASE_URLS，以英文逗号分隔额外的 HTTPS 控制地址。仅允许部署方信任的控制端签发直传请求。恢复服务器默认配置将删除租户密钥。使用服务器默认凭据上传的历史文件仍优先走默认凭据。修改凭据前请确认能读写和清理历史路径。切换控制地址不会迁移文件，已记录其他签发地址的文件将暂停读取和清理，恢复原地址后再试。
 - 每个上游桶允许客服页面和工作台的实际 HTTPS 来源执行跨域 PUT、GET、HEAD 及预检，允许 Content-Type 和所有签名请求头（含 `x-amz-*`），暴露 `ETag`。网站挂件的请求来源是客服 iframe 的域名。升级自建客户端和两端原生 SDK，旧版 multipart 上传接口已停用。在不支持二进制 PUT 的小程序运行环境使用允许的 web-view 入口。
 - 单张 JPEG、PNG、WebP 最大 5 MiB。客户端检查文件头，服务端限制声明类型与大小，提交时由 S3C 验证上游元数据。文件内容不经过客服服务，无服务端图像解码或内容审核。网页按需申请短期 GET 凭据并验证图片头后显示。知识库文本在浏览器读取为文本，Base64 头像随配置保存，不创建独立文件。
 - 上线验收需在真实站点用访客和客服各发送图片，检查跨域预检、签名头、历史图片重载、越权拒绝和测试租户数据删除。仅检查状态码及对象记录，避免采集预签名 URL。

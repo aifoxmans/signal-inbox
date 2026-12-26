@@ -18,7 +18,8 @@ function ticket(s, method) {
 createServer(async (req, res) => {
   const fail = (code) => res.writeHead(code).end();
   const send = (v) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(v));
-  if (req.headers.authorization !== 'Bearer fixture') return fail(403);
+  const tenant = req.headers.authorization === 'Bearer tenant-fixture';
+  if (!tenant && req.headers.authorization !== 'Bearer fixture') return fail(403);
   const body = JSON.parse((await read(req)).toString() || '{}');
   const [, v, resource, id, action] = req.url.split('/');
   if (v !== 'v1') return fail(404);
@@ -29,6 +30,7 @@ createServer(async (req, res) => {
         !key ||
         body.bucket !== 'assets' ||
         !body.key.startsWith('signal-inbox/') ||
+        tenant !== body.key.startsWith('signal-inbox/browser/') ||
         !body.size ||
         !body.content_type
       )
