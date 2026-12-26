@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api, getToken, registerToast, registerUnauthorized, setToken, showError, toast } from './api';
 import { Badge, Loading } from './components/ui';
+import { Desk, Sites, Library, Quick, Report } from './chat/Admin';
 import Inbox from './pages/Inbox';
 import Channels from './pages/Channels';
 import { Icon } from './components/icons';
@@ -16,6 +17,13 @@ const NAV: { group: string; items: { path: string; label: string; icon: string }
     { path: 'inbox', label: '线索收件箱', icon: 'inbox' },
     { path: 'roi', label: 'ROI 看板', icon: 'chart' },
   ]},
+  { group: '在线客服', items: [
+    { path: 'desk', label:'接待工作台',icon:'chat' },
+    { path: 'sites', label:'站点管理',icon:'gear' },
+    { path: 'knowledge', label:'知识库',icon:'offer' },
+    { path: 'quick', label:'快捷回复',icon:'spark' },
+    { path: 'chat-stats', label:'客服统计',icon:'chart' },
+  ]},
   { group: '渠道', items: [
     { path: 'channels', label: '渠道端', icon: 'channels' },
   ]},
@@ -27,6 +35,7 @@ const NAV: { group: string; items: { path: string; label: string; icon: string }
   ]},
 ];
 const PAGES: Record<string, React.ComponentType> = {
+  desk:Desk,sites:Sites,knowledge:Library,quick:Quick,'chat-stats':Report,
   inbox: Inbox, roi: Roi, channels: Channels,
   keywords: Keywords, offer: Offer,
   billing: Billing, settings: Settings,
@@ -108,6 +117,7 @@ export default function App() {
   useFallbackPoll(() => {
     if (me) api.get('/api/system/status').then(setSys).catch(() => {});
   }, 60000);
+  useRealtime('chat.updated', (v:any)=>{if(route!=='desk'&&['waiting','offline'].includes(v.status))toast('在线客服有新的待接待消息','info')});
   const rtUp = useRealtimeConnected();
 
   const logout = () => { disconnectRealtime(); setToken(null); setMe(null); window.location.hash = '#/inbox'; };
@@ -123,7 +133,7 @@ export default function App() {
     <div className={`layout ${EMBED ? 'embed' : ''}`}>
       <ToastBox toasts={toasts} />
       <aside className={`sidebar ${menuOpen ? 'open' : ''}`}>
-        {!EMBED && <div className="brand"><h2>Signal Inbox</h2><p>群线索雷达 · 只读监听</p></div>}
+        {!EMBED && <div className="brand"><h2>Signal Inbox</h2><p>线索雷达 · 在线客服</p></div>}
         <nav className="nav">
           {NAV.map(g => (
             <React.Fragment key={g.group}>
@@ -152,7 +162,7 @@ export default function App() {
           <span className="muted small hide-m">{user.email}</span>
           <button className="btn sm" onClick={logout}>退出</button>
         </header>
-        <main className="content"><Page key={route} /></main>
+        <main className="content"><Page key={location.hash} /></main>
       </div>
     </div>
   );
@@ -185,7 +195,7 @@ function AuthPage({ onDone }: { onDone: () => void }) {
     <div className="auth-wrap">
       <div className="auth-card">
         <h1>Signal Inbox</h1>
-        <div className="sub">授权群购买信号雷达 — 监听你有权的群，第一时间发现想买的人</div>
+        <div className="sub">在线接待访客，发现购买信号，跟进销售线索</div>
         <div className="auth-tabs">
           <button className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>登录</button>
           <button className={mode === 'register' ? 'active' : ''} onClick={() => setMode('register')}>注册</button>

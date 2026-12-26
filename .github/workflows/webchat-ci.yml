@@ -33,6 +33,18 @@ jobs:
       - run: cargo test --manifest-path server/Cargo.toml --locked --features postgres,telegram-mtproto
       - run: npm ci && npm run build
         working-directory: web
+      - name: Exercise cross-origin widget, mobile guest and support desk
+        run: |
+          npm install --no-save --ignore-scripts playwright-core
+          WEB_DIST="$PWD/web/dist" DOCKER_ENABLED=false server/target/debug/signal-inbox-server &
+          trap 'kill $!' EXIT
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/healthz
+          node scripts/webchat-browser.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: '*.png'
       - uses: actions/upload-artifact@v4
         with:
           name: webchat

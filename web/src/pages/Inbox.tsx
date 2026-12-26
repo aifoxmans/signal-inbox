@@ -20,7 +20,7 @@ export default function Inbox() {
   const [items, setItems] = useState<any[]>([]); const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true); const [error, setError] = useState('');
   const [offset, setOffset] = useState(0); const LIMIT = 30;
-  const [detailId, setDetailId] = useState<string | null>(null);
+  const [detailId, setDetailId] = useState<string | null>(new URLSearchParams(location.hash.split('?')[1]).get('lead'));
   const [manualOpen, setManualOpen] = useState(false);
 
   const [loaded, setLoaded] = useState(false);
@@ -70,7 +70,7 @@ export default function Inbox() {
         <div className="field"><label>平台</label>
           <select name="si-inbox-2" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={platform} onChange={e => setPlatform(e.target.value)}>
             <option value="">全部平台</option><option value="qq">QQ</option><option value="qq_guild">QQ频道</option><option value="telegram">TG</option>
-            <option value="discord">Discord</option><option value="reddit">Reddit</option><option value="manual">手动</option>
+            <option value="discord">Discord</option><option value="reddit">Reddit</option><option value="webchat">Web 在线客服</option><option value="manual">手动</option>
           </select></div>
         <div className="field"><label>最低分</label>
           <input name="si-inbox-3" autoComplete="off" data-lpignore="true" data-1p-ignore="true" type="number" min={0} max={100} placeholder="如 60" value={minScore} onChange={e => setMinScore(e.target.value)} /></div>
@@ -207,6 +207,7 @@ function LeadDrawer({ id, onClose, onChanged }: { id: string; onClose: () => voi
               {lead.erp_pushed && <Badge tone="cyan">已推 ERP</Badge>}
             </div>
 
+            {lead.platform==='webchat' && <a className="btn primary mb" href={'#/desk?conversation='+lead.community_external_id}>返回客服会话</a>}
             {lc && (
               <div className="locate">
                 <h4>QQ 3 秒定位卡 — 在 QQ 里快速找到这条发言</h4>
