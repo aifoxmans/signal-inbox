@@ -27,13 +27,20 @@ const empty = {
 };
 function useSites(all = false) {
   const [sites, set] = useState<any[]>([]),
+    [loadState, setLoadState] = useState<'pending' | 'ready' | 'failed'>('pending'),
     [selected, select] = useState(query('site'));
   const reload = useCallback(
     () =>
       api
         .get(base + 'sites')
-        .then(set)
-        .catch(showError),
+        .then((rows) => {
+          set(rows);
+          setLoadState('ready');
+        })
+        .catch((e) => {
+          setLoadState((previous) => (previous === 'ready' ? previous : 'failed'));
+          showError(e);
+        }),
     [],
   );
   useEffect(() => {
@@ -50,7 +57,7 @@ function useSites(all = false) {
       ))}
     </select>
   );
-  return { sites, key, picker, select, reload };
+  return { sites, key, picker, select, reload, loadState };
 }
 const blank = <Empty text="从创建客服站点开始" hint="进入站点管理，创建站点后即可接待访客。" />;
 function normalizeLogo(input: string) {
@@ -83,7 +90,7 @@ function Copy({ value }: { value: string }) {
   );
 }
 export function Sites() {
-  const { sites, select, key, reload } = useSites();
+  const { sites, select, key, reload, loadState } = useSites();
   const [site, set] = useState<any>(null),
     [tab, tabTo] = useState(0),
     [qr, setQr] = useState(''),
@@ -91,12 +98,18 @@ export function Sites() {
     [busy, setBusy] = useState(false);
   const binding = query('bind') === '1';
   useEffect(() => {
-    set(sites.find((x) => x.id === key) || { ...empty, bound: binding });
-  }, [sites, key]);
+    if (loadState === 'ready') set(sites.find((x) => x.id === key) || { ...empty, bound: binding });
+  }, [sites, key, loadState]);
   useEffect(() => {
     if (site?.id) QRCode.toDataURL(link(site.id), { width: 210 }).then(setQr);
   }, [site?.id]);
-  if (!site) return null;
+  if (loadState === 'failed')
+    return (
+      <button className="btn" onClick={reload}>
+        重新加载站点
+      </button>
+    );
+  if (!site) return <p role="status">正在加载站点…</p>;
   function edit(k: string, v: any) {
     set({ ...site, [k]: v });
   }

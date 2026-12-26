@@ -91,15 +91,20 @@ const root = 'http://127.0.0.1:8080';
     });
     assert.ok(logo.startsWith('data:image/webp;base64,') && logo.length > 500);
     await admin.getByLabel('站点头像').fill(logo.split(',')[1]);
-    assert.equal(await admin.getByLabel('站点头像').inputValue(), logo);
+    assert.ok((await admin.getByLabel('站点头像').inputValue()) === logo);
     await admin.waitForFunction(() => document.querySelector('.sc-preview img')?.naturalWidth === 300);
     await admin.getByLabel('站点头像').fill(logo.replace(',', ', '));
     await admin.getByRole('button', { name: '保存设置' }).click();
     await admin.getByText('站点已保存').waitFor();
     await guest.reload();
     await guest.waitForFunction(() => document.querySelector('.sc-guest header img')?.naturalWidth === 300);
+    // A slow list response must not expose an empty, editable form before the site arrives.
+    await admin.route('**/api/webchat/sites', async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      await route.continue();
+    });
     await admin.reload();
-    assert.equal(await admin.getByLabel('站点头像').inputValue(), logo);
+    assert.ok((await admin.getByLabel('站点头像').inputValue()) === logo);
     await admin.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: root });
     await admin.bringToFront();
     await admin.getByRole('button', { name: '会员签名', exact: true }).click();
