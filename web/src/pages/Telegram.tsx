@@ -41,7 +41,7 @@ export default function Telegram() {
       <PageHead title="TG 会话" desc="用户账号 MTProto 接入（非 Bot API）· 只读监听白名单群/频道">
         <button className="btn" onClick={reload}>刷新</button>
       </PageHead>
-      <div className="alert warn">账号风险提示：TG 个人账号接入存在被限制风险。系统仅只读监听你勾选的白名单会话，不自动发送消息。验证码与 2FA 密码仅用于本次登录，不落库。</div>
+      <div className="alert warn">账号风险提示：TG 个人账号接入存在被限制风险。默认只读监听勾选的白名单，回聊需在渠道会话中授权。验证码与 2FA 密码仅用于本次登录，不落库。</div>
       <div className="card mb"><h3>新增会话</h3>
         {!pending ? <>
           <div className="toolbar" style={{ marginBottom: 0 }}>

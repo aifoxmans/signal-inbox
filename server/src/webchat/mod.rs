@@ -43,6 +43,7 @@ const R: &str = "chat_read_cursors";
 
 pub struct Hub {
     pub(crate) dialogs: dialog::Transport,
+    dialog_tasks: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) write: AsyncMutex<()>,
     uploads: [AsyncMutex<()>; 64],
     pub quota: AsyncMutex<()>,
@@ -54,6 +55,7 @@ impl Default for Hub {
     fn default() -> Self {
         Self {
             dialogs: dialog::Transport::default(),
+            dialog_tasks: std::sync::Arc::new(tokio::sync::Semaphore::new(128)),
             write: AsyncMutex::new(()),
             uploads: std::array::from_fn(|_| AsyncMutex::new(())),
             quota: AsyncMutex::new(()),

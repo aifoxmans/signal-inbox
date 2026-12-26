@@ -158,15 +158,32 @@ const root = 'http://127.0.0.1:8080';
     admin.once('dialog', (d) => d.accept());
     await admin.getByText('确认发送', { exact: true }).click();
     await admin.getByText(/模拟成功/).waitFor();
-    await admin.addStyleTag({ content: css + "body,button,input,textarea,select{font-family:'Noto Sans SC',sans-serif!important}" });
-    await admin.evaluate(()=>document.fonts.ready);
-    await admin.locator('.toasts .toast').first().waitFor({state:'hidden'});
+    await admin.addStyleTag({
+      content: css + "body,button,input,textarea,select{font-family:'Noto Sans SC',sans-serif!important}",
+    });
+    await admin.evaluate(() => document.fonts.ready);
+    await admin.locator('.toasts .toast').first().waitFor({ state: 'hidden' });
     await admin.screenshot({ path: 'channel-desk.png' });
     await admin.setViewportSize({ width: 390, height: 844 });
     await admin.screenshot({ path: 'channel-mobile.png' });
-    assert.ok(await admin.getByText('确认发送',{exact:true}).evaluate(el=>el.getBoundingClientRect().bottom<=window.innerHeight));
-    await admin.getByText('创建线索',{exact:true}).click();
-    await admin.getByText('已建线索',{exact:true}).waitFor();
+    assert.ok(
+      await admin
+        .getByText('确认发送', { exact: true })
+        .evaluate((el) => el.getBoundingClientRect().bottom <= window.innerHeight),
+    );
+    const qqLeads = async () =>
+      (
+        await fetch(root + '/api/leads?platform=qq', { headers: { Authorization: 'Bearer ' + token } })
+      ).json();
+    const before = await qqLeads();
+    assert.ok(
+      before.items.some(
+        (l) => l.community_external_id === 'private:1234567' && l.text.includes('每天 300 单'),
+      ),
+    );
+    await admin.getByText('创建线索', { exact: true }).click();
+    await admin.getByText('已建线索', { exact: true }).waitFor();
+    assert.equal((await qqLeads()).total, before.total);
     const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token };
     const groups = await fetch(root + '/api/' + qq + '/groups', {
       method: 'PUT',

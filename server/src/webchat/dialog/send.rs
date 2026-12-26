@@ -175,6 +175,12 @@ pub(super) async fn deliver(st: &AppState, t: Uuid, key: Uuid, actor: Option<Uui
             .await?
             .pop()
         {
+            if prev["actor"] != json!(actor)
+                || val(&prev, "text") != text
+                || prev["reply"] != v["reply"]
+            {
+                return Err(conflict("DUPLICATE", "发送编号已被其他消息使用"));
+            }
             return Ok(Json(prev));
         }
         let manual = actor.is_some();
@@ -220,7 +226,7 @@ pub(super) async fn deliver(st: &AppState, t: Uuid, key: Uuid, actor: Option<Uui
         }
         st.chat.limit(format!("channel:{}", r["source"]), 20)?;
         let seq = number(&r, "seq") + 1;
-        let m = json!({"id":uid(),"room":key,"nonce":nonce,"version":r["version"],"role":if manual{"agent"}else{"ai"},"actor":actor,"text":text,"ts_ms":now,"seq":seq,"reply":v["reply"],"quote":trim(val(&quoted,"text"),90),"state":"sending"});
+        let m = json!({"id":uid(),"room":key,"nonce":nonce,"version":r["version"],"role":if manual{"agent"}else{"ai"},"actor":actor,"text":text,"ts_ms":now,"seq":seq,"reply":v["reply"],"quote":quote_text(&quoted),"state":"sending"});
         r["seq"] = json!(seq);
         r["read"] = json!(seq);
         r["sent"] = json!(now);

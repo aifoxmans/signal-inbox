@@ -34,6 +34,13 @@ async fn save(st: &AppState, t: Uuid, r: &V, mut writes: Vec<ChatWrite>) -> ApiR
     notify(st, t, r);
     Ok(())
 }
+fn quote_text(m: &V) -> String {
+    if m["photo"] == true && val(m, "text").is_empty() {
+        "[图片]".into()
+    } else {
+        trim(val(m, "text"), 90)
+    }
+}
 fn target(r: &V) -> String {
     if r["kind"] == "private" {
         format!("private:{}", val(r, "peer"))
@@ -229,7 +236,19 @@ async fn thread(
     Query(q): Query<V>,
 ) -> Reply {
     let r = load(&st, c.tid, ROOMS, key).await?;
-    let rows = page(&st, c.tid, key, val(&q, "before").parse().ok(), 80).await?;
+    let mut rows = page(&st, c.tid, key, val(&q, "before").parse().ok(), 80).await?;
+    for m in &mut rows {
+        if m["photo"] == true
+            && m["file"].is_null()
+            && m["error"].is_null()
+            && (m["version"] != r["version"] || millis() - number(m, "ts_ms") > 180000)
+        {
+            m["error"] = json!("图片处理已中断或超时");
+        }
+        if m["state"] == "sending" && millis() - number(m, "ts_ms") > 45000 {
+            m["state"] = json!("unknown");
+        }
+    }
     Ok(Json(json!({"room":r,"messages":rows})))
 }
 async fn action(

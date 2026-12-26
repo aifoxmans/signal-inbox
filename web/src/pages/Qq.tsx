@@ -25,10 +25,10 @@ export default function Qq() {
 
   return (
     <div>
-      <PageHead title="QQ 实例" desc="模式 B 平台托管 · 只读监听白名单群与 QQ 频道子频道 · 不自动发消息">
+      <PageHead title="QQ 实例" desc="模式 B 平台托管 · 默认只读监听白名单群与 QQ 频道子频道">
         <button className="btn" onClick={reload}>刷新</button>
       </PageHead>
-      <div className="alert warn">账号风险提示：QQ 个人账号接入存在被限制/封禁风险。系统仅只读监听你勾选的白名单群/频道子频道，发送类操作被服务端硬拦截。建议使用小号并控制监听群数量。</div>
+      <div className="alert warn">账号风险提示：QQ 个人账号接入存在被限制/封禁风险。默认只读监听勾选的白名单，回聊需在渠道会话中授权。建议使用小号并控制监听群数量。</div>
       <div className="card mb"><h3>创建实例</h3>
         <div className="toolbar" style={{ marginBottom: 0 }}>
           <div className="field wide"><label>实例名称（可选）</label>

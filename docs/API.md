@@ -38,15 +38,30 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 - DELETE /api/qq/instances/{id} -> {ok:true}（归档+销毁会话）
 - OneBot 反向 WS：GET /onebot/v11/ws?token=<onebot_token> （或 Authorization: Bearer token / X-Self-ID 头）
   事件：OneBot11 group message {post_type:"message",message_type:"group",group_id,user_id,message_id,raw_message,sender:{nickname,card},time}
-  私聊事件丢弃；服务端仅下发 get_login_info/get_group_list/get_guild_list/get_guild_channel_list（只读）；频道消息（message_type=guild/channel 或带 guild_id+channel_id）仅白名单启用的子频道进管线，线索 platform=qq_guild；任何发送类 action 请求（经 HTTP 网关测试端点 POST /api/qq/instances/{id}/action {action,params}）硬拒绝 403 ACTION_FORBIDDEN 并审计。
+  未单独授权的私聊事件丢弃；通用网关仅下发 get_login_info/get_group_list/get_guild_list/get_guild_channel_list（只读）；频道消息（message_type=guild/channel 或带 guild_id+channel_id）仅白名单启用的子频道进管线，线索 platform=qq_guild；任何发送类 action 请求（经 HTTP 网关测试端点 POST /api/qq/instances/{id}/action {action,params}）硬拒绝 403 ACTION_FORBIDDEN 并审计。
 
-## Telegram 会话（mock 驱动）
+## Telegram 会话（含 mock 驱动）
 - POST /api/telegram/sessions {phone,risk_ack,proxy?}（proxy 仅 socks5） -> {id,state:"awaiting_code",source_id}
 - POST /api/telegram/sessions/{id}/verify {code,password?} -> {id,state:"online"}（验证码/2FA 不落库；mock: code=12345 通过，password 任意非空或省略）
 - GET /api/telegram/sessions -> [session]
 - GET /api/telegram/sessions/{id}/chats -> [{external_id,name,enabled}]
 - PUT /api/telegram/sessions/{id}/chats {chats:[...]} -> 更新白名单
 - DELETE /api/telegram/sessions/{id} -> {ok:true} 销毁会话
+
+## 渠道会话
+
+接入和权限见 [CHANNELS.md](CHANNELS.md)。使用租户 Bearer JWT。路径中的 room 为本地会话 UUID。平台账号、收件人和引用目标从服务器记录解析。
+
+| 接口 | 说明 |
+|---|---|
+| GET /api/dialogs | rooms、sources、groups、agents、sites、me、admin |
+| POST /api/dialogs | 管理员提交 source（渠道 source_id）、kind（group/private）、peer（数字字符串）、name（私聊备注）、mode（monitor/manual/assist/auto）、ack=true。更新必须带当前 version |
+| GET /api/dialogs/{room} | 返回 room、messages，最近 80 条按时间正序。before 传本地消息 UUID 获取更早一页 |
+| POST /api/dialogs/{room} | 提交 action。claim 认领，transfer 携带 agent，release 解除认领，read 标为已读，off 停用 |
+| 同上 | send 携带 text、client_id（8–120 字节）及可选 reply（本会话来信 UUID）。返回本地消息和 state。网络中断后用原 client_id 查询重试，勿自动换号重发 |
+| 同上 | suggest 生成回复草稿，topic 建议讨论话题，lead 按 message 补录线索，remind 按 minutes 设置一次提醒（0 清除，最长 30 天） |
+
+配置字段 vision 开启识图，site 绑定本站知识库，自动接待要求 site、auto_ack=true，cooldown 为 5–3600 秒。Telegram 的识图和 AI 模式均需在每次配置时单独确认 tg_consent=true。服务端审计负责人和配置版本。租户订阅 Socket.IO 的 dialog.updated 获取变更提醒后重新读取会话。
 
 ## Discord / Reddit
 - POST /api/discord/connect {bot_token?,guild_id?,proxy?} -> source（配置登记，mock 验证）

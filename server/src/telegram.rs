@@ -1684,8 +1684,10 @@ pub mod mtproto {
                     use grammers_client::types::Media;
                     if message.raw.noforwards || message.raw.ttl_period.is_some(){continue;}
                     let photo=match message.media(){
-                        Some(Media::Photo(p)) if p.ttl_seconds().is_none()=>Some(Media::Photo(p)),
-                        Some(Media::Document(d)) if d.raw.ttl_seconds.is_none() && d.mime_type().is_some_and(|m|m.starts_with("image/"))=>Some(Media::Document(d)),
+                        Some(Media::Photo(p)) if p.ttl_seconds().is_some()=>continue,
+                        Some(Media::Document(d)) if d.raw.ttl_seconds.is_some()=>continue,
+                        Some(Media::Photo(p))=>Some(Media::Photo(p)),
+                        Some(Media::Document(d)) if d.mime_type().is_some_and(|m|m.starts_with("image/"))=>Some(Media::Document(d)),
                         _=>None
                     }.map(|m|crate::webchat::dialog::Photo::Telegram(client.clone(),m));
                     super::handle_message(&state, &session, super::TgInbound {

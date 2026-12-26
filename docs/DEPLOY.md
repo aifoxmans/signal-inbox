@@ -42,7 +42,7 @@ cat /home/signaldeploy/.ssh/github_actions   # 私钥全文粘贴到 DEPLOY_SSH_
 镜像已带 `telegram-mtproto` feature。服务器 `.env` 填 `TG_API_ID`、`TG_API_HASH`
 （my.telegram.org 申请的应用凭据）且 `DEMO_MODE=false` 后，TG 登录走真实流程：
 填手机号 → Telegram 发验证码 → 填验证码（开启两步验证的账号再填 2FA 密码）→
-同步已加入的群/频道为默认关闭的白名单候选 → 只读监听勾选的会话。
+同步已加入的群/频道为默认关闭的白名单候选 → 默认只读监听勾选的会话。另行开通 [渠道会话](CHANNELS.md) 才能回聊。
 未配置凭据时生产环境直接拒绝 TG 登录（不走 mock）；mock 仅 `DEMO_MODE=true` 可用。
 验证码与 2FA 密码仅用于本次登录，不落库、不打日志；`TG_API_HASH` 同样不打日志。
 登录态 session 文件按租户/账号隔离存放在 `signal_data` 数据卷
@@ -98,8 +98,7 @@ psql exit 2，见部署 run #4），以反向 WS 连接
 均不对外发布，仅网络内可达。配置注入三路并行（种子配置卷
 `webui.json`/`onebot11.json` + 镜像 env + 登录后写
 `onebot11_<uin>.json` 并重启容器），只启用反向 WS 客户端、不开任何
-HTTP/WS 服务端；网关只放行 `get_login_info`/`get_group_list`，发送类
-动作硬拦截，私聊丢弃。二维码由后台轮询 NapCat WebUI（每实例随机
+HTTP/WS 服务端。通用网关拒绝发送类动作，默认丢弃私聊。回聊只通过单独授权的渠道会话接口执行。二维码由后台轮询 NapCat WebUI（每实例随机
 WEBUI_TOKEN）取回展示，5 分钟未扫码实例过期归档、容器销毁（数据卷
 保留）。生产环境 docker 失败会明确报错，不回退 mock；mock 仅
 `DEMO_MODE=true`。

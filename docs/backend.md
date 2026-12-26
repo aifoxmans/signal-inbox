@@ -53,7 +53,7 @@ LLM（OpenAI 兼容 /chat/completions，强制 JSON，注入脱敏动态反例 �
 
 - 反向 WS `GET /onebot/v11/ws?token=...`（或 Bearer），token 哈希映射 instance→tenant。
 - 只读网关：仅下发 `get_login_info`/`get_group_list`；`POST /api/qq/instances/{id}/action`
-  对发送类 action 硬拒绝 403 `ACTION_FORBIDDEN` 并审计。私聊丢弃计数；未启用白名单的群丢弃。
+  对发送类 action 硬拒绝 403 `ACTION_FORBIDDEN` 并审计。未授权私聊丢弃计数，未启用白名单的群丢弃。单独授权的会话走 [渠道会话](CHANNELS.md)。
 - 实例 8 态状态机（非法流转拒绝）；创建 provisioning→awaiting_qr，QR 5 分钟未登录自动回收 archived。
 - 驱动 trait：MockDriver（qr_payload 为 `napcat://login/<id>?mock=1`，注明 mock）/
   DockerDriver（docker CLI，cap_drop ALL、no-new-privileges、只读根、资源限额、独立 volume、
@@ -67,7 +67,7 @@ LLM（OpenAI 兼容 /chat/completions，强制 JSON，注入脱敏动态反例 �
 
 会话 API + mock 驱动（code=12345；code=99999 或 3 次错码触发 FLOOD_WAIT 60s，记录 flood_wait_until）；
 租约锁（内存租约表 TTL 90s + 同手机号重复拉起 409 LEASE_HELD）；白名单 chats（mock 种子 2 群）；
-DELETE 销毁并释放租约。**代码中不存在任何发送函数**（只读构造）。
+DELETE 销毁并释放租约。默认只读，授权会话通过在线会话持有的 MTProto 客户端发送。
 `--features telegram-mtproto` 启用 grammers 适配层（Client 配置/登录码/登录签名封装）；
 真实 update 入流水线需部署侧接 api_id/api_hash + 加密 session 存储。
 

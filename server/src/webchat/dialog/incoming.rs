@@ -62,9 +62,18 @@ async fn receive(st: &AppState, input: Incoming) -> ApiResult<bool> {
     let directed = private || mentioned || matches!(val(&quote, "role"), "agent" | "ai");
     let ts = millis().max(number(&r, "updated") + 1);
     let seq = number(&r, "seq") + 1;
-    let event = json!({"id":uid(),"room":key,"version":r["version"],"seq":seq,"role":"in","nonce":nonce,"external":msg.external_msg_id,
+    let permit = st.chat.dialog_tasks.clone().try_acquire_owned().ok();
+    let mut event = json!({"id":uid(),"room":key,"version":r["version"],"seq":seq,"role":"in","nonce":nonce,"external":msg.external_msg_id,
  "author":msg.author_external_id,"name":trim(&msg.author_name,100),"text":trim(&msg.text,4000),"occurred":msg.occurred_at,
- "ts_ms":ts,"directed":directed,"quote":trim(val(&quote,"text"),90),"photo":photo.is_some()});
+ "ts_ms":ts,"directed":directed,"quote":quote_text(&quote),"photo":photo.is_some()});
+    if permit.is_none() {
+        if photo.is_some() {
+            event["error"] = json!("图片处理队列已满")
+        }
+        if r["mode"] == "auto" && directed && r["assignee"].is_null() {
+            r["waiting"] = json!(true)
+        }
+    }
     r["received"] = r["version"].clone();
     r["seq"] = json!(seq);
     r["updated"] = json!(ts);
@@ -75,8 +84,15 @@ async fn receive(st: &AppState, input: Incoming) -> ApiResult<bool> {
     });
     save(st, t, &r, vec![row(EVENTS, &event)]).await?;
     drop(_guard);
+    let Some(permit) = permit else {
+        if !msg.text.is_empty() {
+            pipeline::ingest(st, inbound(t, &r, &event)).await;
+        }
+        return Ok(true);
+    };
     let state = st.clone();
     tokio::spawn(async move {
+        let _permit = permit;
         let _lock = state.chat.dialogs.processing[key.as_bytes()[0] as usize % 32]
             .lock()
             .await;
