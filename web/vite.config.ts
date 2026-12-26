@@ -5,6 +5,8 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
+      '/ws': {target:'http://localhost:8080', ws:true},
+      '/socket.io': {target:'http://localhost:8080',ws:true},
       '/api': 'http://localhost:8080',
       '/onebot': { target: 'http://localhost:8080', ws: true },
       '/healthz': 'http://localhost:8080',

@@ -1,0 +1,103 @@
+// Run the actual packaged SDKs with a mini-program runtime adapter and the CI server.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { unzipSync, strFromU8 } from 'fflate';
+import { createHmac, randomUUID } from 'node:crypto';
+import vm from 'node:vm';
+import { setTimeout as wait } from 'node:timers/promises';
+const root = 'http://127.0.0.1:8080';
+const post = async (url, body, t) => {
+  const response = await fetch(root + '/api/' + url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + t },
+    body: JSON.stringify(body),
+  });
+  assert.equal(response.status, 200);
+  return response.json();
+};
+const { token } = await post('auth/register', {
+  email: 'sdk@example.test',
+  tenant_name: 'SDK',
+  password: 'example-123',
+});
+const { id, signing_key } = await post(
+  'webchat/sites',
+  { name: 'SDK', wechat: ['wx-demo'], alipay: ['ali-demo'] },
+  token,
+);
+for (const platform of ['wechat', 'alipay']) {
+  const files = unzipSync(readFileSync('dist/sdk/' + platform + '.zip'));
+  for (const [file, data] of Object.entries(files)) {
+    if (file.endsWith('.js')) new vm.Script(strFromU8(data), { filename: file });
+    if (file.endsWith('.json')) JSON.parse(strFromU8(data));
+  }
+  const mod = { exports: {} };
+  vm.runInNewContext(strFromU8(files['signal/core.js']), { module: mod, setInterval, clearInterval });
+  let cached = '',
+    snapshot = {},
+    received = 0;
+  const ali = platform === 'alipay';
+  const api = {
+    getSystemInfoSync: () => ({ language: 'en' }),
+    setStorageSync: (k, v) => {
+      cached = ali ? k.data : v;
+    },
+    getStorageSync: () => (ali ? { data: cached } : cached),
+    request: async (o) => {
+      const r = await fetch(o.url, {
+        method: o.method,
+        headers: ali ? o.headers : o.header,
+        body: JSON.stringify(o.data),
+      });
+      o.success({ [ali ? 'status' : 'statusCode']: r.status, data: await r.json() });
+    },
+    connectSocket: (o) => {
+      const ws = new WebSocket(o.url);
+      return {
+        onOpen: (f) => (ws.onopen = f),
+        send: (m) => ws.send(m.data),
+        onMessage: (f) =>
+          (ws.onmessage = () => {
+            received++;
+            f();
+          }),
+        onClose: (f) => (ws.onclose = f),
+        onError: (f) => (ws.onerror = f),
+        close: () => ws.close(),
+      };
+    },
+  };
+  const sdk = mod.exports(api, platform, { baseUrl: root, appId: ali ? 'ali-demo' : 'wx-demo', siteId: id });
+  sdk.subscribe((s) => (snapshot = s));
+  const until = async (predicate) => {
+    for (let i = 0; i < 100; i++) {
+      if (predicate()) return;
+      await wait(40);
+    }
+    throw Error('SDK timeout ' + platform);
+  };
+  try {
+    await sdk.init();
+    await until(() => received > 0);
+    const payload = JSON.stringify({
+      site: id,
+      nonce: randomUUID(),
+      member: 'member1',
+      exp: Math.floor(Date.now() / 1000) + 120,
+    });
+    await sdk.identify({
+      payload,
+      signature: createHmac('sha256', signing_key).update(payload).digest('hex'),
+    });
+    if (ali) await until(() => snapshot.messages.some((m) => m.text === 'wechat'));
+    await sdk.send({ text: platform, human: true });
+    await until(() => snapshot.messages.some((m) => m.text === platform));
+    sdk.pause();
+    sdk.resume();
+    await sdk.logout();
+    await until(() => snapshot.ready && !snapshot.messages.length);
+    console.log(platform, 'session, WSS adapter, member history, handoff and logout OK');
+  } finally {
+    sdk.pause();
+  }
+}

@@ -1,0 +1,51 @@
+.chat {
+  display: flex;
+  height: 100vh;
+  flex-direction: column;
+  background: #f2f7f7;
+  font-size: 30rpx;
+  color: #233540;
+}
+.brand {
+  padding: 32rpx;
+  color: white;
+  font-weight: bold;
+}
+.messages {
+  height: 0;
+  flex: 1;
+}
+.line {
+  background: white;
+  padding: 22rpx;
+  margin: 24rpx 96rpx 24rpx 24rpx;
+  border-radius: 8rpx 30rpx 30rpx;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+.visitor {
+  margin: 24rpx 24rpx 24rpx 96rpx;
+  background: #126559;
+  color: white;
+  border-radius: 30rpx 8rpx 30rpx 30rpx;
+}
+.bottom {
+  background: white;
+  padding: 24rpx;
+  padding-bottom: calc(24rpx + env(safe-area-inset-bottom));
+}
+.actions {
+  display: flex;
+  align-items: center;
+  margin-top: 16rpx;
+}
+.actions button {
+  margin: 0 16rpx 0 0;
+}
+input {
+  background: #f2f6f7;
+  padding: 18rpx;
+  border-radius: 16rpx;
+  flex: 1;
+  margin-right: 16rpx;
+}

@@ -195,7 +195,7 @@ function DataSection() {
     } catch (e) { showError(e); } finally { setBusy(''); }
   };
   const wipe = async () => {
-    if (!confirm('确定删除本租户全部业务数据（线索/渠道/关键词等）？账号保留，此操作不可恢复！')) return;
+    if (!confirm('确定删除本租户全部业务数据（线索、客服站点、会话、附件和关键词等）？账号保留，此操作不可恢复！')) return;
     if (!confirm('再次确认：真的要删除全部业务数据吗？')) return;
     setBusy('wipe');
     try { await api.del('/api/tenant/data'); toast('租户业务数据已删除', 'ok'); }
@@ -207,7 +207,7 @@ function DataSection() {
         <button className="btn" disabled={!!busy} onClick={exportData}>{busy === 'export' ? '导出中…' : '导出租户数据（JSON）'}</button>
         <button className="btn danger" disabled={!!busy} onClick={wipe}>{busy === 'wipe' ? '删除中…' : '删除租户业务数据'}</button>
       </div>
-      <div className="small muted mt">导出包含线索、渠道、关键词与反馈标注；删除保留账号与审计记录。</div>
+      <div className="small muted mt">导出包含线索、渠道、关键词与反馈。管理员还可导出客服站点、知识库及聊天记录。删除保留账号与审计记录。</div>
     </div>
   );
 }

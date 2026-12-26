@@ -39,7 +39,7 @@ export default function Channels() {
   const down = (data || []).filter((c: any) => ['offline', 'error', 'degraded'].includes(c.status));
   return (
     <div>
-      <PageHead title="渠道端" desc="所有渠道实例统一管理 · 只读监听白名单群 · 不自动发消息 · 状态以实例为准">
+      <PageHead title="渠道端" desc="统一管理在线客服与监听渠道 · QQ、Telegram 仅只读监听">
         <button className="btn" onClick={reload}><Icon name="refresh" size={15}/> 刷新</button>
         <button className="btn primary" onClick={() => setCreateOpen(true)}><Icon name="plus" size={15}/> 新增渠道</button>
       </PageHead>
@@ -47,7 +47,7 @@ export default function Channels() {
       {down.length > 0 && <div className="alert err"><Icon name="alert"/> {down.length} 个渠道掉线/异常：{down.map((c: any) => c.name).join('、')}。请在下方卡片查看状态与错误信息，必要时重启或重新验证登录。</div>}
       {loading ? <div className="card"><Loading /></div>
         : error ? <div className="card"><ErrorBox msg={error} onRetry={reload} /></div>
-        : !data?.length ? <div className="card"><Empty text="暂无渠道实例" hint="点「新增渠道」接入 QQ / TG / Discord / Reddit" /></div>
+        : !data?.length ? <div className="card"><Empty text="暂无渠道实例" hint="点「新增渠道」接入在线客服 / QQ / TG / Discord / Reddit" /></div>
         : <div className="channel-grid">
             {data.map(c => <ChannelCard key={c.channel_id} c={c} reload={reload} open={setDrawer} />)}
           </div>}
@@ -58,6 +58,11 @@ export default function Channels() {
 }
 
 function ChannelCard({ c, reload, open }: { c: any; reload: () => void; open: (c: any) => void }) {
+  if(c.kind==='webchat')return <div className={'channel-card st-'+c.status}>
+    <div className="channel-head"><div className="channel-ico"><Icon name="chat"/></div><div className="grow"><b>{c.name}</b><div className="channel-sub">Web 在线客服</div></div><Badge tone={c.status==='online'?'green':'gray'}>{c.status==='online'?'服务中':'已停用'}</Badge></div>
+    <div className="channel-meta"><span>在线客服 <b>{c.online}</b></span><span>待接待 <b>{c.waiting}</b></span><span>今日咨询 <b>{c.today}</b></span><span>今日线索 <b>{c.leads_today}</b></span></div>
+    <div className="channel-actions"><a href={'#/desk?site='+c.channel_id} className="btn sm primary">接待</a><a className="btn sm" href={'#/sites?site='+c.channel_id}>站点设置</a><button className="btn sm" onClick={()=>{if(confirm('解除渠道绑定？客服继续运行，保留会话和线索。'))api.post('/api/webchat/sites',{id:c.channel_id,bound:false}).then(reload).catch(showError)}}>解绑</button></div>
+  </div>
   const act = async (fn: () => Promise<any>, ok: string) => {
     try { const r = await fn(); toast(r?.message || ok, 'ok'); reload(); } catch (e) { showError(e); }
   };
@@ -269,6 +274,7 @@ function CreateModal({ onClose, reload, open }: { onClose: () => void; reload: (
   return (
     <Modal title="新增渠道" onClose={onClose} wide>
       <div className="row mb">
+        <a className="btn" href="#/sites?bind=1"><Icon name="chat"/> Web 在线客服</a>
         {Object.entries(KIND_LABEL).map(([k, label]) => (
           <button key={k} className={`btn ${kind === k ? 'primary' : ''}`} onClick={() => { setKind(k); setRiskAck(false); }}>
             <Icon name={channelIcon(k)} size={16}/> {label.split(' ·')[0]}</button>

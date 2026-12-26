@@ -172,3 +172,7 @@ Elon 无需手工建网（xray 的 compose 保持
 online 后同步群列表、勾选白名单 → 群里发一条带关键词消息验证线索
 入箱。服务器排查：`docker ps | grep signal-qq`、
 `docker logs signal-qq-<id>`。
+
+## 在线客服
+
+发布前配置 [WebChat 反代与附件存储](WEBCHAT.md#运行与数据边界)，同时保留现有 Socket.IO 配置。

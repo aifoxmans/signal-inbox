@@ -1,6 +1,7 @@
 import React from 'react';
 // Unified linear SVG icon set (stroke=currentColor, 24 viewBox).
 const P: Record<string, React.ReactNode> = {
+  chat: <><path d="M21 11a9 9 0 0 1-13 8l-6 2 2-6a9 9 0 1 1 17-4Z"/><path d="M8 10h8M8 14h5"/></>,
   inbox: <><path d="M3 13h5l2 3h4l2-3h5"/><path d="M5 5h14l2 8v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5z"/></>,
   chart: <><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></>,
   channels: <><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></>,
