@@ -237,6 +237,8 @@ jobs:
             if docker pull "$NAPCAT_TCR_IMAGE"; then
               docker tag "$NAPCAT_TCR_IMAGE" "mlikiowa/napcat-docker:$NAPCAT_VERSION"
               echo "NapCat image ready: mlikiowa/napcat-docker:$NAPCAT_VERSION"
+            elif docker image inspect "mlikiowa/napcat-docker:$NAPCAT_VERSION" >/dev/null 2>&1; then
+              echo "::notice::NapCat mirror unavailable; pinned local image present ($NAPCAT_VERSION)."
             else
               echo "WARNING: NapCat pre-pull from TCR failed ($NAPCAT_TCR_IMAGE); QQ instance creation will fail until it succeeds" >&2
             fi
@@ -247,6 +249,14 @@ jobs:
               if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
                 echo "signal-inbox is healthy (image: $IMAGE_REGISTRY/$IMAGE_NAMESPACE/$IMAGE_NAME:$IMAGE_TAG)"
                 docker compose ps
+                # Earlier rollback images may not expose these endpoints.
+                if [ "$IMAGE_TAG" = "${{ env.APP_TAG_PREFIX }}-${{ github.sha }}" ]; then
+                  for route in dialogs s3c-settings audit-settings audit-logs; do
+                    code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080/api/$route")
+                    echo "Anonymous GET /api/$route returned $code"
+                    [ "$code" = 401 ] || exit 1
+                  done
+                fi
                 # Check the running container without logging environment values.
                 if docker exec signal-inbox sh -c 'test -n "$S3_CENTER_TOKEN"'; then
                   echo "S3C token present in running server"
