@@ -150,7 +150,8 @@ Base: 同源 `/api`。JSON。错误格式：`{"error":{"code":"...","message":".
 - 连接：同源 `/socket.io/`，握手 `auth: {token: <JWT>}`；token 无效返回
   `connect_error UNAUTHORIZED`。服务端按 JWT 的 tenant 加入房间
   `tenant:{tid}`，事件只推本租户。
-- 事件（payload 均为完整视图对象，前端增量合并）：
+- Web 客服渠道的头像由 GET /api/channels 返回的 logo 提供。channel.updated 省略未变化的 logo，客户端保留原值。显式空值表示清除头像。
+- 前端增量合并以下事件。
   `ready {tenant_id}`、`channel.updated {channel}`、
   `channel.removed {channel_id}`、`qq.instance {instance}`（含 QR）、
   `lead.created {lead}`、`lead.updated {lead}`、

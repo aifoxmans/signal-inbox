@@ -142,6 +142,8 @@ pre.report{white-space:pre-wrap;background:#0f172a;color:#e2e8f0;padding:16px;bo
 .channel-card.st-archived::before{background:#94a3b8}
 .channel-head{display:flex;gap:10px;align-items:center}
 .channel-ico{width:40px;height:40px;border-radius:11px;display:flex;align-items:center;justify-content:center;color:#fff;flex-shrink:0}
+.channel-ico.webchat{background:linear-gradient(135deg,#0d9488,#126559)}
+.channel-ico.site-logo{display:block;object-fit:contain;background:#f1f5f9}
 .channel-ico.qq{background:linear-gradient(135deg,#0ea5e9,#2563eb)}.channel-ico.telegram{background:linear-gradient(135deg,#38bdf8,#0284c7)}
 .channel-ico.discord{background:linear-gradient(135deg,#818cf8,#4f46e5)}.channel-ico.reddit{background:linear-gradient(135deg,#fb923c,#ea580c)}
 .channel-ico.manual{background:linear-gradient(135deg,#94a3b8,#475569)}.channel-ico.other{background:linear-gradient(135deg,#a78bfa,#7c3aed)}

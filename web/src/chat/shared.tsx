@@ -1,6 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import { downloadImage, uploadImage, headers, maxBytes, imageType, type Ticket } from './transfer';
 export const root = '/api/public/chat';
+export function normalizeLogo(input: string) {
+  const value = input.trim();
+  if (/^https:\/\//i.test(value)) return value;
+  const data = value.replace(/\s/g, '');
+  // Identify common pasted raw Base64 prefixes for preview. The server verifies the decoded bytes.
+  const type = data.startsWith('UklGR')
+    ? 'webp'
+    : data.startsWith('iVBORw0KGgo')
+      ? 'png'
+      : data.startsWith('/9j/')
+        ? 'jpeg'
+        : data.startsWith('R0lGOD')
+          ? 'gif'
+          : '';
+  return type ? 'data:image/' + type + ';base64,' + data : data;
+}
 export async function request(path: string, token = '', body?: any) {
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = 'Bearer ' + token;

@@ -1437,7 +1437,11 @@ async fn webchat_flow(app:Router,st:AppState){
  assert_eq!(call(&app,"GET",msg,auth,None).await.1["unread"],1);
  let bind=|bound:bool|json!({"id":id,"bound":bound});
  assert_eq!(call(&app,"POST","/api/webchat/sites",owner,Some(bind(true))).await.0,200);
- assert_eq!(call(&app,"GET","/api/channels",owner,None).await.1[0]["kind"],"webchat");
+ let channels=call(&app,"GET","/api/channels",owner,None).await.1;
+ assert_eq!(channels[0]["kind"],"webchat");
+ assert_eq!(channels[0]["logo"],saved.1["logo"]);
+ assert!(!channels.to_string().contains(initial));
+ assert!(!call(&app,"GET","/api/channels",Some(&other),None).await.1.to_string().contains(png));
  call(&app,"POST",msg,auth,Some(json!({"text":"求推荐 TikTok Shop ERP 预算5000元","client_id":"second"}))).await;
  signal_inbox::webchat::run_tasks(&st,tid).await;
  signal_inbox::pipeline::process_pending(&st).await;

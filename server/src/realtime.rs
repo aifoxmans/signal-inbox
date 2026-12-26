@@ -12,7 +12,7 @@
 //!   socket events carry full view objects so the UI can merge
 //!   incrementally without refetching:
 //!     `ready`            {tenant_id}                 (on connect)
-//!     `channel.updated`  {channel}                   (full channel card)
+//!     `channel.updated`  {channel}                   (unchanged site logo omitted)
 //!     `channel.removed`  {channel_id}
 //!     `qq.instance`      {instance}                  (QR/state changes)
 //!     `lead.created`     {lead}
@@ -137,10 +137,20 @@ pub fn layer(state: &AppState) -> SocketIoLayer {
 /// renders it as relative time and re-renders locally). A heartbeat
 /// that goes stale still surfaces via status/raw_state transitions
 /// from the health check.
-fn channel_sig(c: &Value) -> String {
+#[derive(PartialEq, Debug)]
+struct ChannelSig {
+    fields: String,
+    logo: Option<String>,
+}
+fn channel_sig(c: &Value) -> ChannelSig {
     let mut c = c.clone();
-    if let Some(o) = c.as_object_mut() { o.remove("last_heartbeat_at"); }
-    c.to_string()
+    let fields = c.as_object_mut().expect("channel card");
+    fields.remove("last_heartbeat_at");
+    // Avoid caching and rebroadcasting large Base64 strings on each counter update.
+    let logo = fields.remove("logo").and_then(|v| {
+        v.as_str().map(|src| crate::util::sha256_hex(src.as_bytes()))
+    });
+    ChannelSig { fields: c.to_string(), logo }
 }
 
 fn qq_sig(i: &QqInstance) -> String {
@@ -153,7 +163,7 @@ fn qq_sig(i: &QqInstance) -> String {
 /// cache silently (clients REST-load initial state themselves).
 pub fn spawn_watcher(state: AppState) {
     tokio::spawn(async move {
-        let mut chan_cache: HashMap<Uuid, HashMap<String, String>> = HashMap::new();
+        let mut chan_cache: HashMap<Uuid, HashMap<String, ChannelSig>> = HashMap::new();
         let mut qq_cache: HashMap<Uuid, HashMap<Uuid, String>> = HashMap::new();
         let mut primed = false;
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
@@ -162,13 +172,15 @@ pub fn spawn_watcher(state: AppState) {
             let tenants: Vec<Tenant> = list_typed(&*state.store, "tenants", None).await;
             for t in &tenants {
                 let channels = routes::build_channels(&state, t.id).await;
-                let mut next: HashMap<String, String> = HashMap::new();
-                for c in &channels {
+                let mut next = HashMap::new();
+                for mut c in channels {
                     let id = c["channel_id"].as_str().unwrap_or_default().to_string();
-                    let sig = channel_sig(c);
-                    if primed && chan_cache.get(&t.id)
-                        .and_then(|m| m.get(&id)) != Some(&sig)
-                    {
+                    let sig = channel_sig(&c);
+                    let previous = chan_cache.get(&t.id).and_then(|m| m.get(&id));
+                    if primed && previous != Some(&sig) {
+                        if previous.is_some_and(|old| old.logo == sig.logo) {
+                            c.as_object_mut().unwrap().remove("logo");
+                        }
                         state.realtime.emit(t.id, "channel.updated",
                             json!({ "channel": c }));
                     }
@@ -234,6 +246,17 @@ mod tests {
         // tenant A's events are never recorded under tenant B
         assert!(recent.iter().filter(|(t, _, _)| *t == a)
             .all(|(_, e, _)| e == "lead.created"));
+    }
+
+    #[test]
+    fn channel_sig_detects_logo_change_without_caching_image_data() {
+        let mut card = json!({"channel_id": "1", "logo":"data:image/png;base64,aaaa"});
+        let sig = channel_sig(&card);
+        assert!(!sig.fields.contains("base64"));
+        card["logo"] = json!("data:image/png;base64,bbbb");
+        assert_ne!(sig, channel_sig(&card));
+        card["logo"] = json!("");
+        assert_ne!(sig, channel_sig(&card));
     }
 
     #[test]

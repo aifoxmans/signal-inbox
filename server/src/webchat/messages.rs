@@ -365,7 +365,7 @@ pub async fn channels(st: &AppState, t: Uuid, leads: &[Lead]) -> Vec<V> {
     let start = now_ts() / 86400 * 86400;
     sites.iter().map(|s|{
  let site=rid(s);let rows:Vec<_>=items.iter().filter(|c|c["site"]==s["id"]).collect();
- json!({"channel_id":site,"source_id":site,"kind":"webchat","name":s["name"],"status":if s["enabled"]==true{"online"}else{"disabled"},"online":online,
+ json!({"channel_id":site,"source_id":site,"kind":"webchat","name":s["name"],"logo":s["logo"],"status":if s["enabled"]==true{"online"}else{"disabled"},"online":online,
  "today":rows.iter().filter(|c|number(c,"created")>=start*1000).count(),"waiting":rows.iter().filter(|c|matches!(val(c,"status"),"waiting"|"offline")).count(),"leads_today":leads.iter().filter(|l|l.source_id==Some(site)&&l.created_ts>=start).count(),"created_at":rfc3339_of(number(s,"created"))})
  }).collect()
 }

@@ -3,6 +3,7 @@ import { api, ApiError, showError, toast } from '../api';
 import { useFallbackPoll, useRealtime } from '../realtime';
 import { Badge, ConnBadge, Empty, ErrorBox, Loading, Modal, PageHead, RelTime, Switch, useLoad } from '../components/ui';
 import { Icon, channelIcon } from '../components/icons';
+import { normalizeLogo } from '../chat/shared';
 import { emptyProxy, ProxyBadge, ProxyEditor, ProxyFields, proxyPayload, ProxyForm } from '../components/ProxyFields';
 import { InstanceDetail } from './Qq';
 import { TgChats } from './Telegram';
@@ -25,7 +26,10 @@ export default function Channels() {
     setData((prev: any) => {
       const list = prev ? [...prev] : [];
       const i = list.findIndex((x: any) => x.channel_id === ch.channel_id);
-      if (i >= 0) list[i] = ch; else list.push(ch);
+      if (i >= 0) {
+        // Counter-only updates omit the logo. An explicit empty value clears it.
+        list[i] = ch.kind === 'webchat' && !('logo' in ch) ? { ...ch, logo: list[i].logo } : ch;
+      } else list.push(ch);
       list.sort((a: any, b: any) => String(a.created_at).localeCompare(String(b.created_at)));
       return list;
     });
@@ -57,9 +61,27 @@ export default function Channels() {
   );
 }
 
+function WebchatIcon({ logo }: { logo?: string | null }) {
+  const [failed, setFailed] = useState(false);
+  const src = React.useMemo(() => normalizeLogo(logo || ''), [logo]);
+  useEffect(() => setFailed(false), [src]);
+  if (!failed && /^(https:\/\/|data:image\/(webp|png|jpe?g|gif);base64,)/i.test(src)) {
+    return <img className="channel-ico site-logo" src={src} alt="" referrerPolicy="no-referrer"
+      onError={() => setFailed(true)} />;
+  }
+  return <div className="channel-ico webchat"><Icon name="chat" size={22}/></div>;
+}
+
 function ChannelCard({ c, reload, open }: { c: any; reload: () => void; open: (c: any) => void }) {
   if(c.kind==='webchat')return <div className={'channel-card st-'+c.status}>
-    <div className="channel-head"><div className="channel-ico"><Icon name="chat"/></div><div className="grow"><b>{c.name}</b><div className="channel-sub">Web 在线客服</div></div><Badge tone={c.status==='online'?'green':'gray'}>{c.status==='online'?'服务中':'已停用'}</Badge></div>
+    <div className="channel-head">
+      <WebchatIcon logo={c.logo} />
+      <div className="grow" style={{ minWidth: 0 }}>
+        <div className="channel-name">{c.name}</div>
+        <div className="channel-sub">Web 在线客服</div>
+      </div>
+      <Badge tone={c.status==='online'?'green':'gray'}>{c.status==='online'?'服务中':'已停用'}</Badge>
+    </div>
     <div className="channel-meta"><span>在线客服 <b>{c.online}</b></span><span>待接待 <b>{c.waiting}</b></span><span>今日咨询 <b>{c.today}</b></span><span>今日线索 <b>{c.leads_today}</b></span></div>
     <div className="channel-actions"><a href={'#/desk?site='+c.channel_id} className="btn sm primary">接待</a><a className="btn sm" href={'#/sites?site='+c.channel_id}>站点设置</a><button className="btn sm" onClick={()=>{if(confirm('解除渠道绑定？客服继续运行，保留会话和线索。'))api.post('/api/webchat/sites',{id:c.channel_id,bound:false}).then(reload).catch(showError)}}>解绑</button></div>
   </div>
