@@ -185,14 +185,19 @@ pub async fn run_tasks(st: &AppState, t: Uuid) {
 pub fn start(st: AppState) {
     tokio::spawn(async move {
         let mut last = 0;
+        let mut next_reminder = 0;
         loop {
+            let check_reminders = now_ts() >= next_reminder;
+            if check_reminders {
+                next_reminder = now_ts() + 10
+            }
             let clean = last + 3600 < now_ts();
             if clean {
                 last = now_ts()
             }
             for tenant in list_typed::<Tenant>(&*st.store, "tenants", None).await {
                 run_tasks(&st, tenant.id).await;
-                if now_ts() % 10 == 0 {
+                if check_reminders {
                     let _ = dialog::reminders(&st, tenant.id).await;
                 }
                 if clean {

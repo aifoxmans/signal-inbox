@@ -690,7 +690,7 @@ async fn check_password_own_rpc_first(
 /// Real sign-in: code (+ optional 2FA password) are used transiently and
 /// never persisted or logged. On success the grammers session file is
 /// saved to the data volume, dialogs are synced as disabled communities,
-/// and the read-only update loop starts in the background.
+/// and the update loop starts in the background.
 #[cfg(feature = "telegram-mtproto")]
 async fn verify_real(state: &AppState, session: &mut TgSession,
                      code: &str, password: Option<&str>)
@@ -955,7 +955,7 @@ pub fn request_reconnect(state: &AppState, session: &TgSession) -> String {
     }
 }
 
-/// Start (once) the background read-only update loop for an online real
+/// Start (once) the background update loop for an online real
 /// session. Reconnects with backoff; stops when the session row is
 /// destroyed or Telegram says the authorization is gone.
 #[cfg(feature = "telegram-mtproto")]
@@ -1167,10 +1167,8 @@ fn external_id_candidates(chat_id: i64) -> Vec<String> {
     v
 }
 
-/// Gate + ingest one inbound TG message. Same red lines as the QQ gateway:
-/// private chats and our own outgoing messages are dropped (counted, never
-/// stored), and only communities the tenant explicitly whitelisted
-/// (`enabled`) for this session's source reach the pipeline.
+/// Outgoing messages are always ignored. Private messages require an
+/// explicit account/peer grant. Group messages require an enabled community.
 /// Returns the outcome reason: private_dropped | outgoing_dropped |
 /// community_not_enabled | empty_text | <pipeline reason>.
 pub async fn handle_inbound(state: &AppState, session: &TgSession, msg: TgInbound) -> String {
@@ -1611,8 +1609,7 @@ pub mod mtproto {
         Ok(created)
     }
 
-    /// Read-only update loop: NewMessage -> handle_inbound (private /
-    /// outgoing / unlisted dropped there). Holds the session lease for its
+    /// NewMessage -> handle_message. Holds the session lease for its
     /// whole lifetime and heartbeats it; stops when the session row is
     /// destroyed or the connection errors (caller applies backoff, and
     /// FLOOD_WAIT surfaces as an invocation error to back off on).
@@ -1706,7 +1703,7 @@ pub mod mtproto {
                     },photo,message.mentioned(),message.reply_to_message_id().map(|id|id.to_string())).await;
                 }
                 // all other update kinds (edits, deletes, callbacks) ignored:
-                // no history backfill, no read-state changes, no writes
+                // no history backfill or read-state changes
             }
         }.await;
         state.chat.dialogs.telegram.lock().unwrap().remove(&session.id);

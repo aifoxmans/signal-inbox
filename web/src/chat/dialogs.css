@@ -225,6 +225,12 @@
   display: none;
 }
 @media (max-width: 760px) {
+  .dc-page:has(.dc-focus .dc-main) > .page-head { display:none }
+  .dc-page .dc-shell.dc-focus:has(.dc-main) {height:calc(100dvh - 84px);min-height:450px}
+  .dc-main footer textarea {height:60px}
+  .dc-main footer small {font-size:11px}
+  .dc-main header strong {max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .dc-main header .row {gap:5px}
   .dc-shell.card {
     display: flex;
     flex-direction: column;

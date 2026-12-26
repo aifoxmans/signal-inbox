@@ -50,6 +50,18 @@ async fn active_room(st: &AppState, t: Uuid, r: &V) -> ApiResult<()> {
         .await
         .filter(|s| s.tenant_id == t && allowed_source(s) && r["platform"] == s.kind)
         .ok_or_else(|| not_found("source"))?;
+    if r["platform"] == "qq" {
+        let instance =
+            get_typed::<QqInstance>(&*st.store, "qq_instances", id(r, "instance")?).await;
+        if !instance.is_some_and(|i| {
+            i.tenant_id == t
+                && i.source_id == sid
+                && i.state == "online"
+                && json!(i.qq_uin) == r["account"]
+        }) {
+            return Err(forbidden("ACCOUNT", "QQ 账号已变化或离线，请重新核对授权"));
+        }
+    }
     if r["mode"] == "off" {
         return Err(forbidden("DISABLED", "会话已停用"));
     }
@@ -121,7 +133,35 @@ async fn configure(State(st): State<AppState>, Auth(c): Auth, Json(v): Json<V>) 
     if v["ack"] != true {
         return Err(forbidden("CONSENT", "需确认该账号和会话的授权"));
     }
-    let mut r=find(&st,t,ROOMS,json!({"source":source,"kind":kind,"peer":peer})).await?.pop().unwrap_or_else(||json!({"id":uid(),"source":source,"kind":kind,"peer":peer,"platform":s.kind,"updated":millis(),"seq":0}));
+    let mut r = find(
+        &st,
+        t,
+        ROOMS,
+        json!({"source":source,"kind":kind,"peer":peer}),
+    )
+    .await?
+    .pop()
+    .unwrap_or_else(|| {
+        json!({
+          "id":uid(),"source":source,"kind":kind,"peer":peer,"platform":s.kind,
+          "updated":millis(),"seq":0
+        })
+    });
+    if s.kind == "qq" {
+        let i = list_typed::<QqInstance>(&*st.store, "qq_instances", Some(t))
+            .await
+            .into_iter()
+            .find(|i| i.source_id == source && i.state == "online" && i.qq_uin.is_some())
+            .ok_or_else(|| conflict("ACCOUNT", "请先登录 QQ 并同步账号信息"))?;
+        if r["account"].is_string() && r["account"] != json!(i.qq_uin) {
+            return Err(conflict(
+                "ACCOUNT",
+                "QQ 账号已更换，请创建新渠道以隔离历史记录",
+            ));
+        }
+        r["account"] = json!(i.qq_uin);
+        r["instance"] = json!(i.id);
+    }
     if r["version"] != v["version"] {
         return Err(conflict("STALE", "会话设置已变化，请刷新"));
     }
@@ -218,6 +258,7 @@ async fn action(
             r["assignee"] = V::Null;
             r["waiting"] = json!(false);
             r["remind"] = V::Null;
+            r["due"] = json!(false);
         }
         "claim" => {
             active_room(&st, t, &r).await?;
@@ -255,6 +296,9 @@ async fn action(
         }
         "lead" => return lead(&st, &c, &r, id(&v, "message")?).await,
         _ => return Err(forbidden("ACTION", "无权执行此操作")),
+    }
+    if matches!(op, "claim" | "release" | "transfer") {
+        r["handoff"] = json!(uid())
     }
     save(&st, t, &r, vec![]).await?;
     if op != "read" {
@@ -356,6 +400,10 @@ async fn lead(st: &AppState, c: &Claims, r: &V, key: Uuid) -> Reply {
         .into_iter()
         .find(|l| l.message_hash == hash)
     {
+        if event["lead"] != json!(existing.id) {
+            event["lead"] = json!(existing.id);
+            save(st, t, r, vec![row(EVENTS, &event)]).await?;
+        }
         return Ok(Json(json!({"lead_id":existing.id})));
     }
     let time = now_ts();

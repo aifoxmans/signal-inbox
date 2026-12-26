@@ -38,7 +38,12 @@ async fn qq(st: &AppState, t: Uuid, r: &V, text: &str, quote: Option<&str>) -> R
     let Some(i) = list_typed::<QqInstance>(&*st.store, "qq_instances", Some(t))
         .await
         .into_iter()
-        .find(|i| r["source"] == json!(i.source_id) && i.state == "online")
+        .find(|i| {
+            r["source"] == json!(i.source_id)
+                && r["account"] == json!(i.qq_uin)
+                && r["instance"] == json!(i.id)
+                && i.state == "online"
+        })
     else {
         return Receipt::Failed;
     };
@@ -151,6 +156,8 @@ async fn still_authorized(st: &AppState, t: Uuid, r: &V) -> bool {
     };
     current["version"] == r["version"]
         && current["assignee"] == r["assignee"]
+        && current["handoff"] == r["handoff"]
+        && (!r["assignee"].is_null() || current["seq"] == r["seq"])
         && active_room(st, t, &current).await.is_ok()
 }
 pub(super) async fn deliver(st: &AppState, t: Uuid, key: Uuid, actor: Option<Uuid>, v: V) -> Reply {
@@ -177,6 +184,7 @@ pub(super) async fn deliver(st: &AppState, t: Uuid, key: Uuid, actor: Option<Uui
                 && (r["mode"] != "auto"
                     || r["consent"] != true
                     || r["version"] != v["version"]
+                    || r["handoff"] != v["handoff"]
                     || r["seq"] != v["seq"]
                     || r["waiting"] == true))
         {
@@ -198,7 +206,10 @@ pub(super) async fn deliver(st: &AppState, t: Uuid, key: Uuid, actor: Option<Uui
         if blocked(st, t, &r, val(&quoted, "author")).await {
             return Err(forbidden("BLOCKED", "会话或联系人已屏蔽"));
         }
-        let now = millis();
+        if !manual && load(st, t, S, id(&r, "site")?).await?["enabled"] != true {
+            return Err(forbidden("SITE", "知识库站点已停用"));
+        }
+        let now = millis().max(number(&r, "updated") + 1);
         let wait = if manual {
             2
         } else {
@@ -209,7 +220,7 @@ pub(super) async fn deliver(st: &AppState, t: Uuid, key: Uuid, actor: Option<Uui
         }
         st.chat.limit(format!("channel:{}", r["source"]), 20)?;
         let seq = number(&r, "seq") + 1;
-        let m = json!({"id":uid(),"room":key,"nonce":nonce,"role":if manual{"agent"}else{"ai"},"actor":actor,"text":text,"ts_ms":now,"seq":seq,"reply":v["reply"],"quote":trim(val(&quoted,"text"),90),"state":"sending"});
+        let m = json!({"id":uid(),"room":key,"nonce":nonce,"version":r["version"],"role":if manual{"agent"}else{"ai"},"actor":actor,"text":text,"ts_ms":now,"seq":seq,"reply":v["reply"],"quote":trim(val(&quoted,"text"),90),"state":"sending"});
         r["seq"] = json!(seq);
         r["read"] = json!(seq);
         r["sent"] = json!(now);

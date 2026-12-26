@@ -1527,12 +1527,40 @@ async fn webchat_grounded_ai_and_takeover() {
     let after=call(&app,"GET",path,g,None).await.1;
     assert_eq!(after["status"],"human");
     assert_eq!(after["messages"].as_array().unwrap().len(),3);
+    // An intervening claim must invalidate a slow automatic reply, even after release.
+    let instance=qq_setup(&app,&token).await;
+    let info=call(&app,"GET","/api/dialogs",auth,None).await.1;
+    let form=json!({"mode":"auto","site":key,"ack":true,"auto_ack":true,"source":info["sources"][0]["id"],"peer":"42","kind":"private"});
+    let r=call(&app,"POST","/api/dialogs",auth,Some(form)).await.1;
+    let path=format!("/api/dialogs/{}",r["id"].as_str().unwrap());
+    let msg=json!({"post_type":"message","message_type":"private","user_id":42,"message_id":22,"raw_message":"Returns delay?"});
+    signal_inbox::qq::handle_onebot_event(&st,instance.parse().unwrap(),&msg).await;
+    tokio::time::timeout(std::time::Duration::from_secs(3),started.notified()).await.unwrap();
+    for op in ["claim","release"]{
+        assert_eq!(call(&app,"POST",&path,auth,Some(json!({"action":op}))).await.0,200);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(call(&app,"GET",&path,auth,None).await.1["messages"].as_array().unwrap().len(),1);
     server.abort();
 }
 
 #[tokio::test]
 async fn channel_permission_quoted_send_and_revocation() {
  let (app,st)=test_app();
+ channel_flow(app,st).await;
+}
+#[cfg(feature="postgres")]
+#[tokio::test]
+async fn channel_postgres() {
+ if let Ok(url)=std::env::var("TEST_DATABASE_URL"){
+    let pg=signal_inbox::store::PostgresStore::connect(&url).await.unwrap();
+    let mut config=Config::default();
+    config.docker_enabled="false".into();
+    let st=AppState::new(config,std::sync::Arc::new(pg));
+    channel_flow(build_app(st.clone()),st).await;
+ }
+}
+async fn channel_flow(app:Router,st:AppState){
  let tok=register(&app,"operator@test.local").await;let auth=Some(tok.as_str());
  let other=register(&app,"another@test.local").await;
  let instance=qq_setup(&app,&tok).await;
@@ -1550,6 +1578,10 @@ async fn channel_permission_quoted_send_and_revocation() {
  for _ in 0..2{assert_eq!(signal_inbox::qq::handle_onebot_event(&st,iid,&event).await["reason"],"dialog")}
  let data=call(&app,"GET",&path,auth,None).await.1;
  assert_eq!(data["messages"].as_array().unwrap().len(),1);
+ let manual=json!({"action":"lead","message":data["messages"][0]["id"]});
+ let lead=call(&app,"POST",&path,auth,Some(manual.clone())).await.1;
+ assert!(lead["lead_id"].is_string(),"{lead}");
+ assert_eq!(call(&app,"POST",&path,auth,Some(manual)).await.1["lead_id"],lead["lead_id"]);
  let response=json!({"action":"send","text":"[CQ:at,qq=all]","reply":data["messages"][0]["id"],"client_id":"first-reply"});
  assert_eq!(call(&app,"POST",&path,auth,Some(response.clone())).await.0,403);
  assert_eq!(call(&app,"POST",&path,auth,Some(json!({"action":"claim"}))).await.0,200);

@@ -239,7 +239,10 @@ export default function Dialogs() {
     const n = ++serial.current;
     try {
       const list = await api.get(base);
-      if (n === serial.current) set(list);
+      if (n === serial.current) {
+        set(list);
+        if(!query().has('peer'))select(prev=>prev||list.rooms.find((room:any)=>!source||room.source===source)?.id||'');
+      }
     } catch (e) {
       showError(e);
     }
@@ -267,7 +270,7 @@ export default function Dialogs() {
     open(true);
   };
   return (
-    <>
+    <div className="dc-page">
       <PageHead title="渠道会话" desc="接待已授权的 QQ 和 Telegram 群聊与私聊">
         <a className="btn" href="#/desk">
           Web 接待
@@ -327,7 +330,7 @@ export default function Dialogs() {
         </aside>
         {room ? (
           <Conversation
-            key={room.id}
+            key={room.id+room.version}
             {...{ room, data, load, configure }}
             back={() => {
               open(false);
@@ -361,7 +364,7 @@ export default function Dialogs() {
           }}
         />
       )}
-    </>
+    </div>
   );
 }
 
@@ -413,7 +416,7 @@ function Conversation({ data, room: r, load, configure, back }: any) {
     ai = ['assist', 'auto'].includes(r.mode);
   const agent = (id: string) => data.agents.find((a: any) => a.id === id)?.name || '成员';
   const source = data.sources.find((s: any) => s.id === r.source);
-  const canSend = enabled && mine && (r.kind !== 'private' || r.received === r.version);
+  const canSend = !!source && enabled && mine && (r.kind !== 'private' || r.received === r.version);
   const act = async (action: string, extra: any = {}) => {
     if (busy) return;
     wait(true);
@@ -569,12 +572,12 @@ function Conversation({ data, room: r, load, configure, back }: any) {
             {m.role === 'in' ? (
               <div className="row">
                 {enabled && <button onClick={() => reply(m)}>引用回复</button>}
-                <button disabled={busy} onClick={() => act('lead', { message: m.id })}>
+                <button disabled={busy||m.lead} onClick={() => act('lead', { message: m.id })}>
                   {m.lead ? '已建线索' : '创建线索'}
                 </button>
               </div>
             ) : (
-              <small>{receipts[m.state]}</small>
+              <small>{receipts[m.state==='sending' && Date.now()-m.ts_ms>45000?'unknown':m.state]}</small>
             )}
           </article>
         ))}

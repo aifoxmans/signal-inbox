@@ -151,7 +151,8 @@ async fn process(st: &AppState, t: Uuid, r: V, mut m: V, photo: Option<Photo>) -
         }
         let _g = st.chat.write.lock().await;
         let live = current(st, t, &r).await?;
-        load(st, t, EVENTS, rid(&m)).await?;
+        let stored = load(st, t, EVENTS, rid(&m)).await?;
+        m["lead"] = stored["lead"].clone();
         let mut rows = vec![row(EVENTS, &m)];
         if let Some(mut a) = attachment {
             a["used"] = json!(true);
@@ -167,7 +168,12 @@ async fn process(st: &AppState, t: Uuid, r: V, mut m: V, photo: Option<Photo>) -
         return Ok(());
     }
     let live = current(st, t, &r).await?;
-    if live["seq"] != m["seq"] || live["waiting"] == true || !live["assignee"].is_null() {
+    if live["seq"] != m["seq"]
+        || live["waiting"] == true
+        || !live["assignee"].is_null()
+        || !r["assignee"].is_null()
+        || live["handoff"] != r["handoff"]
+    {
         return Ok(());
     }
     let site = id(&r, "site")?;
@@ -181,7 +187,7 @@ async fn process(st: &AppState, t: Uuid, r: V, mut m: V, photo: Option<Photo>) -
     {
         let question = context(st, t, &r).await?;
         if let Some(answer) = worker::answer(st, t, site, &question).await {
-            let send = json!({"text":answer,"client_id":format!("auto-{}",rid(&m)),"reply":m["id"],"seq":m["seq"],"version":r["version"]});
+            let send = json!({"text":answer,"client_id":format!("auto-{}",rid(&m)),"reply":m["id"],"seq":m["seq"],"version":r["version"],"handoff":r["handoff"]});
             if send::deliver(st, t, key, None, send).await.is_ok() {
                 return Ok(());
             }
@@ -189,7 +195,7 @@ async fn process(st: &AppState, t: Uuid, r: V, mut m: V, photo: Option<Photo>) -
     }
     let _g = st.chat.write.lock().await;
     let mut live = current(st, t, &r).await?;
-    if live["seq"] == m["seq"] && live["assignee"].is_null() {
+    if live["seq"] == m["seq"] && live["assignee"].is_null() && live["handoff"] == r["handoff"] {
         live["waiting"] = json!(true);
         save(st, t, &live, vec![]).await?;
     }

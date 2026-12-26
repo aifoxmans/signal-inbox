@@ -115,7 +115,7 @@ const root = 'http://127.0.0.1:8080';
     await admin.getByText('下载二维码').waitFor();
     const instance = await api('qq/instances', { name: '海外仓咨询' }, token);
     const qq = 'qq/instances/' + instance.id;
-    await api(qq + '/mock-login', {}, token);
+    const qqUser = (await api(qq + '/mock-login', {}, token)).qq_uin;
     const inject = async (mid, message, privateChat = true) =>
       api(
         qq + '/mock-event',
@@ -125,7 +125,7 @@ const root = 'http://127.0.0.1:8080';
             message_type: privateChat ? 'private' : 'group',
             group_id: 10001,
             user_id: 1234567,
-            self_id: 9999,
+            self_id: qqUser,
             message_id: mid,
             sender: { nickname: '小陈' },
             message,
@@ -158,9 +158,15 @@ const root = 'http://127.0.0.1:8080';
     admin.once('dialog', (d) => d.accept());
     await admin.getByText('确认发送', { exact: true }).click();
     await admin.getByText(/模拟成功/).waitFor();
+    await admin.addStyleTag({ content: css + "body,button,input,textarea,select{font-family:'Noto Sans SC',sans-serif!important}" });
+    await admin.evaluate(()=>document.fonts.ready);
+    await admin.locator('.toasts .toast').first().waitFor({state:'hidden'});
     await admin.screenshot({ path: 'channel-desk.png' });
     await admin.setViewportSize({ width: 390, height: 844 });
     await admin.screenshot({ path: 'channel-mobile.png' });
+    assert.ok(await admin.getByText('确认发送',{exact:true}).evaluate(el=>el.getBoundingClientRect().bottom<=window.innerHeight));
+    await admin.getByText('创建线索',{exact:true}).click();
+    await admin.getByText('已建线索',{exact:true}).waitFor();
     const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token };
     const groups = await fetch(root + '/api/' + qq + '/groups', {
       method: 'PUT',
@@ -191,7 +197,7 @@ const root = 'http://127.0.0.1:8080';
     const text = { type: 'text', data: { text: 'Returns?' } };
     await inject(45, [text], false);
     assert.equal((await history()).messages.length, 1);
-    await inject(46, [{ type: 'at', data: { qq: '9999' } }, text], false);
+    await inject(46, [{ type: 'at', data: { qq: qqUser } }, text], false);
     for (let n = 0; n < 80; n++) {
       if ((await history()).messages.some((m) => m.state === 'simulated')) break;
       await new Promise((ok) => setTimeout(ok, 100));
@@ -202,7 +208,7 @@ const root = 'http://127.0.0.1:8080';
     await inject(
       47,
       [
-        { type: 'at', data: { qq: '9999' } },
+        { type: 'at', data: { qq: qqUser } },
         { type: 'text', data: { text: '转人工' } },
       ],
       false,

@@ -43,7 +43,7 @@ const R: &str = "chat_read_cursors";
 
 pub struct Hub {
     pub(crate) dialogs: dialog::Transport,
-    write: AsyncMutex<()>,
+    pub(crate) write: AsyncMutex<()>,
     uploads: [AsyncMutex<()>; 64],
     pub quota: AsyncMutex<()>,
     updates: broadcast::Sender<Uuid>,

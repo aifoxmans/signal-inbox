@@ -434,6 +434,10 @@ async fn score_and_maybe_create_lead(state: &AppState, job: &Job)
         return Ok(serde_json::json!({"score": scored.score, "is_lead": false,
             "reason": scored.reason, "degraded": scored.degraded, "lead_id": null}));
     }
+    // Serialize the final duplicate check with manual lead conversion for channel events.
+    let _channel_write=if matches!(msg.platform.as_str(),"qq"|"telegram"){
+        Some(state.chat.write.lock().await)
+    }else{None};
     // dedup against existing leads by message hash
     let leads: Vec<Lead> = list_typed(&*state.store, "leads", Some(msg.tenant_id)).await;
     if let Some(existing) = leads.iter().find(|l| l.message_hash == hash && !hash.is_empty()) {
@@ -467,6 +471,7 @@ async fn score_and_maybe_create_lead(state: &AppState, job: &Job)
         }
     }
     put_typed(&*state.store, "leads", lead.id, lead.tenant_id, &lead).await;
+    drop(_channel_write);
     let ev = LeadEvent { id: new_id(), tenant_id: lead.tenant_id, lead_id: lead.id,
         event_type: "created".into(), from_status: None, to_status: Some("new".into()),
         actor_id: None, note: Some(format!("score={}", lead.score)), created_at: now_rfc3339() };

@@ -1154,7 +1154,9 @@ pub async fn recover_docker_instances(state: &AppState) {
 
 // ---------- OneBot gateway ----------
 fn extract_text(event: &serde_json::Value) -> String {
-    if let Some(s) = event["raw_message"].as_str() { return s.to_string(); }
+    if !event["message"].is_array(){
+        if let Some(s) = event["raw_message"].as_str() { return s.to_string(); }
+    }
     match &event["message"] {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(segs) => segs.iter()
@@ -1466,6 +1468,7 @@ pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &se
         use crate::webchat::dialog::{accept,Incoming,Photo};
         let user=id_field(event,&["user_id"]).unwrap_or_default();
         let me=id_field(event,&["self_id"]).or_else(||inst.qq_uin.clone()).unwrap_or_default();
+        if inst.qq_uin.as_ref().is_some_and(|account|account!=&me){return serde_json::json!({"ok":false,"reason":"account_changed"})}
         if !me.is_empty() && user==me{return serde_json::json!({"ok":true,"reason":"outgoing_dropped"})}
         let private=event["message_type"]=="private";
         let peer=if private{user.clone()}else{id_field(event,&["group_id"]).unwrap_or_default()};
@@ -1490,6 +1493,10 @@ pub async fn handle_onebot_event(state: &AppState, instance_id: Uuid, event: &se
           community_external_id:peer,community_name:String::new(),author_external_id:user,author_name:name_field(&event["sender"],&["card","nickname"]),
           text,occurred_at:event["time"].as_i64().unwrap_or_else(now_ts),external_msg_id:id_field(event,&["message_id"]).unwrap_or_default(),preauthorized:false};
         if accept(state,Incoming{msg,private,mentioned:mentions,reply,photo}).await{
+            if let Some(mut src)=get_typed::<Source>(&*state.store,"sources",inst.source_id).await{
+                src.last_heartbeat_at=Some(now_rfc3339());src.last_message_at=Some(now_rfc3339());
+                put_typed(&*state.store,"sources",src.id,src.tenant_id,&src).await;
+            }
             return serde_json::json!({"ok":true,"reason":"dialog"})
         }
     }
