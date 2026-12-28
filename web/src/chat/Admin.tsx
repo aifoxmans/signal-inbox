@@ -680,6 +680,7 @@ export function Desk() {
   return (
     <>
       <PageHead title="接待工作台" desc="AI 优先接待 · 全员协作">
+        <a className="btn sm" href="#/settings?reception=1">接待对接</a>
         <Switch checked={online} onChange={available} />
         {online ? '接待在线' : '暂离'}
       </PageHead>

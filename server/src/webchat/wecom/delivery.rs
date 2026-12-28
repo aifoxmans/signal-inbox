@@ -1,7 +1,7 @@
 use super::*;
 use futures_util::{stream, StreamExt};
 use std::sync::{Arc, OnceLock};
-type Token = Arc<AsyncMutex<(String, i64)>>;
+type Token = Arc<AsyncMutex<(String, i64, String)>>;
 #[derive(Default)]
 pub(in crate::webchat) struct Runtime {
     tokens: Mutex<HashMap<Uuid, Token>>,
@@ -80,7 +80,7 @@ pub(super) async fn send(
     let base = endpoint();
     for attempt in 0..2 {
         let mut cached = access.lock().await;
-        if cached.1 <= now_ts() {
+        if cached.1 <= now_ts() || cached.2 != val(cfg, "revision") {
             let v = request(client.get(format!("{base}/cgi-bin/gettoken")).query(&[
                 ("corpid", val(cfg, "corp_id")),
                 ("corpsecret", cred("app_secret")?.as_str()),
@@ -93,10 +93,14 @@ pub(super) async fn send(
             *cached = (
                 val(&v, "access_token").into(),
                 now_ts() + number(&v, "expires_in").clamp(60, 7200) - 60,
+                val(cfg, "revision").to_owned(),
             );
         }
         let token = cached.0.clone();
         drop(cached);
+        if saved(st, t).await.map_err(|_| "读取配置失败")?["revision"] != cfg["revision"] {
+            return Err("配置已变更，请重新测试".into());
+        }
         let data = json!({"touser":to,"agentid":agent,"msgtype":"text","text":{"content":text},"enable_duplicate_check":1,"duplicate_check_interval":60});
         let v = request(
             client

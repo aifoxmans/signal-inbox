@@ -220,7 +220,7 @@ async fn test(State(st): State<AppState>, Auth(a): Auth, Json(v): Json<V>) -> Re
     Ok(Json(json!({"ok":true})))
 }
 
-fn code(c: &V) -> String {
+pub(super) fn code(c: &V) -> String {
     rid(c).simple().to_string()[..8].to_owned()
 }
 pub(super) fn queue(cfg: &V, c: &V, msg: Option<Uuid>, writes: &mut Vec<ChatWrite>) {

@@ -1,7 +1,10 @@
 use super::*;
 use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use base64::{
-    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    engine::{
+        general_purpose::{NO_PAD, STANDARD},
+        GeneralPurpose,
+    },
     Engine,
 };
 use serde::Deserialize;
@@ -37,7 +40,16 @@ pub(super) fn key(s: &str) -> Option<[u8; 32]> {
     if s.len() != 43 {
         return None;
     }
-    STANDARD_NO_PAD.decode(s).ok()?.try_into().ok()
+    // Management consoles can generate 43 random base64 characters, including
+    // non-zero unused bits in the last symbol.
+    GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        NO_PAD.with_decode_allow_trailing_bits(true),
+    )
+    .decode(s)
+    .ok()?
+    .try_into()
+    .ok()
 }
 struct Wire {
     key: [u8; 32],

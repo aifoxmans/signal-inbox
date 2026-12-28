@@ -38,11 +38,12 @@ jobs:
           npm install --no-save --ignore-scripts playwright-core @fontsource/noto-sans-sc
           node scripts/s3c-fixture.cjs &
           fixture=$!
-          LLM_BASE_URL=http://127.0.0.1:8097 LLM_API_KEY=fixture S3_CENTER_BASE_URL=http://127.0.0.1:8098 S3_CENTER_TOKEN=fixture WEB_DIST="$PWD/web/dist" DOCKER_ENABLED=false server/target/debug/signal-inbox-server &
+          WECOM_FIXTURE_PORT=8096 ERP_SHARED_SECRET=wecom-test LLM_BASE_URL=http://127.0.0.1:8097 LLM_API_KEY=fixture S3_CENTER_BASE_URL=http://127.0.0.1:8098 S3_CENTER_TOKEN=fixture WEB_DIST="$PWD/web/dist" DOCKER_ENABLED=false server/target/debug/signal-inbox-server &
           server=$!
           trap 'kill "$server" "$fixture"' EXIT
           curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/healthz
           node scripts/s3c-check.cjs
+          node scripts/wecom-check.cjs
           (cd web && node sdk/check.mjs)
           node scripts/webchat-browser.cjs
       - uses: actions/upload-artifact@v4

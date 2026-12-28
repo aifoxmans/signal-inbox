@@ -1,4 +1,5 @@
 import StorageSettings from './StorageSettings';
+import Reception from './Reception';
 import AuditLogs from './AuditLogs';
 import React, { useEffect, useState } from 'react';
 import { api, showError, toast } from '../api';
@@ -9,6 +10,7 @@ export default function Settings() {
   return (
     <div>
       <PageHead title="设置" desc="LLM 评分、S3C 附件存储、企业微信告警、开放 Webhook、数据与审计" />
+      <Reception />
       <LlmSettings />
       <StorageSettings />
       <AlertSettings />
