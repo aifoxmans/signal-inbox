@@ -44,6 +44,8 @@ pub fn table_for(coll: &str) -> Option<&'static str> {
         "billing_orders" => "billing_orders",
         "erp_tickets" => "erp_tickets",
         "s3c_settings" => "s3c_settings",
+        "wecom_settings" => "wecom_settings",
+        "wecom_events" => "wecom_events",
         "audit_settings" => "audit_settings",
         "channel_rooms" => "channel_rooms",
         "channel_events" => "channel_events",
@@ -61,6 +63,7 @@ pub fn table_for(coll: &str) -> Option<&'static str> {
     })
 }
 pub const ALL_COLLECTIONS: &[&str] = &[
+    "wecom_settings", "wecom_events",
     "s3c_settings", "audit_settings", "channel_rooms", "channel_events", "chat_sites", "chat_visitors", "chat_visitor_sessions", "chat_conversations", "chat_messages", "chat_read_cursors", "chat_knowledge", "chat_quick_replies", "chat_tasks", "chat_attachments",
     "tenants", "users", "memberships", "tenant_links", "entitlements", "sources",
     "communities", "keyword_packs", "keywords", "offer_profiles", "messages_seen",

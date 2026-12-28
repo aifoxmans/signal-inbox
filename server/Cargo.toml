@@ -41,6 +41,12 @@ url = "2"
 socketioxide = "0.19"
 # Proxy password at-rest encryption (AES-256-GCM, key derived from JWT_SECRET)
 aes-gcm = "0.10"
+# WeCom callback wire format
+aes = "0.8"
+cbc = "0.1"
+sha1 = "0.10"
+subtle = "2"
+quick-xml = { version = "0.38", features = ["serialize"] }
 sqlx = { version = "0.8", optional = true, default-features = false, features = ["runtime-tokio-rustls", "postgres", "uuid", "json"] }
 grammers-client = { version = "0.7", optional = true, features = ["proxy"] }
 # Same version as grammers-client's transitive dep; needed because

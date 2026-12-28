@@ -113,6 +113,7 @@ pub(super) async fn update(
     mut extra: Vec<ChatWrite>,
 ) -> ApiResult<()> {
     let rev = number(&c, "rev");
+    c["wecom_code"] = json!(wecom::code(&c));
     c["rev"] = json!(rev + 1);
     extra.push(row(C, &c));
     commit(st, t, extra, (rev > 0).then_some((rid(&c), rev))).await?;
@@ -166,11 +167,13 @@ pub(super) async fn append(
     });
     let msg = json!({"id":uid(),"visitor":c["visitor"],"conversation":c["id"],"site":c["site"],"sender":sender,"role":role,"seq":seq,"client_id":client,"file":file,"text":text,"ts_ms":now});
     if role == "visitor" {
+        let reception = wecom::active_config(st, t).await?;
         c["incoming"] = json!(number(&c, "incoming") + 1);
         c["last_text"] = c["preview"].clone();
         if c["status"] == "human" {
             if let Ok(assignee) = id(&c, "assignee") {
                 if !st.chat.online(t).contains(&assignee)
+                    && !wecom::mapped(&reception, assignee)
                     && now - number(&c, "assigned_at") > 60_000
                 {
                     c["assignee"] = V::Null;
@@ -194,6 +197,7 @@ pub(super) async fn append(
         if c["status"] == "waiting" && st.chat.online(t).is_empty() {
             c["status"] = json!("offline")
         }
+        wecom::queue(&reception, &c, Some(rid(&msg)), &mut writes);
     } else {
         c["outgoing"] = json!(number(&c, "outgoing") + 1);
         if c["first_reply"].is_null() {
@@ -259,19 +263,21 @@ pub(super) async fn action(State(st): State<AppState>, Auth(a): Auth, Json(v): J
         return worker::manual(&st, t, key, a.sub, val(&v, "text")).await;
     }
     let _lock = st.chat.write.lock().await;
+    action_locked(&st, t, a.sub, key, op, &v, vec![]).await
+}
+pub(super) async fn action_locked(st: &AppState, t: Uuid, actor: Uuid, key: Uuid, op: &str, v: &V, mut extra: Vec<ChatWrite>) -> Reply {
     let mut c = load(&st, t, C, key).await?;
-    let mut extra = vec![];
-    let mine = c["assignee"] == json!(a.sub);
+    let mine = c["assignee"] == json!(actor);
     let free = c["assignee"].is_null();
     match op {
         "read" => {
             if c["seq"] != v["seq"] {
                 return Ok(Json(c));
             }
-            let mut r = find(&st, t, R, json!({"reader":a.sub,"conversation":key}))
+            let mut r = find(&st, t, R, json!({"reader":actor,"conversation":key}))
                 .await?
                 .pop()
-                .unwrap_or_else(|| json!({"id":uid(),"reader":a.sub,"conversation":key}));
+                .unwrap_or_else(|| json!({"id":uid(),"reader":actor,"conversation":key}));
             if r["incoming"] == c["incoming"] {
                 return Ok(Json(c));
             }
@@ -283,7 +289,7 @@ pub(super) async fn action(State(st): State<AppState>, Auth(a): Auth, Json(v): J
         "claim" if free => {
             c["status"] = json!("human");
             c["assigned_at"] = json!(chrono::Utc::now().timestamp_millis());
-            c["assignee"] = json!(a.sub);
+            c["assignee"] = json!(actor);
             c["handoff"] = json!(true)
         }
         "transfer" if mine => {
@@ -296,6 +302,7 @@ pub(super) async fn action(State(st): State<AppState>, Auth(a): Auth, Json(v): J
             }
             c["assigned_at"] = json!(chrono::Utc::now().timestamp_millis());
             c["assignee"] = json!(target);
+            wecom::enqueue(st, t, &c, None, &mut extra).await?;
         }
         "close" if mine || free => {
             c["status"] = json!("closed");
@@ -308,7 +315,7 @@ pub(super) async fn action(State(st): State<AppState>, Auth(a): Auth, Json(v): J
         pipeline::audit(
             &st,
             t,
-            Some(a.sub),
+            Some(actor),
             "webchat.action",
             json!({"action":op,"conversation":key,"agent":c["assignee"]}),
         )

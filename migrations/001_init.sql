@@ -492,7 +492,7 @@ DO $$
 DECLARE t text;
 BEGIN
  FOREACH t IN ARRAY ARRAY['s3c_settings','audit_settings','channel_rooms','channel_events','chat_sites','chat_visitors','chat_visitor_sessions','chat_conversations',
- 'chat_messages','chat_read_cursors','chat_knowledge','chat_quick_replies','chat_tasks','chat_attachments'] LOOP
+ 'chat_messages','chat_read_cursors','chat_knowledge','chat_quick_replies','chat_tasks','chat_attachments','wecom_settings','wecom_events'] LOOP
    EXECUTE format('CREATE TABLE IF NOT EXISTS %I (id uuid PRIMARY KEY, tenant_id uuid NOT NULL,
      payload jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())',t);
    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I(tenant_id, (payload->>''site''))',t||'_tenant_site',t);
@@ -506,6 +506,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS channel_delivery ON channel_events(tenant_id,(
 CREATE INDEX IF NOT EXISTS channel_cursor ON channel_events(tenant_id,(payload->>'room'),((payload->>'ts_ms')::bigint),id);
 CREATE INDEX IF NOT EXISTS channel_event_find ON channel_events USING gin(payload jsonb_path_ops);
 CREATE UNIQUE INDEX IF NOT EXISTS chat_seq ON chat_messages(tenant_id,(payload->>'conversation'),((payload->>'seq')::bigint));
+CREATE INDEX IF NOT EXISTS wecom_callback_code ON chat_conversations USING gin(payload jsonb_path_ops);
 CREATE UNIQUE INDEX IF NOT EXISTS chat_retry ON chat_messages(tenant_id,(payload->>'visitor'),(payload->>'sender'),(payload->>'client_id'));
 CREATE UNIQUE INDEX IF NOT EXISTS chat_member ON chat_visitors(tenant_id,(payload->>'site'),(payload->>'member')) WHERE payload->>'member' IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS chat_open ON chat_conversations(tenant_id,(payload->>'visitor')) WHERE payload->>'status' <> 'closed';

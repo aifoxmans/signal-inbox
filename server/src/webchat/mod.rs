@@ -25,6 +25,7 @@ use uuid::Uuid;
 pub(crate) mod dialog;
 mod storage;
 mod worker;
+mod wecom;
 pub use messages::channels;
 pub use worker::{cleanup, lead, reserve, run_tasks, start};
 mod messages;
@@ -42,6 +43,7 @@ const X: &str = "chat_visitor_sessions";
 const R: &str = "chat_read_cursors";
 
 pub struct Hub {
+    wecom: wecom::Runtime,
     pub(crate) dialogs: dialog::Transport,
     dialog_tasks: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) write: AsyncMutex<()>,
@@ -54,6 +56,7 @@ pub struct Hub {
 impl Default for Hub {
     fn default() -> Self {
         Self {
+            wecom: wecom::Runtime::default(),
             dialogs: dialog::Transport::default(),
             dialog_tasks: std::sync::Arc::new(tokio::sync::Semaphore::new(128)),
             write: AsyncMutex::new(()),
@@ -95,6 +98,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/chat/:site", get(chat_page))
         .merge(dialog::routes())
+        .merge(wecom::routes())
         .route(
             "/api/s3c-settings",
             get(storage::settings)

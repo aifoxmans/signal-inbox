@@ -132,7 +132,9 @@ async fn process(st: &AppState, t: Uuid, task: &V) -> ApiResult<()> {
                     "waiting"
                 });
                 current["handoff"] = json!(true);
-                update(st, t, current, vec![]).await?;
+                let mut extra = vec![];
+                wecom::enqueue(st, t, &current, Some(rid(&msg)), &mut extra).await?;
+                update(st, t, current, extra).await?;
             }
         }
     }
@@ -183,6 +185,7 @@ pub async fn run_tasks(st: &AppState, t: Uuid) {
         .await;
 }
 pub fn start(st: AppState) {
+    wecom::start(st.clone());
     tokio::spawn(async move {
         let mut last = 0;
         let mut next_reminder = 0;
@@ -361,6 +364,7 @@ pub async fn cleanup(st: &AppState, t: Uuid, all: bool) -> ApiResult<()> {
         }
     }
     dialog::cleanup(st, t, all, cutoff, &mut remove, &mut files).await?;
+    wecom::cleanup(st, t, all, &mut remove).await?;
     for mut v in find(st, t, A, json!({})).await? {
         let f = rid(&v);
         if all
