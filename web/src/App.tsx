@@ -212,6 +212,9 @@ function AuthPage({ onDone }: { onDone: () => void }) {
         <button className="btn primary" style={{ width: '100%', padding: 11 }} disabled={busy} onClick={submit}>
           {busy ? '处理中…' : mode === 'login' ? '登录' : '注册并开始使用'}</button>
         <div className="small muted mt" style={{ textAlign: 'center' }}>默认只读监听 · 按会话授权接待 · 发送可审计</div>
+          <div className="mt" style={{ textAlign: 'center' }}>
+            <a href="/docs/webchat/" target="_blank" rel="noreferrer">在线客服接入文档 ↗</a>
+          </div>
       </div>
     </div>
   );

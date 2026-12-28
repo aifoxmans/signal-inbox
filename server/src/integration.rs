@@ -335,6 +335,9 @@ pub async fn system_status(State(state): State<AppState>) -> Json<Value> {
 
 fn content_type(path: &str) -> &'static str {
     if path.ends_with(".html") { "text/html; charset=utf-8" }
+    else if path.ends_with(".md") { "text/markdown; charset=utf-8" }
+    else if path.ends_with(".txt") { "text/plain; charset=utf-8" }
+    else if path.ends_with(".zip") { "application/zip" }
     else if path.ends_with(".js") { "text/javascript" }
     else if path.ends_with(".css") { "text/css" }
     else if path.ends_with(".json") { "application/json" }
@@ -354,7 +357,10 @@ pub async fn static_fallback(State(state): State<AppState>, uri: Uri) -> Respons
             .into_response();
     }
     if let Some(dist) = &state.config.web_dist {
-        let rel = path.trim_start_matches('/');
+        let rel = match path {
+            "/docs" | "/docs/" | "/docs/webchat" | "/docs/webchat/" => "docs/webchat/index.html",
+            _ => path.trim_start_matches('/'),
+        };
         // traversal guard
         if !rel.contains("..") && !rel.is_empty() {
             let file = dist.join(rel);
@@ -364,6 +370,9 @@ pub async fn static_fallback(State(state): State<AppState>, uri: Uri) -> Respons
                         .into_response();
                 }
             }
+        }
+        if rel.starts_with("docs/") || rel == "llms.txt" {
+            return StatusCode::NOT_FOUND.into_response();
         }
         let index = dist.join("index.html");
         if let Ok(bytes) = tokio::fs::read(&index).await {

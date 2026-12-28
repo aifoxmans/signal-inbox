@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>在线客服接入指南 · Signal Inbox</title>
+    <meta
+      name="description"
+      content="从网站、H5 和小程序接入 Signal Inbox，包含会员签名、访客 HTTP API、图片直传和 AI 编程助手说明。"
+    />
+    <link rel="alternate" type="text/markdown" href="/docs/webchat.md" />
+    <link rel="stylesheet" href="/docs/webchat/guide.css" />
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <a class="brand" href="/docs/webchat/">
+          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <rect width="32" height="32" rx="9" fill="#0d6557" />
+            <path
+              d="M7 16h4l3-7 4 14 3-7h4"
+              stroke="#dbf8bb"
+              stroke-width="2.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          Signal Inbox
+        </a>
+        <span class="tagline">开发者文档</span>
+        <a class="console" href="/#/sites">站点管理 ↗</a>
+      </div>
+    </header>
+    <main>
+      <aside>
+        <nav aria-label="文档目录">
+          <strong>接入指南</strong>
+          <!--contents-->
+        </nav>
+        <div class="resources">
+          <strong>开发资源</strong>
+          <a href="/docs/webchat.md">完整 Markdown ↗</a>
+          <a href="/docs/webchat-ai.md">AI 接入说明 ↗</a>
+          <a href="/llms.txt">llms.txt ↗</a>
+        </div>
+      </aside>
+      <div class="reading">
+        <div class="eyebrow">SIGNAL INBOX　/　WEBCHAT</div>
+        <!--intro-->
+        <div id="setup">
+          <div class="settings">
+            <label for="site-id">公开站点 ID <small>可选</small></label>
+            <button id="share" type="button">复制文档链接</button>
+          </div>
+          <input
+            id="site-id"
+            spellcheck="false"
+            autocomplete="off"
+            maxlength="36"
+            aria-describedby="hint"
+            placeholder="填入站点 ID，自动替换下方示例"
+          />
+          <div id="hint">只需公开 ID，请勿填写签名密钥。</div>
+          <div class="assist">
+            <button type="button" id="prompt">复制 AI 接入指令</button>
+            <a href="/docs/webchat-ai.md" download>下载 AI 说明 ↓</a>
+            <a href="/docs/webchat.md" download>下载完整文档 ↓</a>
+          </div>
+        </div>
+        <article><!--webchat-guide--></article>
+        <footer><a href="/llms.txt">AI 文档索引</a><a href="#">返回顶部 ↑</a></footer>
+      </div>
+    </main>
+    <div id="status" role="status"></div>
+    <script type="module" src="/docs/webchat/guide.ts"></script>
+  </body>
+</html>

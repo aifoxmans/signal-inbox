@@ -2,6 +2,52 @@ const { chromium } = require('playwright-core');
 const assert = require('node:assert/strict');
 const { createServer } = require('node:http');
 const root = 'http://127.0.0.1:8080';
+async function checkGuide(guest, css, id, secret) {
+  for (const [path, mime, sample] of [
+    ['/docs/webchat/', 'text/html', 'SignalChat.identify'],
+    ['/docs/webchat', 'text/html', 'signalchat:ready'],
+    ['/docs/webchat.md', 'text/markdown', 'POST /api/public/chat/session'],
+    ['/docs/webchat-ai.md', 'text/markdown', 'HMAC-SHA256'],
+    ['/llms.txt', 'text/plain', '/docs/webchat-ai.md'],
+  ]) {
+    const response = await fetch(root + path);
+    assert.equal(response.status, 200);
+    assert.ok(response.headers.get('content-type').startsWith(mime));
+    const text = await response.text();
+    assert.ok(text.includes(sample) && !text.includes(secret) && !text.includes(id));
+  }
+  assert.equal((await fetch(root + '/docs/missing.md')).status, 404);
+  await guest.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: root });
+  await guest.goto(root + '/docs/webchat/?site=' + id);
+  await guest.bringToFront();
+  assert.equal(await guest.locator('#site-id').inputValue(), id);
+  assert.equal(await guest.locator('article h2').count(), 8);
+  assert.equal(await guest.locator('iframe').count(), 0);
+  const clipboard = () => guest.evaluate(() => navigator.clipboard.readText());
+  await guest.getByText('复制代码', { exact: true }).first().click();
+  const snippet = await clipboard();
+  assert.ok(snippet.includes(root + '/widget.js') && snippet.includes(id) && !snippet.includes(secret));
+  await guest.getByText('复制 AI 接入指令', { exact: true }).click();
+  const prompt = await clipboard();
+  assert.ok(prompt.includes(id) && prompt.includes(root + '/docs/webchat-ai.md') && !prompt.includes(secret));
+  await guest.locator('#site-id').fill('invalid-id');
+  assert.ok(await guest.locator('#share').isDisabled());
+  await guest.locator('#site-id').fill('');
+  assert.ok((await guest.locator('pre').first().innerText()).includes('SITE_ID'));
+  await guest.addStyleTag({ content: css + "body,button{font-family:'Noto Sans SC',sans-serif!important}" });
+  await guest.evaluate(() => document.fonts.ready);
+  await guest.locator('#status').waitFor({ state: 'hidden' });
+  await guest.evaluate(() => {
+    document.activeElement.blur();
+    window.scrollTo(0, 0);
+  });
+  assert.ok(await guest.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await guest.screenshot({ path: 'docs-mobile.png' });
+  await guest.setViewportSize({ width: 1360, height: 950 });
+  await guest.screenshot({ path: 'docs-desktop.png' });
+  await guest.setViewportSize({ width: 375, height: 740 });
+  return snippet;
+}
 (async () => {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   const api = async (path, payload, token = '') => {
@@ -23,9 +69,8 @@ const root = 'http://127.0.0.1:8080';
     { name: 'Store', origins: ['http://127.0.0.1:8089'] },
     token,
   );
-  const host = createServer((_, res) =>
-    res.end('<script src="' + root + '/widget.js" data-site-id="' + id + '"></script>'),
-  );
+  let snippet = '';
+  const host = createServer((_, res) => res.end(snippet));
   await new Promise((resolve) => host.listen(8089, '127.0.0.1', resolve));
   const admin = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const guest = await browser.newPage({ viewport: { width: 375, height: 740 }, locale: 'en-US' });
@@ -74,6 +119,8 @@ const root = 'http://127.0.0.1:8080';
           ')',
       );
     await admin.addStyleTag({ content: css + "body{font-family:'Noto Sans SC',sans-serif!important}" });
+    // Use the exact HTML copied from the anonymous public guide as the live embed.
+    snippet = await checkGuide(guest, css, id, signing_key);
     await guest.goto('http://127.0.0.1:8089');
     await guest.locator('button').click();
     const frame = guest.frameLocator('iframe');
@@ -135,6 +182,11 @@ const root = 'http://127.0.0.1:8080';
     assert.ok((await admin.getByLabel('站点头像').inputValue()) === logo);
     await admin.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: root });
     await admin.bringToFront();
+    const docsUrl = await admin.getByRole('link', { name: /公开接入文档/ }).getAttribute('href');
+    assert.equal(docsUrl, root + '/docs/webchat/?site=' + id);
+    await admin.getByText('复制 AI 接入指令', { exact: true }).click();
+    const prompt = await admin.evaluate(() => navigator.clipboard.readText());
+    assert.ok(prompt.includes(id) && !prompt.includes(token) && !prompt.includes(signing_key));
     await admin.getByRole('button', { name: '会员签名', exact: true }).click();
     await admin.getByRole('button', { name: '复制当前签名密钥' }).click();
     await admin.getByText(/已复制当前密钥/).waitFor();
@@ -146,12 +198,15 @@ const root = 'http://127.0.0.1:8080';
     await updateSite({ bound: true });
     await admin.goto(root + '/#/channels');
     const card = admin.locator('.channel-card').filter({ hasText: 'Web 在线客服' });
-    const loaded = () => admin.waitForFunction((src) => {
-      const image = document.querySelector('.channel-ico.site-logo');
-      return image?.naturalWidth === 300 && image.src === src && image.offsetWidth === 40;
-    }, logo);
+    const loaded = () =>
+      admin.waitForFunction((src) => {
+        const image = document.querySelector('.channel-ico.site-logo');
+        return image?.naturalWidth === 300 && image.src === src && image.offsetWidth === 40;
+      }, logo);
     await loaded();
-    await admin.addStyleTag({ content: css + "body,button{font-family:'Noto Sans SC',sans-serif!important}" });
+    await admin.addStyleTag({
+      content: css + "body,button{font-family:'Noto Sans SC',sans-serif!important}",
+    });
     await admin.evaluate(() => document.fonts.ready);
     await card.screenshot({ path: 'channel-logo.png' });
     await updateSite({ name: 'Store Support' });
@@ -160,9 +215,9 @@ const root = 'http://127.0.0.1:8080';
     const fallback = card.locator('.channel-ico.webchat');
     await updateSite({ logo: '' });
     await fallback.waitFor();
-    assert.notEqual(await fallback.evaluate(el => getComputedStyle(el).backgroundImage), 'none');
+    assert.notEqual(await fallback.evaluate((el) => getComputedStyle(el).backgroundImage), 'none');
     await card.screenshot({ path: 'channel-default.png' });
-    await admin.route('https://logo.invalid/image.png', route => route.abort());
+    await admin.route('https://logo.invalid/image.png', (route) => route.abort());
     const broken = admin.waitForRequest('https://logo.invalid/image.png');
     await updateSite({ logo: 'https://logo.invalid/image.png' });
     await broken;

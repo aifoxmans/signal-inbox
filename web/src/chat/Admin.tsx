@@ -4,6 +4,7 @@ import { api, copyText, getToken, qs, showError, toast } from '../api';
 import { useRealtime, useFallbackPoll } from '../realtime';
 import { Badge, PageHead, Empty, Switch } from '../components/ui';
 import { Bubble, clientId, normalizeLogo, upload } from './shared';
+import { guideUrl, integrationPrompt } from './integration';
 
 const base = '/api/webchat/';
 const query = (name: string) => new URLSearchParams(location.hash.split('?')[1]).get(name) || '';
@@ -121,6 +122,26 @@ export function Sites() {
   return (
     <>
       <PageHead title="站点管理" desc="每个站点拥有独立的访客、会话与知识库">
+        <a className="btn" href={guideUrl(site.id)} target="_blank" rel="noreferrer">
+          公开接入文档 ↗
+        </a>
+        {site.id && (
+          <button
+            className="btn"
+            title="仅包含公开站点 ID、服务地址和文档链接"
+            onClick={() =>
+              copyText(
+                integrationPrompt(
+                  site.id,
+                  ['', '网站悬浮窗', '独立 H5', '微信小程序', '支付宝小程序', '会员签名'][tab],
+                ),
+                '已复制 AI 接入指令，不含密钥',
+              )
+            }
+          >
+            复制 AI 接入指令
+          </button>
+        )}
         <button
           className="btn primary"
           onClick={() => {

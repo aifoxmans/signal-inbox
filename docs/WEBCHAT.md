@@ -1,5 +1,7 @@
 # Signal Inbox 多端在线客服
 
+对外请分享客服域名下的 `/docs/webchat/`。登录页有公开入口，站点管理页可直接复制带公开站点 ID 的文档链接或 AI 接入指令。完整指南源文件为 [webchat.md](../web/public/docs/webchat.md)，构建时生成独立静态页面。AI 助手可从 [llms.txt](../web/public/llms.txt) 发现 [接入任务书](../web/public/docs/webchat-ai.md) 与完整协议。文档和 SDK 无需登录，反向代理需保留这些静态资源路径。
+
 ## 开通与试用
 
 1. 租户管理员打开「在线客服 → 站点管理」，新建站点，将会员签名密钥保存到业务后端的密钥管理服务。后续可在「会员签名」点击「复制当前签名密钥」，读取操作会记入审计，原签名继续有效。仅在需要作废旧密钥时轮换。站点头像支持 HTTPS 地址、纯 Base64 或 `data:image/webp;base64,…` 等数据 URL。内嵌图片解码后最大 256 KiB，支持 WebP、PNG、JPEG、GIF，可含空格或换行。匿名接入不使用该密钥。
