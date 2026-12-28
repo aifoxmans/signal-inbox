@@ -53,6 +53,8 @@ Page({native(){sdk.open()},web(){${api}.navigateTo({url:'/signal/h5'})}})`,
     ['pages/home.' + ext]:
       `<button ${tap}="native">原生客服</button><button ${tap}="web">网页客服</button><signal-chat/>`,
     'README.md': read('README.md'),
+    'docs/webchat.md': read('../public/docs/webchat.md'),
+    'docs/webchat-ai.md': read('../public/docs/webchat-ai.md'),
   };
   if (wx)
     files['project.config.json'] =

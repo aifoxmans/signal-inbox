@@ -4,7 +4,7 @@
 
 ## 网站悬浮窗
 
-向站点管理员获取公开的 `SITE_ID` 和客服服务地址。示例中的 `https://support.example.com` 代表客服服务的根地址，请替换为实际地址。管理员需在「站点管理 → 网站接入」登记宿主网页的完整来源并保存，例如 `https://shop.example.com`。协议、域名和非默认端口都要匹配，不含路径和末尾斜线。
+向站点管理员获取公开站点 ID 和客服根地址。确认示例中的 `SITE_ID` 和 `https://support.example.com` 已换成对应的值。管理员需在「站点管理 → 网站接入」登记宿主网页的完整来源并保存，例如 `https://shop.example.com`。协议、域名和非默认端口都要匹配，不含路径和末尾斜线。
 
 把下面的代码放到网页的 `</body>` 前。首次接入可以先用匿名模式，不需要后端或密钥。
 
@@ -107,7 +107,7 @@ async function identifyCurrentUser(signal) {
 
 ## 微信与支付宝小程序
 
-下载 [微信小程序 SDK](/sdk/wechat.zip) 或 [支付宝小程序 SDK](/sdk/alipay.zip)。两个压缩包均包含原生组件和示例工程。请在站点管理中分别登记对应的真实 AppID，并在开发者工具里替换示例项目的测试 ID。
+下载 [微信小程序 SDK](/sdk/wechat.zip) 或 [支付宝小程序 SDK](/sdk/alipay.zip)。两个压缩包均包含原生组件、示例工程和离线文档。可以将包内 `docs` 目录交给 AI 编程助手。请在站点管理中分别登记对应的真实 AppID，并在开发者工具里替换示例项目的测试 ID。
 
 1. 将压缩包中的整个 `signal` 目录复制到小程序根目录。把下方配置写入 `signal/config.js`。`APP_ID` 是当前小程序的公开标识，无需提供 AppSecret。
 2. 将 `signal/chat`、`signal/h5` 追加到 `app.json` 的 `pages`，保留原首页。参照 `pages/home.json` 在目标页面的 `usingComponents` 中加入 `"signal-chat": "/signal/entry"`。微信 WXML 和支付宝 AXML 均使用 `<signal-chat/>`。

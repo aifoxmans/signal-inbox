@@ -27,6 +27,9 @@ const { id, signing_key } = await post(
 );
 for (const platform of ['wechat', 'alipay']) {
   const files = unzipSync(readFileSync('dist/sdk/' + platform + '.zip'));
+  for (const doc of ['docs/webchat.md', 'docs/webchat-ai.md']) {
+    assert.equal(strFromU8(files[doc]), readFileSync('public/' + doc, 'utf8'));
+  }
   for (const [file, data] of Object.entries(files)) {
     if (file.endsWith('.js')) new vm.Script(strFromU8(data), { filename: file });
     if (file.endsWith('.json')) JSON.parse(strFromU8(data));
@@ -106,16 +109,15 @@ for (const platform of ['wechat', 'alipay']) {
   try {
     await sdk.init();
     await until(() => received > 0);
-    const payload = JSON.stringify({
-      site: id,
-      nonce: randomUUID(),
-      member: 'member1',
-      exp: Math.floor(Date.now() / 1000) + 120,
+    // Use the published server-side example to sign a test member for both SDKs.
+    const example = strFromU8(files['docs/webchat.md']).match(/```js\r?\n([\s\S]+?)\r?\n```/)[1];
+    const issue = vm.runInNewContext(example.replace(/^import .*\r?\n\s*export /, '') + '\nissueChatIdentity', {
+      process: { env: { CHAT_SITE_ID: id, CHAT_SECRET: signing_key } },
+      randomUUID,
+      createHmac,
     });
-    await sdk.identify({
-      payload,
-      signature: createHmac('sha256', signing_key).update(payload).digest('hex'),
-    });
+    assert.throws(() => issue(null), /Login required/);
+    await sdk.identify(issue({ id: 'member1', displayName: '测试访客' }));
     if (ali) await until(() => snapshot.messages.some((m) => m.text === 'wechat'));
     await sdk.send({ text: platform, human: true });
     await until(() => snapshot.messages.some((m) => m.text === platform));

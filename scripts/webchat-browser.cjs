@@ -24,6 +24,8 @@ async function checkGuide(guest, css, id, secret) {
   assert.equal(await guest.locator('article h2').count(), 8);
   assert.equal(await guest.locator('iframe').count(), 0);
   const clipboard = () => guest.evaluate(() => navigator.clipboard.readText());
+  await guest.locator('#share').click();
+  assert.equal(await clipboard(), root + '/docs/webchat/?site=' + id);
   await guest.getByText('复制代码', { exact: true }).first().click();
   const snippet = await clipboard();
   assert.ok(snippet.includes(root + '/widget.js') && snippet.includes(id) && !snippet.includes(secret));
@@ -188,6 +190,11 @@ async function checkGuide(guest, css, id, secret) {
     const prompt = await admin.evaluate(() => navigator.clipboard.readText());
     assert.ok(prompt.includes(id) && !prompt.includes(token) && !prompt.includes(signing_key));
     await admin.getByRole('button', { name: '会员签名', exact: true }).click();
+    await admin.getByText('复制 AI 接入指令', { exact: true }).click();
+    const memberPrompt = await admin.evaluate(() => navigator.clipboard.readText());
+    assert.ok(
+      memberPrompt.includes('会员签名') && !memberPrompt.includes('默认匿名') && !memberPrompt.includes(signing_key),
+    );
     await admin.getByRole('button', { name: '复制当前签名密钥' }).click();
     await admin.getByText(/已复制当前密钥/).waitFor();
     assert.ok((await admin.evaluate(() => navigator.clipboard.readText())) === signing_key);

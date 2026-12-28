@@ -221,7 +221,7 @@ input {
   padding: 11px 12px;
   border: 1px solid #adccc0;
   border-radius: 6px;
-  font: 14px var(--mono);
+  font: inherit;
   color: var(--ink);
   margin: 8px 0 2px;
 }
@@ -377,6 +377,9 @@ footer {
   input {
     font-size: 16px;
   }
+  h1 {
+    font-size: clamp(20px, 6.4vw, 32px);
+  }
   h2 {
     font-size: 21px;
   }
@@ -386,5 +389,6 @@ footer {
   }
   pre {
     font-size: 14px;
+    white-space: pre-wrap;
   }
 }
