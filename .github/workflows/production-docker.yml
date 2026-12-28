@@ -256,6 +256,16 @@ jobs:
                     echo "Anonymous GET /api/$route returned $code"
                     [ "$code" = 401 ] || exit 1
                   done
+                  # Check real document content so a fallback to the login SPA fails the release check.
+                  check_document() {
+                    body=$(curl -fsS --max-time 5 "http://127.0.0.1:18080/$1")
+                    printf '%s' "$body" | grep -Fq "$2"
+                    echo "Public document verified: /$1"
+                  }
+                  check_document docs/webchat/ 'id="site-id"'
+                  check_document docs/webchat.md 'POST /api/public/chat/session'
+                  check_document docs/webchat-ai.md 'SignalChat.identify(proof)'
+                  check_document llms.txt '/docs/webchat-ai.md'
                 fi
                 # Check the running container without logging environment values.
                 if docker exec signal-inbox sh -c 'test -n "$S3_CENTER_TOKEN"'; then
