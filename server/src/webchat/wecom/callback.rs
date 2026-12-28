@@ -216,7 +216,9 @@ async fn command(st: &AppState, t: Uuid, cfg: &V, actor: Uuid, m: &Incoming) -> 
     let pending =
         |c: &V| matches!(val(c, "status"), "waiting" | "offline") && c["assignee"].is_null();
     if op == "列表" {
-        let mut rows = find(st, t, C, json!({})).await?;
+        let mut rows = find(st, t, C, json!({"status":"waiting"})).await?;
+        rows.extend(find(st, t, C, json!({"status":"offline"})).await?);
+        rows.extend(find(st, t, C, json!({"assignee":actor,"status":"human"})).await?);
         rows.retain(|c| mine(c) || pending(c));
         rows.sort_by_key(|c| std::cmp::Reverse(number(c, "updated")));
         let mut answer = format!("待接待和我的会话共 {} 条，最近 10 条", rows.len());
@@ -242,6 +244,14 @@ async fn command(st: &AppState, t: Uuid, cfg: &V, actor: Uuid, m: &Incoming) -> 
         return Ok(HELP.into());
     }
     let mut rows = find(st, t, C, json!({"wecom_code":label})).await?;
+    if rows.is_empty() {
+        // Pre-existing conversations acquire their indexed short code on the next update.
+        rows = find(st, t, C, json!({}))
+            .await?
+            .into_iter()
+            .filter(|c| c["wecom_code"].is_null() && code(c) == label)
+            .collect();
+    }
     if rows.len() != 1 {
         return Ok("编号无效或重复，请在工作台确认。".into());
     }

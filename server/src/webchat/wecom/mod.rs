@@ -54,8 +54,8 @@ async fn agents(st: &AppState, t: Uuid) -> Vec<V> {
 fn mask(s: &str) -> String {
     let n = match s.len() {
         0..=3 => 0,
-        4..=7 => 1,
-        8..=15 => 2,
+        4..=5 => 1,
+        6..=15 => 2,
         _ => 4,
     };
     format!("{}••••••{}", &s[..n], &s[s.len() - n..])
@@ -225,7 +225,12 @@ pub(super) fn code(c: &V) -> String {
 }
 pub(super) fn queue(cfg: &V, c: &V, msg: Option<Uuid>, writes: &mut Vec<ChatWrite>) {
     if cfg["enabled"] == true && matches!(val(c, "status"), "waiting" | "offline" | "human") {
-        writes.push(row(EVENTS,&json!({"id":uid(),"kind":"push","revision":cfg["revision"],"conversation":c["id"],"agent":c["assignee"],"message":msg,"created":now_ts(),"seq":c["seq"]})))
+        let event = json!({
+            "id":uid(), "kind":"push", "tenant":cfg["id"], "revision":cfg["revision"],
+            "conversation":c["id"], "agent":c["assignee"], "message":msg,
+            "created":now_ts(), "seq":c["seq"]
+        });
+        writes.push(row(EVENTS, &event));
     }
 }
 pub(super) async fn enqueue(

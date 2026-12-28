@@ -507,6 +507,7 @@ CREATE INDEX IF NOT EXISTS channel_cursor ON channel_events(tenant_id,(payload->
 CREATE INDEX IF NOT EXISTS channel_event_find ON channel_events USING gin(payload jsonb_path_ops);
 CREATE UNIQUE INDEX IF NOT EXISTS chat_seq ON chat_messages(tenant_id,(payload->>'conversation'),((payload->>'seq')::bigint));
 CREATE INDEX IF NOT EXISTS wecom_callback_code ON chat_conversations USING gin(payload jsonb_path_ops);
+CREATE INDEX IF NOT EXISTS wecom_event_find ON wecom_events USING gin(payload jsonb_path_ops);
 CREATE UNIQUE INDEX IF NOT EXISTS chat_retry ON chat_messages(tenant_id,(payload->>'visitor'),(payload->>'sender'),(payload->>'client_id'));
 CREATE UNIQUE INDEX IF NOT EXISTS chat_member ON chat_visitors(tenant_id,(payload->>'site'),(payload->>'member')) WHERE payload->>'member' IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS chat_open ON chat_conversations(tenant_id,(payload->>'visitor')) WHERE payload->>'status' <> 'closed';

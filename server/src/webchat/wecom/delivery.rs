@@ -176,10 +176,7 @@ async fn deliver(st: &AppState, t: Uuid, event: &V) -> Result<(), String> {
     );
     send(st, t, &cfg, &to, &text).await
 }
-async fn process(st: &AppState, t: Uuid) {
-    let Ok(mut events) = find(st, t, EVENTS, json!({"kind":"push"})).await else {
-        return;
-    };
+async fn process(st: &AppState, t: Uuid, mut events: Vec<V>) {
     events.sort_by_key(|e| (number(e, "created"), number(e, "seq")));
     let mut blocked = HashSet::new();
     for mut e in events.into_iter().take(100) {
@@ -212,9 +209,22 @@ async fn process(st: &AppState, t: Uuid) {
 pub(in crate::webchat) fn start(st: AppState) {
     tokio::spawn(async move {
         loop {
-            let tenants = list_typed::<Tenant>(&*st.store, "tenants", None).await;
-            stream::iter(tenants)
-                .for_each_concurrent(8, |tenant| process(&st, tenant.id))
+            // Only queued event references are read globally. Load credentials and
+            // visitor content in deliver() under the tenant and revision of each job.
+            let mut pending = HashMap::<Uuid, Vec<V>>::new();
+            if let Ok(events) = st
+                .store
+                .chat_find(EVENTS, None, json!({"kind":"push"}))
+                .await
+            {
+                for event in events {
+                    if let Ok(t) = id(&event, "tenant") {
+                        pending.entry(t).or_default().push(event);
+                    }
+                }
+            }
+            stream::iter(pending)
+                .for_each_concurrent(8, |(t, events)| process(&st, t, events))
                 .await;
             tokio::time::sleep(Duration::from_secs(1)).await;
         }

@@ -31,12 +31,16 @@ async function checkGuide(guest, css, id, secret) {
   assert.ok(snippet.includes(root + '/widget.js') && snippet.includes(id) && !snippet.includes(secret));
   await guest.getByText('复制 AI 接入指令', { exact: true }).click();
   const prompt = await clipboard();
-  assert.ok(prompt.includes(id) && prompt.includes(root + '/docs/webchat-ai.md') && !prompt.includes(secret));
+  assert.ok(
+    prompt.includes(id) && prompt.includes(root + '/docs/webchat-ai.md') && !prompt.includes(secret),
+  );
   await guest.locator('#site-id').fill('invalid-id');
   assert.ok(await guest.locator('#share').isDisabled());
   await guest.locator('#site-id').fill('');
   assert.ok((await guest.locator('pre').first().innerText()).includes('SITE_ID'));
-  await guest.addStyleTag({ content: css + "body,button{font-family:'Noto Sans SC',sans-serif!important}" });
+  await guest.addStyleTag({
+    content: css + "body,button{font-family:'Noto Sans SC',sans-serif!important}",
+  });
   await guest.evaluate(() => document.fonts.ready);
   await guest.locator('#status').waitFor({ state: 'hidden' });
   await guest.evaluate(() => {
@@ -193,7 +197,9 @@ async function checkGuide(guest, css, id, secret) {
     await admin.getByText('复制 AI 接入指令', { exact: true }).click();
     const memberPrompt = await admin.evaluate(() => navigator.clipboard.readText());
     assert.ok(
-      memberPrompt.includes('会员签名') && !memberPrompt.includes('默认匿名') && !memberPrompt.includes(signing_key),
+      memberPrompt.includes('会员签名') &&
+        !memberPrompt.includes('默认匿名') &&
+        !memberPrompt.includes(signing_key),
     );
     await admin.getByRole('button', { name: '复制当前签名密钥' }).click();
     await admin.getByText(/已复制当前密钥/).waitFor();
@@ -358,6 +364,36 @@ async function checkGuide(guest, css, id, secret) {
     });
     await admin.evaluate(() => document.fonts.ready);
     await storage.screenshot({ path: 's3c-settings.png' });
+    const reception = admin.getByRole('region', { name: '客服接待对接' });
+    await reception.getByText('配置接待').click();
+    assert.ok(await reception.getByRole('button', { name: /Signal APP/ }).isDisabled());
+    await reception.getByLabel('企业 ID（CorpID）').fill('wwDemoCompany');
+    await reception.getByLabel('AppID（AgentId）').fill('1000861');
+    await reception.getByLabel('AppSecret').fill('demoWecomSecret5678');
+    await reception.getByLabel('回调 Token').fill('CallbackTestToken');
+    await reception.getByLabel('EncodingAESKey').fill('a'.repeat(43));
+    await reception.getByLabel('成员 UserID 1').fill('support_01');
+    await reception.getByText('保存接待配置').click();
+    await reception.getByText('已停用', { exact: true }).waitFor();
+    assert.equal(await reception.getByLabel('AppSecret').inputValue(), '');
+    assert.equal(await reception.getByLabel('AppSecret').getAttribute('placeholder'), 'demo••••••5678');
+    assert.ok(
+      (await reception.getByLabel('接收消息服务器 URL').inputValue()).startsWith(
+        root + '/api/public/wecom/',
+      ),
+    );
+    await reception.getByLabel('启用企业微信接待').check();
+    await reception.getByText('保存接待配置').click();
+    await reception.getByText('企业微信已启用', { exact: true }).waitFor();
+    await reception.screenshot({ path: 'wecom-settings.png' });
+    await admin.setViewportSize({ width: 375, height: 810 });
+    assert.ok(await reception.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
+    await reception.screenshot({ path: 'wecom-mobile.png' });
+    await admin.setViewportSize({ width: 1280, height: 900 });
+    admin.once('dialog', (d) => d.accept());
+    await reception.getByText('清除配置').click();
+    await reception.getByText('未配置', { exact: true }).waitFor();
+    await reception.getByText('收起', { exact: true }).click();
     const audit = admin.getByRole('region', { name: '审计日志' });
     assert.equal(auditQueries, 0);
     await audit.getByText('清理设置', { exact: true }).click();
