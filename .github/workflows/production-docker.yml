@@ -251,11 +251,18 @@ jobs:
                 docker compose ps
                 # Earlier rollback images may not expose these endpoints.
                 if [ "$IMAGE_TAG" = "${{ env.APP_TAG_PREFIX }}-${{ github.sha }}" ]; then
-                  for route in dialogs s3c-settings audit-settings audit-logs; do
+                  for route in dialogs s3c-settings audit-settings audit-logs webchat/reception; do
                     code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080/api/$route")
                     echo "Anonymous GET /api/$route returned $code"
                     [ "$code" = 401 ] || exit 1
                   done
+                  # Verify the settings bundle and callback route without any tenant credentials.
+                  docker exec signal-inbox sh -c 'grep -Fq "/api/webchat/reception" /app/web/dist/assets/*.js'
+                  echo "WeCom reception settings bundle verified"
+                  code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
+                    'http://127.0.0.1:18080/api/public/wecom/00000000-0000-0000-0000-000000000000?timestamp=0&nonce=health&msg_signature=invalid&echostr=health')
+                  echo "Unconfigured WeCom callback returned $code"
+                  [ "$code" = 403 ] || exit 1
                   # Check real document content so a fallback to the login SPA fails the release check.
                   check_document() {
                     body=$(curl -fsS --max-time 5 "http://127.0.0.1:18080/$1")
