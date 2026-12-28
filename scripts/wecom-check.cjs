@@ -146,6 +146,18 @@ async function main() {
   assert.equal(await (await fetch(callback + '?' + q)).text(), 'echo-ok');
   q.set('msg_signature', 'invalid');
   assert.equal((await fetch(callback + '?' + q)).status, 403);
+  for (const [ts, echo] of [
+    ['1', echostr],
+    [timestamp, encode('echo-ok', 'another-company')],
+  ]) {
+    const invalid = new URLSearchParams({
+      timestamp: ts,
+      nonce,
+      echostr: echo,
+      msg_signature: sign(ts, nonce, echo),
+    });
+    assert.equal((await fetch(callback + '?' + invalid)).status, 403);
+  }
   await inbound('帮助', 'alex', ++seq, 403, 123);
   assert.equal(await inbound('列表', 'unbound'), '');
   await api(path + '/test', { agent: owner.user.id }, owner.token);
@@ -184,6 +196,9 @@ async function main() {
   assert.equal(history.messages.filter((m) => m.role === 'agent' && m.text === '你好 & 欢迎').length, 1);
   await save({ ...config, enabled: false });
   await inbound('帮助', 'sam', ++seq, 403);
+  await send('请求人工');
+  await wait(1250);
+  assert.equal(messages.length, 0);
   assert.equal(
     await (
       await fetch(

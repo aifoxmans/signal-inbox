@@ -1,5 +1,5 @@
 .wc-reception {
-  scroll-margin-top: 18px;
+  scroll-margin-top: 72px;
 }
 .wc-reception h3 {
   margin: 0;
@@ -22,6 +22,14 @@
 }
 .wc-reception #wc-url {
   min-width: 0;
+  flex: 1;
+  padding: 8px 10px;
+  border: 1px solid #d4dae4;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+  word-break: break-all;
+  user-select: all;
   background: #f8fafc;
 }
 .wc-reception .btn {
@@ -88,6 +96,7 @@
   background: #f5f8fc;
 }
 .wc-help code {
+  font: inherit;
   color: #1d4ed8;
   overflow-wrap: anywhere;
 }

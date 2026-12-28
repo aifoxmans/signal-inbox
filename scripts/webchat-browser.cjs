@@ -378,15 +378,18 @@ async function checkGuide(guest, css, id, secret) {
     assert.equal(await reception.getByLabel('AppSecret').inputValue(), '');
     assert.equal(await reception.getByLabel('AppSecret').getAttribute('placeholder'), 'demo••••••5678');
     assert.ok(
-      (await reception.getByLabel('接收消息服务器 URL').inputValue()).startsWith(
+      (await reception.locator('#wc-url').textContent()).startsWith(
         root + '/api/public/wecom/',
       ),
     );
     await reception.getByLabel('启用企业微信接待').check();
     await reception.getByText('保存接待配置').click();
     await reception.getByText('企业微信已启用', { exact: true }).waitFor();
+    await admin.waitForFunction(() => !document.querySelector('.toast'));
+    await admin.evaluate(() => window.scrollTo(0, 0));
     await reception.screenshot({ path: 'wecom-settings.png' });
     await admin.setViewportSize({ width: 375, height: 810 });
+    await admin.evaluate(() => window.scrollTo(0, 0));
     assert.ok(await reception.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
     await reception.screenshot({ path: 'wecom-mobile.png' });
     await admin.setViewportSize({ width: 1280, height: 900 });

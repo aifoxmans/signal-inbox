@@ -159,7 +159,7 @@ function Form({ initial }: { initial: Config }) {
             <div>
               <label htmlFor="wc-url">接收消息服务器 URL</label>
               <div className="row">
-                <input id="wc-url" readOnly value={url} onFocus={(e) => e.target.select()} />
+                <output id="wc-url">{url}</output>
                 <button className="btn" onClick={() => copyText(url)}>
                   复制地址
                 </button>
