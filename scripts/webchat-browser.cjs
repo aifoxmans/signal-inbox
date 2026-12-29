@@ -31,6 +31,23 @@ async function checkGuide(guest, css, id, secret) {
   assert.ok(snippet.includes(root + '/widget.js') && snippet.includes(id) && !snippet.includes(secret));
   await guest.getByText('复制 AI 接入指令', { exact: true }).click();
   const prompt = await clipboard();
+  assert.match(prompt, /先确认身份方式/);
+  const mode = guest.getByLabel('访客身份');
+  await mode.selectOption('member');
+  await guest.locator('#share').click();
+  const memberUrl = await clipboard();
+  assert.equal(memberUrl, root + '/docs/webchat/?site=' + id + '&identity=member');
+  await guest.goto(memberUrl);
+  assert.equal(await mode.inputValue(), 'member');
+  await guest.locator('#prompt').click();
+  const signed = await clipboard();
+  assert.ok(
+    signed.includes('已选择会员签名') && signed.includes('CHAT_SECRET') && !signed.includes(secret),
+  );
+  await mode.selectOption('anonymous');
+  await guest.locator('#prompt').click();
+  assert.match(await clipboard(), /已选择匿名接入/);
+  await mode.selectOption('ask');
   assert.ok(
     prompt.includes(id) && prompt.includes(root + '/docs/webchat-ai.md') && !prompt.includes(secret),
   );
@@ -193,6 +210,13 @@ async function checkGuide(guest, css, id, secret) {
     await admin.getByText('复制 AI 接入指令', { exact: true }).click();
     const prompt = await admin.evaluate(() => navigator.clipboard.readText());
     assert.ok(prompt.includes(id) && !prompt.includes(token) && !prompt.includes(signing_key));
+    await admin.getByLabel('AI 接入身份方式').selectOption('member');
+    assert.equal(
+      await admin.getByRole('link', { name: /公开接入文档/ }).getAttribute('href'),
+      docsUrl + '&identity=member',
+    );
+    await admin.getByText('复制 AI 接入指令', { exact: true }).click();
+    assert.match(await admin.evaluate(() => navigator.clipboard.readText()), /已选择会员签名/);
     await admin.getByRole('button', { name: '会员签名', exact: true }).click();
     await admin.getByText('复制 AI 接入指令', { exact: true }).click();
     const memberPrompt = await admin.evaluate(() => navigator.clipboard.readText());
@@ -377,11 +401,7 @@ async function checkGuide(guest, css, id, secret) {
     await reception.getByText('已停用', { exact: true }).waitFor();
     assert.equal(await reception.getByLabel('AppSecret').inputValue(), '');
     assert.equal(await reception.getByLabel('AppSecret').getAttribute('placeholder'), 'demo••••••5678');
-    assert.ok(
-      (await reception.locator('#wc-url').textContent()).startsWith(
-        root + '/api/public/wecom/',
-      ),
-    );
+    assert.ok((await reception.locator('#wc-url').textContent()).startsWith(root + '/api/public/wecom/'));
     await reception.getByLabel('启用企业微信接待').check();
     await reception.getByText('保存接待配置').click();
     await reception.getByText('企业微信已启用', { exact: true }).waitFor();

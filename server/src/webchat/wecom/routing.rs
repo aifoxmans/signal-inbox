@@ -36,6 +36,7 @@ pub(in crate::webchat) async fn release(
     if current["conversation"] == json!(key) {
         writes.push(focus(t, actor, &current, &V::Null));
     }
+    Ok(())
 }
 pub(super) fn recent(t: Uuid, cfg: &V, c: &V, actors: &[Uuid], ts: i64) -> Vec<ChatWrite> {
     actors

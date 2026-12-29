@@ -185,6 +185,13 @@ pub(super) async fn invoke(
             }
             continue;
         }
+        // Successful media/upload responses may omit errcode entirely.
+        if matches!(op, Request::Upload(..))
+            && v["errcode"].is_null()
+            && !val(&v, "media_id").is_empty()
+        {
+            return Ok((v, vec![]));
+        }
         check(&v)?;
         return Ok((v, vec![]));
     }

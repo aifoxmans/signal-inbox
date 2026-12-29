@@ -4,7 +4,7 @@ import { api, copyText, getToken, qs, showError, toast } from '../api';
 import { useRealtime, useFallbackPoll } from '../realtime';
 import { Badge, PageHead, Empty, Switch } from '../components/ui';
 import { Bubble, clientId, normalizeLogo, upload } from './shared';
-import { guideUrl, integrationPrompt } from './integration';
+import { guideUrl, integrationPrompt, type IdentityMode } from './integration';
 
 const base = '/api/webchat/';
 const query = (name: string) => new URLSearchParams(location.hash.split('?')[1]).get(name) || '';
@@ -77,6 +77,7 @@ function Copy({ value }: { value: string }) {
 export function Sites() {
   const { sites, select, key, reload, loadState } = useSites();
   const [site, set] = useState<any>(null),
+    [identity, setIdentity] = useState<IdentityMode>('ask'),
     [tab, tabTo] = useState(0),
     [qr, setQr] = useState(''),
     [secret, setSecret] = useState(''),
@@ -119,10 +120,22 @@ export function Sites() {
     }
   }
   const app = tab === 3 ? 'wechat' : 'alipay';
+  const mode = tab === 5 ? 'member' : tab === 2 ? 'anonymous' : identity;
   return (
     <>
       <PageHead title="站点管理" desc="每个站点拥有独立的访客、会话与知识库">
-        <a className="btn" href={guideUrl(site.id)} target="_blank" rel="noreferrer">
+        <select
+          style={{ width: 'auto' }}
+          aria-label="AI 接入身份方式"
+          value={mode}
+          disabled={tab === 2 || tab === 5}
+          onChange={(e) => setIdentity(e.target.value as IdentityMode)}
+        >
+          <option value="ask">身份方式 · 由 AI 询问</option>
+          <option value="member">会员签名</option>
+          <option value="anonymous">匿名接入</option>
+        </select>
+        <a className="btn" href={guideUrl(site.id, mode)} target="_blank" rel="noreferrer">
           公开接入文档 ↗
         </a>
         {site.id && (
@@ -134,6 +147,7 @@ export function Sites() {
                 integrationPrompt(
                   site.id,
                   ['', '网站悬浮窗', '独立 H5', '微信小程序', '支付宝小程序', '会员签名'][tab],
+                  mode,
                 ),
                 '已复制 AI 接入指令，不含密钥',
               )
@@ -298,6 +312,7 @@ export function Sites() {
           )}
           {tab === 2 && (
             <>
+              <p>独立链接仅用于匿名咨询。业务系统需要会员签名时，请使用网站挂件或原生小程序。</p>
               <Copy value={link(site.id)} />
               <a href={qr} download="support.png">
                 <img src={qr} alt="客服二维码" />
@@ -680,7 +695,9 @@ export function Desk() {
   return (
     <>
       <PageHead title="接待工作台" desc="AI 优先接待 · 全员协作">
-        <a className="btn sm" href="#/settings?reception=1">接待对接</a>
+        <a className="btn sm" href="#/settings?reception=1">
+          接待对接
+        </a>
         <Switch checked={online} onChange={available} />
         {online ? '接待在线' : '暂离'}
       </PageHead>

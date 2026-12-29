@@ -62,6 +62,15 @@
             placeholder="填入站点 ID，自动替换下方示例"
           />
           <div id="hint">只需公开 ID，请勿填写签名密钥。</div>
+          <div class="identity-choice">
+            <label for="identity-mode">访客身份</label>
+            <select id="identity-mode" aria-describedby="identity-hint">
+              <option value="ask">由 AI 在接入前询问</option>
+              <option value="member">会员签名 · 已有登录体系</option>
+              <option value="anonymous">匿名接入 · 无需登录</option>
+            </select>
+          </div>
+          <div id="identity-hint" aria-live="polite"></div>
           <div class="assist">
             <button type="button" id="prompt">复制 AI 接入指令</button>
             <a href="/docs/webchat-ai.md" download>下载 AI 说明 ↓</a>

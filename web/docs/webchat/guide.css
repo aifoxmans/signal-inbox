@@ -212,6 +212,29 @@ footer,
   color: var(--muted);
   margin-left: 4px;
 }
+.identity-choice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-weight: 600;
+  margin: 14px 0 4px;
+}
+.identity-choice select {
+  font: inherit;
+  font-weight: 400;
+  color: inherit;
+  background: white;
+  padding: 7px 10px;
+  border: 1px solid #adccc0;
+  border-radius: 6px;
+  min-width: 0;
+  flex: 1;
+}
+#identity-hint {
+  color: var(--muted);
+  font-size: 13px;
+}
 .settings button,
 #hint {
   font-size: 13px;

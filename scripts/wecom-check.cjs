@@ -16,6 +16,12 @@ const corp = 'wwTestCorp',
   token = 'FixtureTokenABC123',
   appSecret = 'UnitTestSecret1998';
 const messages = [];
+const png = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64',
+);
+let uploaded = 0,
+  downloaded = 0;
 let refresh = 0;
 const provider = createServer(async (req, res) => {
   const url = new URL(req.url, base);
@@ -25,13 +31,28 @@ const provider = createServer(async (req, res) => {
     assert.equal(url.searchParams.get('corpsecret'), appSecret);
     return send({ errcode: 0, access_token: 'test-' + ++refresh, expires_in: 7200 });
   }
-  assert.equal(url.pathname, '/cgi-bin/message/send');
   if (url.searchParams.get('access_token') === 'test-1') return send({ errcode: 42001 });
+  if (url.pathname === '/cgi-bin/media/upload') {
+    assert.equal(url.searchParams.get('type'), 'image');
+    assert.match(req.headers['content-type'], /multipart\/form-data/);
+    const parts = [];
+    for await (const chunk of req) parts.push(chunk);
+    const raw = Buffer.concat(parts);
+    assert.ok(raw.includes('name="media"') && raw.includes(png));
+    uploaded++;
+    return send({ type: 'image', media_id: 'uploaded-photo', created_at: Date.now() });
+  }
+  if (url.pathname === '/cgi-bin/media/get') {
+    assert.equal(url.searchParams.get('media_id'), 'staff-photo');
+    downloaded++;
+    return res.writeHead(200, { 'content-type': 'image/png' }).end(png);
+  }
+  assert.equal(url.pathname, '/cgi-bin/message/send');
   let raw = '';
   for await (const chunk of req) raw += chunk;
   const v = JSON.parse(raw);
   assert.equal(v.agentid, 1000111);
-  assert.ok(['text','markdown','image'].includes(v.msgtype));
+  assert.ok(['text', 'markdown', 'image'].includes(v.msgtype));
   messages.push(v);
   send({ errcode: 0 });
 });
@@ -79,7 +100,11 @@ async function inbound(text, who = 'alex', msg = ++seq, status = 200, agent = 10
       corp +
       ']]></ToUserName><FromUserName><![CDATA[' +
       who +
-      ']]></FromUserName><MsgType>text</MsgType><Content><![CDATA[' +
+      ']]></FromUserName>' +
+      (text === '[photo]'
+        ? '<MsgType>image</MsgType><MediaId>staff-photo</MediaId>'
+        : '<MsgType>text</MsgType>') +
+      '<Content><![CDATA[' +
       text +
       ']]></Content><MsgId>' +
       msg +
@@ -177,12 +202,46 @@ async function main() {
   assert.ok(first.markdown.content.startsWith('**咨询发货**'));
   const label = first.markdown.content.match(/#([a-f0-9]{8})/)[1];
   assert.ok((await inbound('列表')).includes(label));
+  assert.ok((await inbound('当前')).includes(label));
   assert.match(await inbound('回复 ' + label + ' hi'), /请先/);
   assert.match(await inbound('认领 ' + label), /已认领/);
   assert.match(await inbound('认领 ' + label, 'sam'), /其他客服/);
   await send('新消息');
   assert.equal((await pushed()).touser, 'alex');
   assert.match(await inbound('查看 ' + label), /新消息/);
+  assert.match(await inbound('现在就处理'), /已回复/);
+  assert.match(await inbound('回复 错误编号 内容'), /客服指令/);
+  assert.match(await inbound('进入 ' + label), /已进入/);
+  assert.match(await inbound('当前'), /当前固定/);
+  assert.match(await inbound('退出'), /已退出/);
+  assert.match(await inbound('不要发送'), /未发送/);
+  assert.match(await inbound('进入 ' + label), /已进入/);
+  const photoId = ++seq;
+  assert.match(await inbound('[photo]', 'alex', photoId), /正在发送图片/);
+  assert.match(await inbound('[photo]', 'alex', photoId), /已处理/);
+  assert.match((await pushed()).text.content, /图片已发送/);
+  assert.equal(downloaded, 1);
+  const photo = (await api('public/chat/messages', null, guest.token, 'GET')).messages.find(
+    (m) => m.role === 'agent' && m.file,
+  );
+  const access = await api('public/chat/files/' + photo.file + '/access', {}, guest.token);
+  assert.equal(access.mime, 'image/png');
+  const f = await api(
+    'public/chat/files',
+    { client_id: randomUUID(), size: png.length, content_type: 'image/png' },
+    guest.token,
+  );
+  const headers = Object.fromEntries(
+    Object.entries(f.upload.headers).map(([k, v]) => [k, Array.isArray(v) ? v.join(', ') : v]),
+  );
+  assert.ok((await fetch(f.upload.url, { method: 'PUT', headers, body: png })).ok);
+  await api('public/chat/files/' + f.id + '/complete', {}, guest.token);
+  await api('public/chat/messages', { client_id: randomUUID(), file: f.id }, guest.token);
+  assert.match((await pushed()).markdown.content, /访客发来一张图片/);
+  const native = await pushed();
+  assert.equal(native.image.media_id, 'uploaded-photo');
+  assert.equal(native.touser, 'alex');
+  assert.equal(uploaded, 1);
   const reply = '回复 ' + label + ' 你好 & 欢迎';
   const requestId = ++seq;
   assert.match(await inbound(reply, 'alex', requestId), /已回复/);
@@ -190,10 +249,37 @@ async function main() {
   assert.match(await inbound('转接 ' + label + ' sam'), /已转接/);
   assert.equal((await pushed()).touser, 'sam');
   assert.match(await inbound(reply), /其他客服/);
+  assert.match(await inbound('这条不能发给已转接会话'), /未发送/);
   assert.match(await inbound('结束 ' + label, 'sam'), /已结束/);
   const history = await api('public/chat/messages', null, guest.token, 'GET');
   assert.equal(history.status, 'closed');
   assert.equal(history.messages.filter((m) => m.role === 'agent' && m.text === '你好 & 欢迎').length, 1);
+  assert.deepEqual(
+    history.messages.filter((m) => m.role === 'agent' && m.text).map((m) => m.text),
+    ['现在就处理', '你好 & 欢迎'],
+  );
+  assert.equal(history.messages.filter((m) => m.role === 'agent' && m.file).length, 1);
+  const openGuest = async () => {
+    const g = await api('public/chat/session', { platform: 'h5', site: site.id });
+    await api('public/chat/messages', { client_id: randomUUID(), text: '人工咨询', human: true }, g.token);
+    const label = (await pushed()).markdown.content.match(/#([a-f0-9]{8})/)[1];
+    await wait(100);
+    return { ...g, label };
+  };
+  const one = await openGuest();
+  assert.match(await inbound('直接认领回复'), /已回复/);
+  assert.match(await inbound('认领 ' + one.label, 'sam'), /其他客服/);
+  const two = await openGuest();
+  assert.match(await inbound('不要串聊'), /多位访客/);
+  assert.match(await inbound('进入 ' + two.label), /已进入/);
+  assert.match(await inbound('只发给第二位'), /已回复/);
+  const texts = async (g) =>
+    (await api('public/chat/messages', null, g.token, 'GET')).messages
+      .filter((m) => m.role === 'agent')
+      .map((m) => m.text);
+  assert.deepEqual(await texts(one), ['直接认领回复']);
+  assert.deepEqual(await texts(two), ['只发给第二位']);
+  console.log('WeCom quick replies, session isolation, native images and signed S3C transfers OK');
   await save({ ...config, enabled: false });
   await inbound('帮助', 'sam', ++seq, 403);
   await send('请求人工');

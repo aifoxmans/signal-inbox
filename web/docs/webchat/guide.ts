@@ -1,4 +1,4 @@
-import { guideUrl, integrationPrompt, isSiteId } from '../../src/chat/integration';
+import { guideUrl, integrationPrompt, isSiteId, type IdentityMode } from '../../src/chat/integration';
 
 const site = document.querySelector<HTMLInputElement>('#site-id')!;
 const hint = document.querySelector('#hint')!;
@@ -6,6 +6,21 @@ const status = document.querySelector('#status')!;
 const button = (id: string) => document.querySelector<HTMLButtonElement>('#' + id)!;
 const initial = new URLSearchParams(location.search).get('site') ?? '';
 if (isSiteId(initial)) site.value = initial;
+const identity = document.querySelector<HTMLSelectElement>('#identity-mode')!;
+const inputMode = new URLSearchParams(location.search).get('identity');
+if (inputMode === 'member' || inputMode === 'anonymous') identity.value = inputMode;
+function mode(): IdentityMode {
+  return identity.value === 'member' || identity.value === 'anonymous' ? identity.value : 'ask';
+}
+function describeMode() {
+  document.querySelector('#identity-hint')!.textContent = {
+    ask: '业务系统已有登录用户时，建议选择会员签名。选择结果会写入分享链接和 AI 指令。',
+    member: '网站挂件和原生小程序通过业务后端签发凭据。请按下方「会员签名」章节接入，勿向 AI 提供密钥。',
+    anonymous: '适用于匿名网站挂件、独立 H5、二维码和小程序。无需配置业务签名接口。',
+  }[mode()];
+}
+identity.onchange = describeMode;
+describeMode();
 
 let timer: number;
 async function copy(text: string, label: string) {
@@ -62,8 +77,8 @@ function update() {
 site.oninput = update;
 update();
 button('prompt').onclick = () =>
-  copy(integrationPrompt(site.value.trim().toLowerCase()), '已复制 AI 接入指令');
-button('share').onclick = () => copy(guideUrl(site.value.trim().toLowerCase()), '已复制文档链接');
+  copy(integrationPrompt(site.value.trim().toLowerCase(), undefined, mode()), '已复制 AI 接入指令');
+button('share').onclick = () => copy(guideUrl(site.value.trim().toLowerCase(), mode()), '已复制文档链接');
 
 const sections = Array.from(document.querySelectorAll('article h2'));
 const links = Array.from(document.querySelectorAll('nav a'));
