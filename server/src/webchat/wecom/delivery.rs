@@ -49,6 +49,11 @@ fn check(v: &V) -> Result<(), String> {
     }
     Ok(())
 }
+pub(super) enum Request<'a> {
+    Message(&'a str, V),
+    Upload(&'a [u8], &'a str),
+    Download(&'a str),
+}
 pub(super) async fn send(
     st: &AppState,
     t: Uuid,
@@ -56,6 +61,22 @@ pub(super) async fn send(
     to: &str,
     text: &str,
 ) -> Result<(), String> {
+    invoke(
+        st,
+        t,
+        cfg,
+        Request::Message(to, json!({"msgtype":"text","text":{"content":text}})),
+    )
+    .await
+    .map(|_| ())
+}
+
+pub(super) async fn invoke(
+    st: &AppState,
+    t: Uuid,
+    cfg: &V,
+    op: Request<'_>,
+) -> Result<(V, Vec<u8>), String> {
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
     let client = HTTP.get_or_init(|| {
         reqwest::Client::builder()
@@ -101,14 +122,62 @@ pub(super) async fn send(
         if saved(st, t).await.map_err(|_| "读取配置失败")?["revision"] != cfg["revision"] {
             return Err("配置已变更，请重新测试".into());
         }
-        let data = json!({"touser":to,"agentid":agent,"msgtype":"text","text":{"content":text},"enable_duplicate_check":1,"duplicate_check_interval":60});
-        let v = request(
-            client
-                .post(format!("{base}/cgi-bin/message/send"))
-                .query(&[("access_token", &token)])
-                .json(&data),
-        )
-        .await?;
+
+        let v = match &op {
+            Request::Message(to, body) => {
+                let mut data = body.clone();
+                data["agentid"] = json!(agent);
+                data["touser"] = json!(to);
+                data["enable_duplicate_check"] = json!(1);
+                data["duplicate_check_interval"] = json!(60);
+                request(
+                    client
+                        .post(format!("{base}/cgi-bin/message/send"))
+                        .query(&[("access_token", &token)])
+                        .json(&data),
+                )
+                .await?
+            }
+            Request::Upload(bytes, mime) => {
+                let name = if *mime == "image/png" {
+                    "image.png"
+                } else {
+                    "image.jpg"
+                };
+                let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+                    .file_name(name)
+                    .mime_str(mime)
+                    .map_err(|_| "图片类型错误")?;
+                request(
+                    client
+                        .post(format!("{base}/cgi-bin/media/upload"))
+                        .query(&[("access_token", token.as_str()), ("type", "image")])
+                        .multipart(reqwest::multipart::Form::new().part("media", part)),
+                )
+                .await?
+            }
+            Request::Download(id) => {
+                let mut res = client
+                    .get(format!("{base}/cgi-bin/media/get"))
+                    .query(&[("access_token", token.as_str()), ("media_id", *id)])
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                    .map_err(|_| "下载企业微信图片失败")?;
+                let mut bytes = vec![];
+                while let Some(chunk) = res.chunk().await.map_err(|_| "读取企业微信图片失败")?
+                {
+                    if bytes.len() + chunk.len() > 10 * 1024 * 1024 {
+                        return Err("企业微信图片超出 10 MiB".into());
+                    }
+                    bytes.extend_from_slice(&chunk)
+                }
+                if bytes.first() != Some(&b'{') {
+                    return Ok((V::Null, bytes));
+                }
+                serde_json::from_slice(&bytes).map_err(|_| "图片素材不可用")?
+            }
+        };
         if attempt == 0 && matches!(number(&v, "errcode"), 40014 | 42001) {
             let mut current = access.lock().await;
             if current.0 == token {
@@ -116,7 +185,8 @@ pub(super) async fn send(
             }
             continue;
         }
-        return check(&v);
+        check(&v)?;
+        return Ok((v, vec![]));
     }
     Err("请检查企业微信应用凭据".into())
 }
@@ -146,35 +216,126 @@ async fn deliver(st: &AppState, t: Uuid, event: &V) -> Result<(), String> {
         return Ok(());
     }
     let users = agents(st, t).await;
-    let to = bindings(&cfg)
-        .filter(|b| {
-            (c["assignee"].is_null() || b["agent"] == c["assignee"])
-                && users.iter().any(|u| u["id"] == b["agent"])
-        })
-        .map(|b| val(b, "userid"))
-        .collect::<Vec<_>>()
-        .join("|");
-    if to.is_empty() {
+
+    let mut targets = vec![];
+    let mut actors = vec![];
+    for b in bindings(&cfg) {
+        if (c["assignee"].is_null() || b["agent"] == c["assignee"])
+            && users.iter().any(|u| u["id"] == b["agent"])
+        {
+            targets.push(val(b, "userid"));
+            actors.push(id(b, "agent").map_err(|_| "成员配置异常")?);
+        }
+    }
+    if targets.is_empty() {
         return Ok(());
     }
+    let to = targets.join("|");
     let label = code(&c);
-    let title = val(&site, "name").chars().take(30).collect::<String>();
-    let body = if let Ok(mid) = id(event, "message") {
-        let msg = load(st, t, M, mid).await.map_err(|_| "消息已不可用")?;
-        super::callback::preview(&msg, 420)
-    } else {
-        "会话已转接给你，发送「查看 ".to_owned() + &label + "」查阅记录"
+    let title = clean(val(&site, "name"), 30);
+    let Ok(mid) = id(event, "message") else {
+        return send(
+            st,
+            t,
+            &cfg,
+            &to,
+            &format!("【{title}】会话 #{label} 已转接给你。\n查看 {label}　·　进入 {label}"),
+        )
+        .await;
     };
-    let hint = if c["assignee"].is_null() {
-        format!("认领 {label}")
+    let msg = load(st, t, M, mid).await.map_err(|_| "消息已不可用")?;
+    if msg["conversation"] != c["id"] || msg["role"] != "visitor" {
+        return Ok(());
+    }
+    let pic = !msg["file"].is_null();
+    let body = clean(val(&msg, "text"), 420);
+    let words = if body.is_empty() {
+        "📷 访客发来一张图片"
     } else {
-        format!("回复 {label} 内容")
+        &body
     };
-    let text = format!(
-        "【{title}】#{label} · {}\n访客：{body}\n——\n{hint}",
-        number(event, "seq")
-    );
-    send(st, t, &cfg, &to, &text).await
+    let heading = if c["assignee"].is_null() {
+        "待接待"
+    } else {
+        "接待中"
+    };
+    let hint = format!("进入 {label}　·　当前");
+    let content=format!("**{words}**\n\n> <font color=\"comment\">{title} · #{label} · {heading} · 第 {} 条</font>\n> {hint}",number(event,"seq"));
+    if invoke(
+        st,
+        t,
+        &cfg,
+        Request::Message(
+            &to,
+            json!({"msgtype":"markdown","markdown":{"content":content}}),
+        ),
+    )
+    .await
+    .is_err()
+    {
+        send(
+            st,
+            t,
+            &cfg,
+            &to,
+            &format!(
+                "「{words}」\n\n{title} · #{label} · {heading} · 第 {} 条\n{hint}",
+                number(event, "seq")
+            ),
+        )
+        .await?;
+    }
+    commit(
+        st,
+        t,
+        routing::recent(t, &cfg, &c, &actors, number(&msg, "ts_ms")),
+        None,
+    )
+    .await
+    .map_err(|_| "无法保存快捷回复目标")?;
+    if pic {
+        if let Err(reason) = media::forward(st, t, &cfg, &to, &c, &msg).await {
+            let _ = send(
+                st,
+                t,
+                &cfg,
+                &to,
+                &format!("#{label} 图片无法展示，请在网页工作台查看。"),
+            )
+            .await;
+            st.chat
+                .wecom
+                .status
+                .lock()
+                .unwrap()
+                .insert(t, json!({"error":reason,"at":now_ts()}));
+        }
+    }
+    Ok(())
+}
+// Keep visitor-controlled markup out of the assistant's controls.
+fn clean(text: &str, n: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .take(n)
+        .map(|ch| match ch {
+            '<' => '＜',
+            '>' => '＞',
+            '*' => '＊',
+            '[' => '［',
+            ']' => '］',
+            '`' => '｀',
+            '#' => '＃',
+            '\\' => '＼',
+            '@' => '＠',
+            c if c.is_control() => ' ',
+            _ => ch,
+        })
+        .collect();
+    if text.chars().count() > n {
+        out.push('…')
+    }
+    out
 }
 async fn process(st: &AppState, t: Uuid, mut events: Vec<V>) {
     events.sort_by_key(|e| (number(e, "created"), number(e, "seq")));
@@ -207,6 +368,7 @@ async fn process(st: &AppState, t: Uuid, mut events: Vec<V>) {
     }
 }
 pub(in crate::webchat) fn start(st: AppState) {
+    media::start(st.clone());
     tokio::spawn(async move {
         loop {
             // Only queued event references are read globally. Load credentials and

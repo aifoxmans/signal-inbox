@@ -31,7 +31,7 @@ const provider = createServer(async (req, res) => {
   for await (const chunk of req) raw += chunk;
   const v = JSON.parse(raw);
   assert.equal(v.agentid, 1000111);
-  assert.equal(v.msgtype, 'text');
+  assert.ok(['text','markdown','image'].includes(v.msgtype));
   messages.push(v);
   send({ errcode: 0 });
 });
@@ -174,8 +174,8 @@ async function main() {
   await send('咨询发货');
   const first = await pushed();
   assert.equal(first.touser, 'alex|sam');
-  assert.ok(first.text.content.includes('咨询发货'));
-  const label = first.text.content.match(/#([a-f0-9]{8})/)[1];
+  assert.ok(first.markdown.content.startsWith('**咨询发货**'));
+  const label = first.markdown.content.match(/#([a-f0-9]{8})/)[1];
   assert.ok((await inbound('列表')).includes(label));
   assert.match(await inbound('回复 ' + label + ' hi'), /请先/);
   assert.match(await inbound('认领 ' + label), /已认领/);

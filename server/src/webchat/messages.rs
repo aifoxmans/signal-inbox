@@ -265,7 +265,23 @@ pub(super) async fn action(State(st): State<AppState>, Auth(a): Auth, Json(v): J
     let _lock = st.chat.write.lock().await;
     action_locked(&st, t, a.sub, key, op, &v, vec![]).await
 }
-pub(super) async fn action_locked(st: &AppState, t: Uuid, actor: Uuid, key: Uuid, op: &str, v: &V, mut extra: Vec<ChatWrite>) -> Reply {
+pub(super) fn assign(c: &mut V, actor: Uuid) {
+    c["status"] = json!("human");
+    c["assigned_at"] = json!(chrono::Utc::now()
+        .timestamp_millis()
+        .max(number(c, "assigned_at") + 1));
+    c["assignee"] = json!(actor);
+    c["handoff"] = json!(true);
+}
+pub(super) async fn action_locked(
+    st: &AppState,
+    t: Uuid,
+    actor: Uuid,
+    key: Uuid,
+    op: &str,
+    v: &V,
+    mut extra: Vec<ChatWrite>,
+) -> Reply {
     let mut c = load(&st, t, C, key).await?;
     let mine = c["assignee"] == json!(actor);
     let free = c["assignee"].is_null();
@@ -286,12 +302,7 @@ pub(super) async fn action_locked(st: &AppState, t: Uuid, actor: Uuid, key: Uuid
             c["agent_read"] = c["seq"].clone();
         }
         _ if c["status"] == "closed" => return Err(conflict("CLOSED", "会话已结束")),
-        "claim" if free => {
-            c["status"] = json!("human");
-            c["assigned_at"] = json!(chrono::Utc::now().timestamp_millis());
-            c["assignee"] = json!(actor);
-            c["handoff"] = json!(true)
-        }
+        "claim" if free => assign(&mut c, actor),
         "transfer" if mine => {
             let target = id(&v, "agent")?;
             let u: User = get_typed(&*st.store, "users", target)
@@ -300,8 +311,7 @@ pub(super) async fn action_locked(st: &AppState, t: Uuid, actor: Uuid, key: Uuid
             if u.tenant_id != t {
                 return Err(not_found("agent"));
             }
-            c["assigned_at"] = json!(chrono::Utc::now().timestamp_millis());
-            c["assignee"] = json!(target);
+            assign(&mut c, target);
             wecom::enqueue(st, t, &c, None, &mut extra).await?;
         }
         "close" if mine || free => {
@@ -309,6 +319,9 @@ pub(super) async fn action_locked(st: &AppState, t: Uuid, actor: Uuid, key: Uuid
             c["closed"] = json!(chrono::Utc::now().timestamp_millis())
         }
         _ => return Err(conflict("ASSIGNED", "会话已被认领或操作无效")),
+    }
+    if mine && matches!(op, "transfer" | "close") {
+        wecom::release(st, t, actor, key, &mut extra).await?;
     }
     update(&st, t, c.clone(), extra).await?;
     if op != "read" {

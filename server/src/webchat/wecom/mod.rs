@@ -3,7 +3,10 @@ use super::*;
 use std::collections::HashSet;
 mod callback;
 mod delivery;
+mod media;
+mod routing;
 pub(super) use delivery::{start, Runtime};
+pub(super) use routing::release;
 const CONFIG: &str = "wecom_settings";
 const EVENTS: &str = "wecom_events";
 const FIELDS: [&str; 4] = ["app_id", "app_secret", "token", "aes_key"];
@@ -250,7 +253,7 @@ pub(super) async fn cleanup(
     remove: &mut Vec<ChatWrite>,
 ) -> ApiResult<()> {
     for e in find(st, t, EVENTS, json!({})).await? {
-        if all || number(&e, "created") < now_ts() - 3600 {
+        if all || e["kind"] != "focus" && number(&e, "created") < now_ts() - 3600 {
             remove.push((EVENTS, rid(&e), None))
         }
     }

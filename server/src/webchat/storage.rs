@@ -314,7 +314,11 @@ pub(super) async fn access(
     if a["state"] != "committed" {
         return Err(not_found("file"));
     }
-    let r = Control::for_file(&st, t, &a)
+    let ticket = read_ticket(&st, t, &a).await?;
+    Ok(output(json!({"request":ticket,"mime":a["mime"]})))
+}
+async fn read_ticket(st: &AppState, t: Uuid, a: &V) -> ApiResult<V> {
+    let r = Control::for_file(st, t, a)
         .await?
         .call(
             Method::POST,
@@ -326,9 +330,77 @@ pub(super) async fn access(
     if r["bucket"] != a["bucket"] || r["key"] != a["key"] || r["size_bytes"] != a["size"] {
         return Err(invalid());
     }
-    Ok(output(
-        json!({"request":signed(&r["request"],"GET")?,"mime":a["mime"]}),
-    ))
+    signed(&r["request"], "GET")
+}
+
+fn signed_headers(
+    mut req: reqwest::RequestBuilder,
+    ticket: &V,
+) -> ApiResult<reqwest::RequestBuilder> {
+    for (name, values) in ticket["headers"].as_object().ok_or_else(invalid)? {
+        if let Some(arr) = values.as_array() {
+            for value in arr {
+                req = req.header(name, value.as_str().ok_or_else(invalid)?);
+            }
+        } else {
+            req = req.header(name, values.as_str().ok_or_else(invalid)?);
+        }
+    }
+    Ok(req)
+}
+
+pub(super) async fn image_bytes(st: &AppState, t: Uuid, msg: &V) -> ApiResult<Vec<u8>> {
+    let file = id(msg, "file")?;
+    let a = load(st, t, A, file).await?;
+    if msg["role"] != "visitor" || a["visitor"] != msg["visitor"] || a["used"] != true {
+        return Err(not_found("image"));
+    }
+    if a["storage"] != "s3c" {
+        let path = file_path(t, file);
+        if tokio::fs::metadata(&path)
+            .await
+            .map_err(|_| unavailable())?
+            .len()
+            > MAX_BYTES as u64
+        {
+            return Err(invalid());
+        }
+        return tokio::fs::read(path).await.map_err(|_| unavailable());
+    }
+    let size = number(&a, "size");
+    if a["state"] != "committed" || !(24..=MAX_BYTES).contains(&size) {
+        return Err(invalid());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| unavailable())?;
+    for attempt in 0..2 {
+        let ticket = read_ticket(st, t, &a).await?;
+        let mut response = signed_headers(client.get(val(&ticket, "url")), &ticket)?
+            .send()
+            .await
+            .map_err(|_| unavailable())?;
+        if attempt == 0 && matches!(response.status().as_u16(), 401 | 403) {
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(unavailable());
+        }
+        let mut buf = Vec::with_capacity(size as usize);
+        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+            if buf.len() + chunk.len() > size as usize {
+                return Err(invalid());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if buf.len() != size as usize {
+            return Err(invalid());
+        }
+        return Ok(buf);
+    }
+    Err(unavailable())
 }
 pub(super) async fn abort(
     State(st): State<AppState>,
@@ -410,19 +482,60 @@ pub(super) async fn archive(
     data: Vec<u8>,
     mime: &str,
 ) -> ApiResult<V> {
+    archive_media(st, t, message, data, mime, None).await
+}
+pub(super) async fn archive_media(
+    st: &AppState,
+    t: Uuid,
+    message: Uuid,
+    data: Vec<u8>,
+    mime: &str,
+    agent: Option<(Uuid, Uuid)>,
+) -> ApiResult<V> {
+    if !(24..=MAX_BYTES as usize).contains(&data.len()) {
+        return Err(invalid());
+    }
     let ctrl = Control::config(st, t).await?;
-    let id = uid();
+    let folder = if agent.is_some() { "wecom" } else { "channels" };
+    let id = if agent.is_some() { message } else { uid() };
     let ext = match mime {
         "image/png" => "png",
         "image/webp" => "webp",
         _ => "jpg",
     };
     let mut a = json!({"id":id,"storage":"s3c","tenant_storage":ctrl.tenant,"provider":sha256_hex(ctrl.base.as_bytes()),"bucket":ctrl.bucket,"idempotency":message,
- "key":format!("{}/{t}/channels/{message}.{ext}",ctrl.prefix),"mime":mime,
+ "key":format!("{}/{t}/{folder}/{message}.{ext}",ctrl.prefix),"mime":mime,
  "size":data.len(),"created":now_ts(),"state":"pending"});
     {
         let _guard = st.chat.write.lock().await;
-        load(st, t, "channel_events", message).await?;
+        if let Some((owner, visitor)) = agent {
+            let job = load(st, t, "wecom_events", message).await?;
+            if job["kind"] != "photo"
+                || job["actor"] != json!(owner)
+                || job["visitor"] != json!(visitor)
+            {
+                return Err(invalid());
+            }
+            a["owner"] = json!(owner);
+            a["visitor"] = json!(visitor);
+            if let Some(prev) = find(st, t, A, json!({"id":id})).await?.pop() {
+                if prev["owner"] != a["owner"]
+                    || prev["visitor"] != a["visitor"]
+                    || prev["key"] != a["key"]
+                    || prev["size"] != a["size"]
+                    || prev["used"] == true
+                    || prev["state"] == "deleting"
+                {
+                    return Err(invalid());
+                }
+                if prev["state"] == "committed" {
+                    return Ok(prev);
+                }
+                a = prev;
+            }
+        } else {
+            load(st, t, "channel_events", message).await?;
+        }
         commit(st, t, vec![row(A, &a)], None).await?;
     }
     let issued = issue(&ctrl, &a).await?;
@@ -438,16 +551,7 @@ pub(super) async fn archive(
         .timeout(Duration::from_secs(25))
         .build()
         .map_err(|_| unavailable())?;
-    let mut put = client.put(val(&ticket, "url"));
-    for (name, values) in ticket["headers"].as_object().ok_or_else(invalid)? {
-        if let Some(arr) = values.as_array() {
-            for value in arr {
-                put = put.header(name, value.as_str().ok_or_else(invalid)?);
-            }
-        } else {
-            put = put.header(name, values.as_str().ok_or_else(invalid)?);
-        }
-    }
+    let put = signed_headers(client.put(val(&ticket, "url")), &ticket)?;
     let sent = put
         .body(data)
         .send()

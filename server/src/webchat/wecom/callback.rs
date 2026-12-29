@@ -33,6 +33,8 @@ struct Incoming {
     msg_id: String,
     #[serde(default)]
     content: String,
+    #[serde(default)]
+    media_id: String,
     #[serde(rename = "AgentID")]
     agent_id: String,
 }
@@ -166,8 +168,8 @@ pub(super) async fn receive(
     if u.tenant_id != t {
         return Err(DENY);
     }
-    let result = if m.msg_type != "text" {
-        "请发送文字指令。图片请在网页工作台处理。".into()
+    let result = if !matches!(m.msg_type.as_str(), "text" | "image") {
+        "请发送文字或图片。发送「帮助」查看接待指令。".into()
     } else {
         match command(&st, t, &cfg, actor, &m).await {
             Ok(s) => s,
@@ -191,14 +193,14 @@ pub(super) async fn receive(
         .into_response())
 }
 
-const HELP:&str="客服指令\n列表　查看待接待和我的会话\n认领 编号\n查看 编号\n回复 编号 内容\n转接 编号 成员UserID\n结束 编号\n示例：回复 12ab34cd 您好，请问有什么可以帮您？";
+const HELP:&str="客服指令\n5 分钟内仅一位访客发消息时，直接发文字或图片即可回复并认领。\n进入 编号　固定接待，直至退出、转接或结束\n当前　查看回复对象\n退出　解除固定，保留认领\n列表　待接待和我的会话\n认领 编号\n查看 编号\n回复 编号 内容\n转接 编号 成员UserID\n结束 编号";
 pub(super) fn preview(m: &V, n: usize) -> String {
     let mut text = val(m, "text").replace(['<', '>'], " ").replace('\r', "");
     if text.chars().count() > n {
         text = text.chars().take(n).collect::<String>() + "…"
     }
     if !m["file"].is_null() {
-        text.push_str(" [图片，请在工作台查看]")
+        text.push_str(" [图片]")
     }
     text
 }
@@ -209,12 +211,54 @@ fn split(s: &str) -> (&str, &str) {
         .unwrap_or((s, ""))
 }
 async fn command(st: &AppState, t: Uuid, cfg: &V, actor: Uuid, m: &Incoming) -> ApiResult<String> {
+    let fingerprint =
+        sha256_hex(format!("{t}:{}:{}:{}", m.agent_id, m.from_user_name, m.msg_id).as_bytes());
+    let receipt = Uuid::parse_str(&fingerprint[..32]).unwrap();
+    if !find(st, t, EVENTS, json!({"id":receipt})).await?.is_empty() {
+        return Ok("该指令已处理，无需重发。".into());
+    }
+
+    let done = json!({"id":receipt,"kind":"done","created":now_ts()});
+    let mut extra = vec![row(EVENTS, &done)];
     let (op, tail) = split(&m.content);
     let (raw, body) = split(tail);
     let label = raw.trim_start_matches('#').to_ascii_lowercase();
-    let mine = |c: &V| c["assignee"] == json!(actor) && c["status"] == "human";
-    let pending =
-        |c: &V| matches!(val(c, "status"), "waiting" | "offline") && c["assignee"].is_null();
+    let mine = |c: &V| routing::mine(c, actor);
+    let pending = routing::pending;
+    if m.msg_type == "image" || !is_command(op) {
+        let mut c = match routing::resolve(st, t, cfg, actor).await? {
+            routing::Target::Fixed(c) | routing::Target::Quick(c) => c,
+            routing::Target::None(reason) => {
+                commit(st, t, extra, None).await?;
+                return Ok(format!("未发送。{reason}"));
+            }
+        };
+        let claim = pending(&c);
+        if claim {
+            assign(&mut c, actor)
+        }
+        let label = code(&c);
+        if m.msg_type == "image" {
+            if m.media_id.is_empty() || m.media_id.len() > 1024 {
+                return Ok("图片凭证无效，请重新发送。".into());
+            }
+            st.chat.limit(format!("wecom-photo-{actor}"), 12)?;
+            let job = json!({"id":receipt,"kind":"photo","actor":actor,"tenant":t,"revision":cfg["revision"],
+           "conversation":c["id"],"visitor":c["visitor"],"assigned_at":c["assigned_at"],"seq":c["seq"],
+           "media":proxy::encrypt_password(&st.config.jwt_secret,&m.media_id),"created":now_ts()});
+            update(st, t, c, vec![row(EVENTS, &job)]).await?;
+            return Ok(format!("正在发送图片至 #{label}。"));
+        }
+        return text_reply(st, t, actor, c, &m.content, &fingerprint, extra).await;
+    }
+    if op == "当前" {
+        return Ok(routing::resolve(st, t, cfg, actor).await?.describe());
+    }
+    if op == "退出" {
+        extra.push(routing::focus(t, actor, cfg, &V::Null));
+        commit(st, t, extra, None).await?;
+        return Ok("已退出固定会话，保留认领。收到新的访客消息后可快捷回复。".into());
+    }
     if op == "列表" {
         let mut rows = find(st, t, C, json!({"status":"waiting"})).await?;
         rows.extend(find(st, t, C, json!({"status":"offline"})).await?);
@@ -236,7 +280,7 @@ async fn command(st: &AppState, t: Uuid, cfg: &V, actor: Uuid, m: &Incoming) -> 
         }
         return Ok(answer);
     }
-    if !matches!(op, "认领" | "查看" | "回复" | "结束" | "转接")
+    if !matches!(op, "进入" | "认领" | "查看" | "回复" | "结束" | "转接")
         || label.len() != 8
         || !label.bytes().all(|b| b.is_ascii_hexdigit())
         || (!matches!(op, "回复" | "转接") && !body.is_empty())
@@ -257,12 +301,6 @@ async fn command(st: &AppState, t: Uuid, cfg: &V, actor: Uuid, m: &Incoming) -> 
     }
     let c = rows.pop().unwrap();
     let key = rid(&c);
-    let fingerprint =
-        sha256_hex(format!("{t}:{}:{}:{}", m.agent_id, m.from_user_name, m.msg_id).as_bytes());
-    let receipt = Uuid::parse_str(&fingerprint[..32]).unwrap();
-    if !find(st, t, EVENTS, json!({"id":receipt})).await?.is_empty() {
-        return Ok("该指令已处理，无需重发。".into());
-    }
     if c["status"] == "closed" {
         return Ok("会话已结束。".into());
     }
@@ -286,56 +324,37 @@ async fn command(st: &AppState, t: Uuid, cfg: &V, actor: Uuid, m: &Incoming) -> 
         }
         return Ok(out);
     }
+
+    if op == "进入" {
+        let mut c = c;
+        if pending(&c) {
+            assign(&mut c, actor)
+        }
+        extra.push(routing::focus(t, actor, cfg, &c));
+        update(st, t, c, extra).await?;
+        pipeline::audit(
+            st,
+            t,
+            Some(actor),
+            "wecom.enter",
+            json!({"conversation":key}),
+        )
+        .await;
+        return Ok(format!(
+            "已进入 #{label}，文字和图片将直接发给这位访客。发送「退出」解除固定。"
+        ));
+    }
     if op != "认领" && !mine(&c) {
         return Ok(format!("请先发送「认领 {label}」。"));
     }
-    let extra = vec![row(
-        EVENTS,
-        &json!({"id":receipt,"kind":"done","created":now_ts()}),
-    )];
     let mut args = json!({});
     let (action, answer) = match op {
         "认领" if mine(&c) => return Ok(format!("你已认领 #{label}。")),
         "认领" => (
             "claim",
-            format!("已认领 #{label}，发送「回复 {label} 内容」。"),
+            format!("已认领 #{label}，发送「进入 {label}」可固定接待。"),
         ),
-        "回复" => {
-            let client = format!("wecom-{fingerprint}");
-            if !find(
-                st,
-                t,
-                M,
-                json!({"conversation":key,"sender":actor,"client_id":client}),
-            )
-            .await?
-            .is_empty()
-            {
-                return Ok("该消息已发送。".into());
-            }
-            if body.is_empty() {
-                return Ok("请填写回复内容。".into());
-            }
-            let _ = append(
-                st,
-                t,
-                c,
-                &actor.to_string(),
-                "agent",
-                &json!({"text":body,"client_id":client}),
-                extra,
-            )
-            .await?;
-            pipeline::audit(
-                st,
-                t,
-                Some(actor),
-                "wecom.reply",
-                json!({"conversation":key}),
-            )
-            .await;
-            return Ok(format!("已回复 #{label}。"));
-        }
+        "回复" => return text_reply(st, t, actor, c, body, &fingerprint, extra).await,
         "转接" => {
             let Some(target) =
                 bindings(cfg).find(|b| b["userid"] == body && b["agent"] != json!(actor))
@@ -350,4 +369,54 @@ async fn command(st: &AppState, t: Uuid, cfg: &V, actor: Uuid, m: &Incoming) -> 
     };
     let _ = action_locked(st, t, actor, key, action, &args, extra).await?;
     Ok(answer)
+}
+fn is_command(op: &str) -> bool {
+    matches!(
+        op,
+        "帮助" | "列表" | "当前" | "进入" | "退出" | "认领" | "查看" | "回复" | "转接" | "结束"
+    ) || op.starts_with(['/', '#', '!', '！'])
+        || op.is_empty()
+        || ["进入", "认领", "查看", "回复", "转接", "结束"]
+            .iter()
+            .any(|cmd| {
+                op.strip_prefix(*cmd).is_some_and(|s| {
+                    s.starts_with(['#', ':', '：'])
+                        || s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            })
+}
+async fn text_reply(
+    st: &AppState,
+    t: Uuid,
+    actor: Uuid,
+    c: V,
+    body: &str,
+    fingerprint: &str,
+    extra: Vec<ChatWrite>,
+) -> ApiResult<String> {
+    if body.trim().is_empty() {
+        return Ok("请填写回复内容。".into());
+    }
+    let label = code(&c);
+    let key = rid(&c);
+    let client = format!("wecom-{fingerprint}");
+    let _ = append(
+        st,
+        t,
+        c,
+        &actor.to_string(),
+        "agent",
+        &json!({"text":body,"client_id":client}),
+        extra,
+    )
+    .await?;
+    pipeline::audit(
+        st,
+        t,
+        Some(actor),
+        "wecom.reply",
+        json!({"conversation":key}),
+    )
+    .await;
+    Ok(format!("已回复 #{label}。"))
 }
