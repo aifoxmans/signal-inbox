@@ -23,6 +23,7 @@ const png = Buffer.from(
 let uploaded = 0,
   downloaded = 0;
 let refresh = 0;
+let holdMedia, releaseMedia;
 const provider = createServer(async (req, res) => {
   const url = new URL(req.url, base);
   const send = (data) => res.end(JSON.stringify(data));
@@ -45,6 +46,7 @@ const provider = createServer(async (req, res) => {
   if (url.pathname === '/cgi-bin/media/get') {
     assert.equal(url.searchParams.get('media_id'), 'staff-photo');
     downloaded++;
+    if (holdMedia) await holdMedia;
     return res.writeHead(200, { 'content-type': 'image/png' }).end(png);
   }
   assert.equal(url.pathname, '/cgi-bin/message/send');
@@ -278,6 +280,21 @@ async function main() {
       .filter((m) => m.role === 'agent')
       .map((m) => m.text);
   assert.deepEqual(await texts(one), ['直接认领回复']);
+  assert.deepEqual(await texts(two), ['只发给第二位']);
+  holdMedia = new Promise((resolve) => {
+    releaseMedia = resolve;
+  });
+  try {
+    assert.match(await inbound('[photo]'), /正在发送图片/);
+    for (let i = 0; i < 100 && downloaded < 2; i++) await wait(50);
+    assert.equal(downloaded, 2);
+    assert.match(await inbound('转接 ' + two.label + ' sam'), /已转接/);
+  } finally {
+    releaseMedia();
+  }
+  const notices = [await pushed(), await pushed()];
+  assert.match(notices.find((m) => m.touser === 'alex').text.content, /图片未发送/);
+  assert.ok(notices.some((m) => m.touser === 'sam'));
   assert.deepEqual(await texts(two), ['只发给第二位']);
   console.log('WeCom quick replies, session isolation, native images and signed S3C transfers OK');
   await save({ ...config, enabled: false });

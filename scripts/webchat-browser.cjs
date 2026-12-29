@@ -44,6 +44,12 @@ async function checkGuide(guest, css, id, secret) {
   assert.ok(
     signed.includes('已选择会员签名') && signed.includes('CHAT_SECRET') && !signed.includes(secret),
   );
+  const [download] = await Promise.all([
+    guest.waitForEvent('download'),
+    guest.locator('#download-ai').click(),
+  ]);
+  const offline = require('node:fs').readFileSync(await download.path(), 'utf8');
+  assert.ok(offline.includes(signed) && offline.includes(root + '/widget.js') && !offline.includes(secret));
   await mode.selectOption('anonymous');
   await guest.locator('#prompt').click();
   assert.match(await clipboard(), /已选择匿名接入/);
@@ -53,6 +59,7 @@ async function checkGuide(guest, css, id, secret) {
   );
   await guest.locator('#site-id').fill('invalid-id');
   assert.ok(await guest.locator('#share').isDisabled());
+  assert.ok(await guest.locator('#download-ai').isDisabled());
   await guest.locator('#site-id').fill('');
   assert.ok((await guest.locator('pre').first().innerText()).includes('SITE_ID'));
   await guest.addStyleTag({

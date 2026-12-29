@@ -14,7 +14,7 @@ function mode(): IdentityMode {
 }
 function describeMode() {
   document.querySelector('#identity-hint')!.textContent = {
-    ask: '业务系统已有登录用户时，建议选择会员签名。选择结果会写入分享链接和 AI 指令。',
+    ask: '已有登录用户的业务系统建议选择会员签名。选择结果会写入分享链接、AI 指令和下载的 AI 说明。',
     member: '网站挂件和原生小程序通过业务后端签发凭据。请按下方「会员签名」章节接入，勿向 AI 提供密钥。',
     anonymous: '适用于匿名网站挂件、独立 H5、二维码和小程序。无需配置业务签名接口。',
   }[mode()];
@@ -67,7 +67,7 @@ function update() {
     : id
       ? '示例及分享链接已使用这个公开 ID。'
       : '只需公开 ID，请勿填写签名密钥。';
-  button('prompt').disabled = button('share').disabled = invalid;
+  button('download-ai').disabled = button('prompt').disabled = button('share').disabled = invalid;
   for (const { code, template, action } of blocks) {
     code.textContent = personalize(template, id);
     action.disabled = invalid;
@@ -79,6 +79,26 @@ update();
 button('prompt').onclick = () =>
   copy(integrationPrompt(site.value.trim().toLowerCase(), undefined, mode()), '已复制 AI 接入指令');
 button('share').onclick = () => copy(guideUrl(site.value.trim().toLowerCase(), mode()), '已复制文档链接');
+button('download-ai').onclick = async () => {
+  const id = site.value.trim().toLowerCase();
+  const prompt = integrationPrompt(id, undefined, mode());
+  try {
+    const response = await fetch('/docs/webchat-ai.md');
+    if (!response.ok) throw new Error();
+    const body = personalize(await response.text(), id);
+    const file = new Blob(['# 本次接入要求\n\n', prompt, '\n\n', body], {
+      type: 'text/markdown;charset=utf-8',
+    });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(file);
+    link.download = 'webchat-ai.md';
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  } catch {
+    window.clearTimeout(timer);
+    status.textContent = '下载失败，请重试或复制 AI 接入指令。';
+  }
+};
 
 const sections = Array.from(document.querySelectorAll('article h2'));
 const links = Array.from(document.querySelectorAll('nav a'));
