@@ -94,12 +94,20 @@ pub(super) async fn forward(
         return Err("企业微信未返回图片凭证".into());
     }
     let latest = load(st, t, C, rid(c)).await.map_err(|_| "会话已不可用")?;
-    if latest["status"] == "closed"
-        || latest["assignee"] != c["assignee"]
-        || latest["assigned_at"] != c["assigned_at"]
-    {
+    if latest["status"] == "closed" {
         return Ok(());
     }
+    // The recipient may have claimed the conversation while the media was uploading.
+    let to = if latest["assignee"] != c["assignee"] || latest["assigned_at"] != c["assigned_at"] {
+        let Some(b) = bindings(cfg).find(|b| {
+            b["agent"] == latest["assignee"] && to.split('|').any(|uid| uid == val(b, "userid"))
+        }) else {
+            return Ok(());
+        };
+        val(b, "userid")
+    } else {
+        to
+    };
     invoke(
         st,
         t,
@@ -232,7 +240,7 @@ fn convert_webp_and_oversized_png() {
     let mut png = vec![];
     img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
         .unwrap();
-    png.resize(LIMIT + 1, 0);
+    assert!(png.len() > LIMIT);
     assert!(convert(png).unwrap().0.len() <= LIMIT);
     assert!(convert(b"not an image".to_vec()).is_err());
 }

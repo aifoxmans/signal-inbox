@@ -213,7 +213,7 @@ async fn deliver(st: &AppState, t: Uuid, event: &V) -> Result<(), String> {
     )
     .await
     .map_err(|_| "会话已不可用")?;
-    if c["status"] == "closed" || c["assignee"] != event["agent"] {
+    if c["status"] == "closed" || !event["agent"].is_null() && c["assignee"] != event["agent"] {
         return Ok(());
     }
     let site = load(st, t, S, id(&c, "site").map_err(|_| "无效站点")?)
@@ -266,40 +266,69 @@ async fn deliver(st: &AppState, t: Uuid, event: &V) -> Result<(), String> {
     } else {
         "接待中"
     };
-    let hint = format!("进入 {label}　·　当前");
-    let content=format!("**{words}**\n\n> <font color=\"comment\">{title} · #{label} · {heading} · 第 {} 条</font>\n> {hint}",number(event,"seq"));
-    if invoke(
+    let focus = find(
         st,
         t,
-        &cfg,
-        Request::Message(
-            &to,
-            json!({"msgtype":"markdown","markdown":{"content":content}}),
-        ),
+        EVENTS,
+        json!({"kind":"focus","revision":cfg["revision"]}),
     )
     .await
-    .is_err()
-    {
-        send(
+    .map_err(|_| "读取会话失败")?;
+    let mut groups = std::collections::BTreeMap::<String, (Vec<&str>, Vec<Uuid>)>::new();
+    for (user, actor) in targets.iter().zip(actors) {
+        let pinned = focus
+            .iter()
+            .find(|r| r["actor"] == json!(actor))
+            .and_then(|r| id(r, "conversation").ok());
+        let hint = match pinned {
+            Some(k) if k == rid(&c) => "已固定 · 直接回复文字或图片".to_string(),
+            Some(k) => format!(
+                "当前固定 #{}，切换请发「进入 {label}」",
+                &k.simple().to_string()[..8]
+            ),
+            None => format!("单一访客 5 分钟内可直回 · 进入 {label}"),
+        };
+        let group = groups.entry(hint).or_default();
+        group.0.push(user);
+        group.1.push(actor);
+    }
+    for (hint, (recipients, actors)) in groups {
+        let recipients = recipients.join("|");
+        let meta = format!(
+            "{title} · #{label} · {heading} · 第 {} 条",
+            number(event, "seq")
+        );
+        let content = format!("**{words}**\n\n> <font color=\"comment\">{meta}</font>\n> {hint}");
+        if invoke(
             st,
             t,
             &cfg,
-            &to,
-            &format!(
-                "「{words}」\n\n{title} · #{label} · {heading} · 第 {} 条\n{hint}",
-                number(event, "seq")
+            Request::Message(
+                &recipients,
+                json!({"msgtype":"markdown","markdown":{"content":content}}),
             ),
         )
-        .await?;
+        .await
+        .is_err()
+        {
+            send(
+                st,
+                t,
+                &cfg,
+                &recipients,
+                &format!("「{words}」\n\n{meta}\n{hint}"),
+            )
+            .await?;
+        }
+        commit(
+            st,
+            t,
+            routing::recent(t, &cfg, &c, &actors, number(&msg, "ts_ms")),
+            None,
+        )
+        .await
+        .map_err(|_| "无法保存快捷回复目标")?;
     }
-    commit(
-        st,
-        t,
-        routing::recent(t, &cfg, &c, &actors, number(&msg, "ts_ms")),
-        None,
-    )
-    .await
-    .map_err(|_| "无法保存快捷回复目标")?;
     if pic {
         if let Err(reason) = media::forward(st, t, &cfg, &to, &c, &msg).await {
             let _ = send(

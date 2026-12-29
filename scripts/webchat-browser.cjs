@@ -163,6 +163,41 @@ async function checkGuide(guest, css, id, secret) {
     await guest.reload();
     await guest.locator('button').click();
     await frame.getByText('From support').waitFor();
+    // The host backend signs a fresh proof on each account switch. The browser
+    // only receives the proof, never the site secret.
+    const identify = async (member) => {
+      const { createHmac, randomUUID } = require('node:crypto');
+      const payload = JSON.stringify({
+        site: id,
+        member,
+        exp: Math.floor(Date.now() / 1000) + 120,
+        nonce: randomUUID(),
+      });
+      const signature = createHmac('sha256', signing_key).update(payload).digest('hex');
+      const started = guest.waitForResponse(
+        (r) =>
+          r.url() === root + '/api/public/chat/session' &&
+          r.request().postDataJSON()?.identity?.payload === payload,
+      );
+      await guest.evaluate((proof) => window.SignalChat.identify(proof), { payload, signature });
+      assert.equal((await started).status(), 200);
+      await frame.locator('textarea:enabled').waitFor();
+    };
+    await identify('shop-a');
+    await frame.getByText('From support').waitFor({ state: 'hidden' });
+    await frame.locator('textarea').fill('Private shop account A');
+    await frame.getByText('Send', { exact: true }).click();
+    await frame.getByText('Private shop account A').waitFor();
+    await guest.evaluate(() => window.SignalChat.logout());
+    await identify('shop-b');
+    await frame.getByText('Private shop account A').waitFor({ state: 'hidden' });
+    await frame.locator('textarea').fill('Private shop account B');
+    await frame.getByText('Send', { exact: true }).click();
+    await frame.getByText('Private shop account B').waitFor();
+    await identify('shop-a');
+    await frame.getByText('Private shop account A').waitFor();
+    assert.equal(await frame.getByText('Private shop account B').count(), 0);
+    console.log('Web widget member signing, account isolation and member resume OK');
     await guest.goto(root + '/chat/' + id);
     await guest.locator('textarea').fill('Mobile web');
     await guest.getByText('Send', { exact: true }).click();
